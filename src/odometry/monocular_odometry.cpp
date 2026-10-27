@@ -65,6 +65,10 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"ba_max_iterations", [&](const YAML::Node& n) { c.ba.max_iterations = n.as<int>(); }},
       {"ba_outlier_px", [&](const YAML::Node& n) { c.ba.outlier_px = n.as<double>(); }},
       {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
+      {"synchronous_ba", [&](const YAML::Node& n) { c.synchronous_ba = n.as<bool>(); }},
+      {"provisional_trigger_points", [&](const YAML::Node& n) { c.provisional_trigger_points = n.as<int>(); }},
+      {"chain_segments", [&](const YAML::Node& n) { c.chain_segments = n.as<bool>(); }},
+      {"max_chain_gap_s", [&](const YAML::Node& n) { c.max_chain_gap_s = n.as<double>(); }},
   };
   YAML::Node root;
   try {
@@ -112,7 +116,13 @@ MonocularOdometry::MonocularOdometry(const OdometryConfig& config, const Initial
       initializer_(init_config, focal_px),
       optimizer_(config.ba, focal_px) {}
 
+MonocularOdometry::~MonocularOdometry() {
+  if (ba_job_.valid()) ba_job_.wait();
+}
+
 void MonocularOdometry::dropMap() {
+  // A running optimization refers to the map being dropped: wait for it and discard it.
+  if (ba_job_.valid()) ba_job_.get();
   map_.clear();
   keyframes_.clear();
   frames_since_keyframe_ = 0;
@@ -121,16 +131,21 @@ void MonocularOdometry::dropMap() {
   tracked_at_last_keyframe_ = 0;
   optimizer_.reset();
   fixed_keyframes_.clear();
+  last_optimized_keyframe_ = -1;
 }
 
-void MonocularOdometry::reset() {
+void MonocularOdometry::restart(bool keep_continuity) {
   dropMap();
   initializer_.reset();
   state_ = OdometryState::Initializing;
   ++segment_;
+  if (!keep_continuity) has_last_good_ = false;
 }
 
-void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const InitializationResult& init) {
+void MonocularOdometry::reset() { restart(false); }
+
+void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const InitializationResult& init,
+                                                OdometryResult* result) {
   dropMap();
   // The reference frame is the world origin.
   keyframes_.push_back(makeKeyframe(next_keyframe_index_++, initializer_.reference(), Pose{}));
@@ -142,10 +157,105 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
     point.observations = 2;
     map_[l.id] = point;
   }
+
+  // Continue in the previous segment's frame: the new reference camera is placed at the
+  // last good pose and the map is scaled to the depth seen there.
+  const double gap_s =
+      static_cast<double>(keyframes_.front().timestamp_ns - last_good_timestamp_ns_) * 1e-9;
+  if (config_.chain_segments && has_last_good_ && gap_s <= config_.max_chain_gap_s) {
+    const double s = last_good_depth_;
+    const Pose& last = last_good_pose_;
+    for (auto& kf : keyframes_) {
+      kf.cam_from_world = {kf.cam_from_world.R * last.R, kf.cam_from_world.R * last.t + s * kf.cam_from_world.t};
+    }
+    for (auto& entry : map_) entry.second.position = last.R.transpose() * (s * entry.second.position - last.t);
+    result->chained = true;
+  }
+
   // The two initialization keyframes fix the gauge (origin and scale) until they leave.
   fixed_keyframes_ = {keyframes_[0].index, keyframes_[1].index};
   tracked_at_last_keyframe_ = static_cast<int>(map_.size());
   state_ = OdometryState::Probation;
+}
+
+MonocularOdometry::BaJobResult MonocularOdometry::runBaJob(WindowOptimizer& optimizer, BaJob job) {
+  BaJobResult result;
+  result.stats = optimizer.optimize(job.keyframes, job.map, job.fixed);
+  while (static_cast<int>(job.keyframes.size()) > job.max_keyframes) {
+    if (job.marginalize) optimizer.marginalizeOldest(job.keyframes, job.map, job.fixed_keyframes);
+    job.fixed_keyframes.erase(job.keyframes.front().index);
+    result.removed_keyframes.push_back(job.keyframes.front().index);
+    job.keyframes.pop_front();
+  }
+  result.keyframes = std::move(job.keyframes);
+  result.map = std::move(job.map);
+  return result;
+}
+
+void MonocularOdometry::mergeBa(BaJobResult result) {
+  // Keyframe poses and the observations the optimization rejected.
+  for (auto& optimized : result.keyframes) {
+    for (auto& kf : keyframes_) {
+      if (kf.index != optimized.index) continue;
+      kf.cam_from_world = optimized.cam_from_world;
+      kf.observations = std::move(optimized.observations);
+      break;
+    }
+  }
+  // Point positions. Points removed meanwhile are skipped; points added meanwhile are
+  // not in the result.
+  for (const auto& [id, optimized] : result.map) {
+    const auto it = map_.find(id);
+    if (it == map_.end() || it->second.provisional) continue;
+    it->second.position = optimized.position;
+    it->second.marginalized_until = std::max(it->second.marginalized_until, optimized.marginalized_until);
+  }
+  for (int64_t removed : result.removed_keyframes) {
+    while (!keyframes_.empty() && keyframes_.front().index <= removed) {
+      fixed_keyframes_.erase(keyframes_.front().index);
+      keyframes_.pop_front();
+    }
+  }
+}
+
+bool MonocularOdometry::pollBa(BaStats* stats, bool wait) {
+  if (!ba_job_.valid()) return false;
+  if (!wait && ba_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+  BaJobResult result = ba_job_.get();
+  if (stats) *stats = result.stats;
+  mergeBa(std::move(result));
+  return true;
+}
+
+void MonocularOdometry::maybeStartBa(OdometryResult* result) {
+  if (!config_.ba.enable_ba || ba_job_.valid() || keyframes_.size() < 2) return;
+  if (keyframes_.back().index <= last_optimized_keyframe_) return;
+
+  BaJob job;
+  job.keyframes = keyframes_;
+  for (const auto& [id, point] : map_) {
+    if (!point.provisional) job.map.emplace(id, point);
+  }
+  job.fixed_keyframes = fixed_keyframes_;
+  // Without marginalization the gauge has to come from fixing the two oldest keyframes.
+  job.fixed = config_.ba.enable_marginalization
+                  ? fixed_keyframes_
+                  : std::unordered_set<int64_t>{keyframes_[0].index, keyframes_[1].index};
+  job.max_keyframes = config_.max_keyframes;
+  job.marginalize = config_.ba.enable_marginalization;
+  last_optimized_keyframe_ = keyframes_.back().index;
+
+  if (config_.synchronous_ba) {
+    BaJobResult done = runBaJob(optimizer_, std::move(job));
+    result->ba = done.stats;
+    result->ba_ran = true;
+    mergeBa(std::move(done));
+    return;
+  }
+  // The worker only touches the copies in the job and optimizer_, which the tracking
+  // thread leaves alone until the future has been collected.
+  ba_job_ = std::async(std::launch::async,
+                       [this, job = std::move(job)]() mutable { return runBaJob(optimizer_, std::move(job)); });
 }
 
 OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
@@ -160,15 +270,19 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     return result;
   };
 
+  // A finished background optimization is merged before tracking this frame.
+  if (pollBa(&result.ba, false)) result.ba_ran = true;
+
   if (state_ == OdometryState::Initializing) {
     result.init = initializer_.addFrame(frame);
     if (result.init.attempted && result.init.result.success) {
-      result.reference_pose_emitted = true;
       result.reference_timestamp_ns = initializer_.reference().timestamp_ns;
-      startFromInitialization(frame, result.init.result);
+      startFromInitialization(frame, result.init.result, &result);
       result.event = OdometryEvent::Initialized;
       result.has_pose = true;
-      result.cam_from_world = result.init.result.cur_from_ref;
+      result.cam_from_world = keyframes_.back().cam_from_world;
+      result.reference_pose_emitted = true;
+      result.reference_cam_from_world = keyframes_.front().cam_from_world;
     }
     return finish();
   }
@@ -177,6 +291,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> image;
   std::vector<int64_t> ids;
+  std::vector<bool> provisional;
   std::unordered_set<int64_t> alive;
   for (const auto& f : frame.features) {
     alive.insert(f.id);
@@ -187,6 +302,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     object.emplace_back(X.x(), X.y(), X.z());
     image.emplace_back(f.normalized.x, f.normalized.y);
     ids.push_back(f.id);
+    provisional.push_back(it->second.provisional);
   }
   result.pnp_correspondences = static_cast<int>(ids.size());
 
@@ -210,7 +326,13 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     }
   }
   result.pnp_inliers = static_cast<int>(inliers.size());
-  const double ratio = ids.empty() ? 0.0 : static_cast<double>(inliers.size()) / ids.size();
+  // Provisional points are expected to turn into outliers once the camera translates, so
+  // they count when they agree with the pose but not against it when they do not.
+  int provisional_total = 0, provisional_inliers = 0;
+  for (bool p : provisional) provisional_total += p ? 1 : 0;
+  for (int i : inliers) provisional_inliers += provisional[static_cast<size_t>(i)] ? 1 : 0;
+  const int judged = static_cast<int>(ids.size()) - (provisional_total - provisional_inliers);
+  const double ratio = judged > 0 ? static_cast<double>(inliers.size()) / judged : 0.0;
   bool failed = !ok || result.pnp_inliers < config_.min_pnp_inliers || ratio < config_.min_inlier_ratio;
   // End of probation: the map must have explained the images well on average.
   if (!failed && state_ == OdometryState::Probation) {
@@ -223,7 +345,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
                                                       : OdometryEvent::TrackingLost;
-    reset();
+    restart(true);
     // This frame becomes the reference of the next initialization.
     result.init = initializer_.addFrame(frame);
     return finish();
@@ -242,12 +364,14 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   // --- Map maintenance: drop persistent PnP outliers and points nobody needs any more.
   std::vector<bool> is_inlier(ids.size(), false);
   for (int i : inliers) is_inlier[static_cast<size_t>(i)] = true;
+  std::vector<double> inlier_depths;
   for (size_t i = 0; i < ids.size(); ++i) {
     MapPoint& point = map_[ids[i]];
     if (is_inlier[i]) {
       ++point.observations;
       point.outlier_streak = 0;
       result.inlier_ids.push_back(ids[i]);
+      inlier_depths.push_back((pose.R * point.position + pose.t).z());
     } else {
       // Unrefined landmarks miss the threshold now and then; only persistent outliers go.
       result.outlier_ids.push_back(ids[i]);
@@ -259,19 +383,29 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   if (state_ == OdometryState::Probation && ++frames_since_init_ >= config_.probation_frames) {
     state_ = OdometryState::Tracking;
   }
+  if (state_ == OdometryState::Tracking) {
+    has_last_good_ = true;
+    last_good_pose_ = pose;
+    last_good_timestamp_ns_ = frame.timestamp_ns;
+    last_good_depth_ = std::max(median(inlier_depths), 1e-6);
+  }
+
   ++frames_since_keyframe_;
   if (shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
     insertKeyframe(frame, pose, &result);
-    // The new keyframe is this frame; report its optimized pose.
+    // The new keyframe is this frame; report its (possibly already optimized) pose.
     result.cam_from_world = keyframes_.back().cam_from_world;
     pruneMap(alive);
+  } else {
+    // Keyframes added while the previous optimization was running still need one.
+    maybeStartBa(&result);
   }
   return finish();
 }
 
 void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
   // A point whose track ended stays while a window keyframe still has an unused
-  // observation of it, for the window optimization.
+  // observation of it, for the window optimization (provisional points never take part).
   std::unordered_map<int64_t, int64_t> newest_observation;
   for (const auto& kf : keyframes_) {
     for (const auto& entry : kf.observations) newest_observation[entry.first] = kf.index;
@@ -279,7 +413,8 @@ void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
   for (auto it = map_.begin(); it != map_.end();) {
     const auto seen = newest_observation.find(it->first);
     const bool keep = alive.count(it->first) ||
-                      (seen != newest_observation.end() && seen->second > it->second.marginalized_until);
+                      (!it->second.provisional && seen != newest_observation.end() &&
+                       seen->second > it->second.marginalized_until);
     it = keep ? std::next(it) : map_.erase(it);
   }
 }
@@ -302,23 +437,15 @@ bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame&, const Pose& po
 void MonocularOdometry::insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result) {
   keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, pose));
   result->keyframe_inserted = true;
-  result->new_points = triangulateNewPoints(keyframes_.back());
+  triangulateNewPoints(keyframes_.back(), result);
 
   if (config_.ba.enable_ba) {
-    // Without marginalization the gauge has to come from fixing the two oldest keyframes.
-    std::unordered_set<int64_t> fixed = fixed_keyframes_;
-    if (!config_.ba.enable_marginalization && keyframes_.size() >= 2) {
-      fixed = {keyframes_[0].index, keyframes_[1].index};
+    maybeStartBa(result);
+  } else {
+    while (static_cast<int>(keyframes_.size()) > config_.max_keyframes) {
+      fixed_keyframes_.erase(keyframes_.front().index);
+      keyframes_.pop_front();
     }
-    result->ba = optimizer_.optimize(keyframes_, map_, fixed);
-    result->ba_ran = true;
-  }
-  while (static_cast<int>(keyframes_.size()) > config_.max_keyframes) {
-    if (config_.ba.enable_ba && config_.ba.enable_marginalization) {
-      optimizer_.marginalizeOldest(keyframes_, map_, fixed_keyframes_);
-    }
-    fixed_keyframes_.erase(keyframes_.front().index);
-    keyframes_.pop_front();
   }
   frames_since_keyframe_ = 0;
   tracked_at_last_keyframe_ = 0;
@@ -327,11 +454,28 @@ void MonocularOdometry::insertKeyframe(const TrackedFrame& frame, const Pose& po
   }
 }
 
-int MonocularOdometry::triangulateNewPoints(const Keyframe& current) {
+void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryResult* result) {
   const double max_error = config_.max_reprojection_px / focal_px_;
-  int added = 0;
+  const Pose world_from_current = inverse(current.cam_from_world);
+
+  // When the map is running out, tracks that cannot be triangulated get a provisional
+  // point at the typical scene depth so that rotation-only motion keeps being tracked.
+  int tracked = 0;
+  std::vector<double> depths;
+  for (const auto& entry : current.observations) {
+    const auto it = map_.find(entry.first);
+    if (it == map_.end()) continue;
+    ++tracked;
+    if (!it->second.provisional) depths.push_back(current.cam_from_world.apply(it->second.position).z());
+  }
+  const bool allow_provisional = tracked < config_.provisional_trigger_points;
+  const double typical_depth = depths.empty() ? 1.0 : std::max(median(depths), 1e-3);
+
   for (const auto& [id, in_current] : current.observations) {
-    if (map_.count(id)) continue;
+    const auto existing = map_.find(id);
+    const bool upgrade = existing != map_.end() && existing->second.provisional;
+    if (existing != map_.end() && !upgrade) continue;
+
     // The oldest keyframe that saw this track gives the widest baseline.
     const Keyframe* first = nullptr;
     for (const auto& kf : keyframes_) {
@@ -341,26 +485,46 @@ int MonocularOdometry::triangulateNewPoints(const Keyframe& current) {
         break;
       }
     }
-    if (!first) continue;
-    const Eigen::Vector2d& in_first = first->observations.at(id);
-    const Pose current_from_first = compose(current.cam_from_world, inverse(first->cam_from_world));
 
-    Eigen::Vector3d X;
-    if (!triangulateDlt(in_first, in_current, current_from_first, &X)) continue;
-    const Eigen::Vector3d Xc = current_from_first.apply(X);
-    if (X.z() <= 0.0 || Xc.z() <= 0.0) continue;
-    if ((X.head<2>() / X.z() - in_first).norm() > max_error) continue;
-    if ((Xc.head<2>() / Xc.z() - in_current).norm() > max_error) continue;
-    if (parallaxDeg(X, current_from_first) < config_.min_triangulation_parallax_deg) continue;
-
-    MapPoint point;
-    point.position = inverse(first->cam_from_world).apply(X);
-    point.first_keyframe = first->index;
-    point.observations = 2;
-    map_[id] = point;
-    ++added;
+    bool low_parallax = first == nullptr;
+    if (first) {
+      const Eigen::Vector2d& in_first = first->observations.at(id);
+      const Pose current_from_first = compose(current.cam_from_world, inverse(first->cam_from_world));
+      low_parallax = rotationCompensatedParallaxDeg(in_first, in_current, current_from_first.R) <
+                     config_.min_triangulation_parallax_deg;
+      Eigen::Vector3d X;
+      if (!low_parallax && triangulateDlt(in_first, in_current, current_from_first, &X)) {
+        const Eigen::Vector3d Xc = current_from_first.apply(X);
+        const bool good = X.z() > 0.0 && Xc.z() > 0.0 && (X.head<2>() / X.z() - in_first).norm() <= max_error &&
+                          (Xc.head<2>() / Xc.z() - in_current).norm() <= max_error &&
+                          parallaxDeg(X, current_from_first) >= config_.min_triangulation_parallax_deg;
+        if (good) {
+          MapPoint point;
+          point.position = inverse(first->cam_from_world).apply(X);
+          point.first_keyframe = first->index;
+          point.observations = 2;
+          map_[id] = point;
+          if (upgrade) {
+            ++result->upgraded_points;
+          } else {
+            ++result->new_points;
+          }
+          continue;
+        }
+      }
+    }
+    // Only tracks without a usable baseline become provisional; a track that fails the
+    // checks despite enough parallax is inconsistent and gets nothing.
+    if (!upgrade && low_parallax && allow_provisional) {
+      MapPoint point;
+      point.position =
+          world_from_current.apply(Eigen::Vector3d(in_current.x(), in_current.y(), 1.0) * typical_depth);
+      point.first_keyframe = current.index;
+      point.provisional = true;
+      map_[id] = point;
+      ++result->provisional_points;
+    }
   }
-  return added;
 }
 
 }  // namespace myvo

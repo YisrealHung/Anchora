@@ -5,6 +5,7 @@
 
 #include "myvo/evaluation/trajectory.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,8 @@ constexpr const char* kUsage = R"(myvo_eval --estimate traj.txt --groundtruth gr
   --max-dt S            association window in seconds (default 0.02)
   --rpe-delta S         relative pose error time step in seconds (default 1.0)
   --min-poses N         skip segments with fewer matched poses (default 10)
+  --merge-segments      evaluate all segments as one trajectory with a single alignment
+                        (meaningful when segments were chained into one frame)
 
 Each '# segment N' block of the estimate is aligned and evaluated on its own.
 )";
@@ -33,9 +36,16 @@ int main(int argc, char** argv) {
       std::cout << kUsage;
       return args.has("help") ? 0 : 1;
     }
-    args.allowOnly({"estimate", "groundtruth", "se3", "max-dt", "rpe-delta", "min-poses", "help"});
+    args.allowOnly({"estimate", "groundtruth", "se3", "max-dt", "rpe-delta", "min-poses", "merge-segments", "help"});
 
-    const auto estimate = readTumTrajectory(args.get("estimate"));
+    auto estimate = readTumTrajectory(args.get("estimate"));
+    if (args.has("merge-segments") && estimate.size() > 1) {
+      TrajectorySegment merged;
+      for (const auto& segment : estimate) merged.insert(merged.end(), segment.begin(), segment.end());
+      std::sort(merged.begin(), merged.end(),
+                [](const StampedPose& a, const StampedPose& b) { return a.timestamp_ns < b.timestamp_ns; });
+      estimate = {merged};
+    }
     const auto groundtruth_segments = readTumTrajectory(args.get("groundtruth"));
     if (groundtruth_segments.size() != 1) throw std::runtime_error("ground truth must be a single segment");
     const TrajectorySegment& groundtruth = groundtruth_segments.front();

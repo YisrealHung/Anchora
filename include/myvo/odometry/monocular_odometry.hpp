@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,6 +39,16 @@ struct OdometryConfig {
   double max_reprojection_px = 2.0;
   double min_triangulation_parallax_deg = 1.0;
   BaConfig ba;
+  // Run the window optimization on the calling thread (deterministic; tests, comparisons).
+  bool synchronous_ba = false;
+  // Below this many tracked map points, tracks that cannot be triangulated get a
+  // provisional point (rotation-only motion); see docs/design/08_async_ba_and_robustness.md.
+  int provisional_trigger_points = 60;
+  // After a re-initialization, continue in the previous segment's frame and scale, if
+  // the last good pose is at most max_chain_gap_s older than the new reference frame
+  // (the motion in between is unknown and assumed small).
+  bool chain_segments = true;
+  double max_chain_gap_s = 1.0;
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.
@@ -66,23 +77,31 @@ struct OdometryResult {
   bool keyframe_inserted = false;
   int new_points = 0;
   int map_points = 0;
-  bool ba_ran = false;
+  bool ba_ran = false;     // a window optimization finished and was merged this frame
   BaStats ba;
+  int provisional_points = 0;  // created this frame
+  int upgraded_points = 0;     // provisional points that got a proper triangulation
+  bool chained = false;        // this initialization continues the previous segment's frame
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
-  // When initialization succeeds, the reference frame gets a pose too (identity).
+  // When initialization succeeds, the reference frame gets a pose too.
   bool reference_pose_emitted = false;
   int64_t reference_timestamp_ns = 0;
+  Pose reference_cam_from_world;
   double ms = 0.0;
 };
 
 class MonocularOdometry {
  public:
   MonocularOdometry(const OdometryConfig& config, const InitializerConfig& init_config, double focal_px);
+  ~MonocularOdometry();
+  MonocularOdometry(const MonocularOdometry&) = delete;
+  MonocularOdometry& operator=(const MonocularOdometry&) = delete;
 
   // Feed every frame from a tracker that has a camera model, in time order.
   OdometryResult process(const TrackedFrame& frame);
+  // Starts over in a fresh, unrelated frame (no segment chaining).
   void reset();
 
   OdometryState state() const { return state_; }
@@ -90,13 +109,37 @@ class MonocularOdometry {
   const std::deque<Keyframe>& keyframes() const { return keyframes_; }
 
  private:
-  void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init);
+  // A window optimization job: copies of the window, run on the worker thread.
+  struct BaJob {
+    std::deque<Keyframe> keyframes;
+    std::unordered_map<int64_t, MapPoint> map;
+    std::unordered_set<int64_t> fixed;            // gauge for optimize()
+    std::unordered_set<int64_t> fixed_keyframes;  // initialization keyframes, for marginalization
+    int max_keyframes = 0;
+    bool marginalize = true;
+  };
+  struct BaJobResult {
+    std::deque<Keyframe> keyframes;
+    std::unordered_map<int64_t, MapPoint> map;
+    std::vector<int64_t> removed_keyframes;  // marginalized or dropped, oldest first
+    BaStats stats;
+  };
+  static BaJobResult runBaJob(WindowOptimizer& optimizer, BaJob job);
+
+  void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
+  void restart(bool keep_continuity);
   void dropMap();
+  // Starts a window optimization if keyframes were added since the last one.
+  void maybeStartBa(OdometryResult* result);
+  // Merges a finished optimization; returns true if one was merged.
+  bool pollBa(BaStats* stats, bool wait);
+  void mergeBa(BaJobResult result);
   bool shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const;
   void insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result);
   // Removes points that no longer serve tracking or the window optimization.
   void pruneMap(const std::unordered_set<int64_t>& alive);
-  int triangulateNewPoints(const Keyframe& current);
+  // New points, upgrades of provisional points, and provisional points when the map runs low.
+  void triangulateNewPoints(const Keyframe& current, OdometryResult* result);
 
   OdometryConfig config_;
   double focal_px_;
@@ -110,8 +153,15 @@ class MonocularOdometry {
   double probation_ratio_sum_ = 0.0;
   int tracked_at_last_keyframe_ = 0;
   int segment_ = 0;
-  WindowOptimizer optimizer_;
+  WindowOptimizer optimizer_;  // owned by the BA job while one is running
   std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
+  std::future<BaJobResult> ba_job_;
+  int64_t last_optimized_keyframe_ = -1;
+  // Last pose that passed probation, for chaining the next segment to it.
+  bool has_last_good_ = false;
+  Pose last_good_pose_;
+  int64_t last_good_timestamp_ns_ = 0;
+  double last_good_depth_ = 1.0;  // median depth of its PnP inliers
 };
 
 }  // namespace myvo

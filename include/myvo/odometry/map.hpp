@@ -21,6 +21,9 @@ struct MapPoint {
   // the marginalization prior and must not be used again. Newer observations keep the
   // point alive as a variable, so a long track keeps improving after its host left.
   int64_t marginalized_until = -1;
+  // Placed at an assumed depth along its viewing ray because it could not be
+  // triangulated (rotation-only motion). Used by PnP only, never by the window optimization.
+  bool provisional = false;
 };
 
 struct Keyframe {

@@ -54,10 +54,16 @@ Ceres Solver 2.2（BSD-3），vcpkg 以 `default-features: false` + `schur` 安�
 1. **要邊緣化的變數 m**：關鍵幀 k 的位姿（若不是固定的）＋ 關鍵幀 k 仍有可用觀測的所有地圖點
    （k 是視窗中最舊的關鍵幀，所以它就是這些點在視窗內的宿主）。
 2. **相關殘差**：這些地圖點在視窗內所有關鍵幀的可用重投影殘差，以及目前的先驗。
-3. 以 Ceres `Problem::Evaluate` 在目前估計值（線性化點）求出殘差 r 與雅可比 J（已套用 Huber 權重），
-   組成 H = JᵀJ、b = Jᵀr，依「m / 保留的位姿 k'」分塊。
-4. **Schur 補**：H' = H_k'k' − H_k'm H_mm⁻¹ H_mk'，b' = b_k' − H_k'm H_mm⁻¹ b_m。
-   H_mm 加上很小的對角正則化後以 LDLT 求解。
+3. 在目前估計值（線性化點）逐一計算每個殘差的 r 與雅可比（位姿 2×6、點 2×3），Huber 以 IRLS 權重
+   w = ρ'(‖r‖²) 處理。每個殘差只連到一個位姿和一個點，因此資訊矩陣按區塊累加：
+   點的 3×3 區塊 H_ll、位姿的 6×6 區塊、以及位姿–點的 6×3 耦合區塊；先驗則加到位姿區塊上。
+4. **Schur 補**，分兩步：
+   - 逐點消去：H_pp' −= H_pl H_ll⁻¹ H_lp'，b_p −= H_pl H_ll⁻¹ b_l（3×3 反矩陣，點與點之間不耦合）；
+   - 得到視窗內所有可變位姿的系統（≤ 6 × 視窗大小）後，再消去離開的位姿（6×6，LDLT）。
+
+   第一版用 `Problem::Evaluate` 取出稠密雅可比再整體求 H。合成測試中宿主點約 2000 個時，
+   雅可比約 40000 × 6000（約 1.9 GB），邊緣化無法完成。逐區塊累加後，記憶體與時間都只與點數
+   成線性關係，同一個 240 幀的合成測試從無法完成降到 3.4 秒（含所有 BA 與邊緣化）。
 5. **先驗因子**：H' = V S Vᵀ，捨去 ≤ 1e-8·max(S) 的特徵值，J_p = √S Vᵀ，r₀ = √S⁻¹ Vᵀ b'，
    x₀ = 保留位姿的目前值。
 6. 這些地圖點的 `marginalized_until` 設為目前最新關鍵幀的索引：已用過的觀測進入了先驗，
@@ -99,7 +105,7 @@ Ceres Solver 2.2（BSD-3），vcpkg 以 `default-features: false` + `schur` 安�
 
 - 沒有使用 First-Estimate Jacobians：先驗在線性化點固定，但之後的殘差在新的估計值上線性化，
   理論上可能引入少量不一致的資訊。
-- BA 在插入關鍵幀的那一幀同步執行，該幀耗時約 20–40 ms，超過 20 ms 預算。階段 6 改為背景執行緒。
+- 階段 5 的 BA 在插入關鍵幀的那一幀同步執行（20–40 ms）；階段 6 已改為背景執行緒（設計說明 08）。
 
 ## 參考文獻
 
@@ -108,5 +114,6 @@ Ceres Solver 2.2（BSD-3），vcpkg 以 `default-features: false` + `schur` 安�
 - Leutenegger et al., "Keyframe-Based Visual–Inertial Odometry Using Nonlinear Optimization", IJRR 2015。
 - Engel, Koltun & Cremers, "Direct Sparse Odometry", TPAMI 2018（以宿主幀組織地圖點、邊緣化時一併移除的想法，論文第 IV 節）。
 - Usenko et al., "Visual-Inertial Mapping with Non-Linear Factor Recovery", RA-L 2020（Basalt）。
-- Agarwal, Mierle et al., Ceres Solver 文件（DENSE_SCHUR、Problem::Evaluate）。
+- Agarwal, Mierle et al., Ceres Solver 文件（DENSE_SCHUR、CostFunction）。
+- Holland & Welsch, "Robust Regression Using Iteratively Reweighted Least-Squares", 1977（IRLS）。
 - Huber, "Robust Estimation of a Location Parameter", 1964。

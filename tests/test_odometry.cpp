@@ -8,31 +8,24 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <random>
 
 namespace myvo {
 namespace {
 
 constexpr double kFocal = 500.0;
+constexpr double kFps = 30.0;
 
-// A field of 3D points and a camera moving sideways with a gentle yaw and forward drift,
-// observed as an ideal front end would report them: one track id per 3D point.
+using CameraPath = std::function<StampedPose(int)>;
+
+// 3D points observed by an ideal front end (one track id per point) along a camera path.
 class SyntheticSequence {
  public:
-  explicit SyntheticSequence(uint32_t seed) : rng_(seed) {
-    std::uniform_real_distribution<double> x(-3.0, 6.0), y(-1.5, 1.5), z(3.0, 8.0);
-    for (int i = 0; i < 2500; ++i) points_.emplace_back(x(rng_), y(rng_), z(rng_));
-  }
+  SyntheticSequence(std::vector<Eigen::Vector3d> points, CameraPath path, uint32_t seed)
+      : rng_(seed), points_(std::move(points)), path_(std::move(path)) {}
 
-  // World-from-camera pose at frame i (30 fps, about 0.4 m/s sideways).
-  StampedPose truth(int i) const {
-    StampedPose p;
-    p.timestamp_ns = 1'000'000'000LL + i * 33'333'333LL;
-    const double s = i / 30.0;
-    p.p = Eigen::Vector3d(0.4 * s, 0.05 * std::sin(1.3 * s), 0.1 * s);
-    p.R = Eigen::AngleAxisd(0.15 * std::sin(0.8 * s), Eigen::Vector3d::UnitY()).toRotationMatrix();
-    return p;
-  }
+  StampedPose truth(int i) const { return path_(i); }
 
   TrackedFrame frame(int i, double noise_px) {
     const StampedPose pose = truth(i);
@@ -57,7 +50,53 @@ class SyntheticSequence {
  private:
   std::mt19937 rng_;
   std::vector<Eigen::Vector3d> points_;
+  CameraPath path_;
 };
+
+int64_t stamp(int i) { return 1'000'000'000LL + i * 33'333'333LL; }
+
+// A slab of points in front of the start position.
+std::vector<Eigen::Vector3d> slab(uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> x(-3.0, 6.0), y(-1.5, 1.5), z(3.0, 8.0);
+  std::vector<Eigen::Vector3d> points;
+  for (int i = 0; i < 2500; ++i) points.emplace_back(x(rng), y(rng), z(rng));
+  return points;
+}
+
+// Points on a wide arc around the start, so the camera can turn far without running out.
+std::vector<Eigen::Vector3d> arc(uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> azimuth(-1.0, 2.2), elevation(-0.3, 0.3), range(3.0, 8.0);
+  std::vector<Eigen::Vector3d> points;
+  for (int i = 0; i < 6000; ++i) {
+    const double a = azimuth(rng), e = elevation(rng), r = range(rng);
+    points.emplace_back(r * std::sin(a) * std::cos(e), r * std::sin(e), r * std::cos(a) * std::cos(e));
+  }
+  return points;
+}
+
+// Sideways at about 0.4 m/s with a gentle yaw and forward drift.
+StampedPose sideways(int i) {
+  StampedPose p;
+  p.timestamp_ns = stamp(i);
+  const double s = i / kFps;
+  p.p = Eigen::Vector3d(0.4 * s, 0.05 * std::sin(1.3 * s), 0.1 * s);
+  p.R = Eigen::AngleAxisd(0.15 * std::sin(0.8 * s), Eigen::Vector3d::UnitY()).toRotationMatrix();
+  return p;
+}
+
+// Translate for 3 s, turn in place by 70 degrees over 3 s, translate again.
+StampedPose translateTurnTranslate(int i) {
+  StampedPose p;
+  p.timestamp_ns = stamp(i);
+  const double t = i / kFps;
+  const double turn = std::clamp((t - 3.0) / 3.0, 0.0, 1.0) * 70.0 * M_PI / 180.0;
+  p.R = Eigen::AngleAxisd(turn, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const double before = std::min(t, 3.0), after = std::max(t - 6.0, 0.0);
+  p.p = Eigen::Vector3d(0.3 * before, 0.0, 0.0) + p.R * Eigen::Vector3d(0.3 * after, 0.0, 0.0);
+  return p;
+}
 
 StampedPose worldFromCam(int64_t t, const Pose& cam_from_world) {
   StampedPose p;
@@ -67,38 +106,73 @@ StampedPose worldFromCam(int64_t t, const Pose& cam_from_world) {
   return p;
 }
 
-TEST(MonocularOdometry, TracksASyntheticSequence) {
-  SyntheticSequence sequence(11);
-  MonocularOdometry odometry(OdometryConfig{}, InitializerConfig{}, kFocal);
+struct RunStats {
   TrajectorySegment estimate, truth;
-  int initialized = 0, resets = 0, keyframes = 0, min_map = 1 << 30;
-  for (int i = 0; i < 240; ++i) {
-    const OdometryResult r = odometry.process(sequence.frame(i, 0.3));
-    if (r.event == OdometryEvent::Initialized) ++initialized;
-    if (r.event == OdometryEvent::InitializationRejected || r.event == OdometryEvent::TrackingLost) ++resets;
-    if (r.keyframe_inserted) ++keyframes;
+  int initialized = 0, chained = 0, rejected = 0, lost = 0, keyframes = 0, provisional = 0, ba_merges = 0;
+  int min_map = 1 << 30;
+};
+
+// Feeds frames [0, frames) except those in `blank` (no features: the front end lost everything).
+RunStats run(SyntheticSequence& sequence, const OdometryConfig& config, int frames,
+             const std::function<bool(int)>& blank = [](int) { return false; }) {
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  RunStats s;
+  for (int i = 0; i < frames; ++i) {
+    TrackedFrame f = sequence.frame(i, 0.3);
+    if (blank(i)) f.features.clear();
+    const OdometryResult r = odometry.process(f);
+    if (r.event == OdometryEvent::Initialized) ++s.initialized;
+    if (r.chained) ++s.chained;
+    if (r.event == OdometryEvent::InitializationRejected) ++s.rejected;
+    if (r.event == OdometryEvent::TrackingLost) ++s.lost;
+    if (r.keyframe_inserted) ++s.keyframes;
+    if (r.ba_ran) ++s.ba_merges;
+    s.provisional += r.provisional_points;
     if (r.has_pose) {
-      estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
-      truth.push_back(sequence.truth(i));
-      if (r.event != OdometryEvent::Initialized) min_map = std::min(min_map, r.map_points);
+      s.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      s.truth.push_back(sequence.truth(i));
+      if (r.event != OdometryEvent::Initialized) s.min_map = std::min(s.min_map, r.map_points);
     }
   }
-  EXPECT_EQ(initialized, 1);
-  EXPECT_EQ(resets, 0);
-  EXPECT_GE(keyframes, 5);
-  EXPECT_GE(min_map, 50);
-  ASSERT_GT(estimate.size(), 150u);
+  return s;
+}
 
-  const SegmentEvaluation e = evaluateSegment(estimate, truth, EvaluationOptions{});
-  std::printf("[ odometry ] %zu poses, path %.2f m, ATE %.4f m (%.2f%%), RPE %.4f m / %.3f deg per s\n",
-              estimate.size(), e.length_m, e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m, e.rpe_translation_rmse_m,
+OdometryConfig synchronous() {
+  OdometryConfig c;
+  c.synchronous_ba = true;
+  return c;
+}
+
+TEST(MonocularOdometry, TracksASyntheticSequence) {
+  SyntheticSequence sequence(slab(11), sideways, 11);
+  const RunStats s = run(sequence, synchronous(), 240);
+  EXPECT_EQ(s.initialized, 1);
+  EXPECT_EQ(s.lost + s.rejected, 0);
+  EXPECT_GE(s.keyframes, 5);
+  EXPECT_GE(s.min_map, 50);
+  ASSERT_GT(s.estimate.size(), 150u);
+
+  const SegmentEvaluation e = evaluateSegment(s.estimate, s.truth, EvaluationOptions{});
+  std::printf("[ odometry ] sync: %zu poses, path %.2f m, ATE %.4f m (%.2f%%), RPE %.4f m / %.3f deg per s\n",
+              s.estimate.size(), e.length_m, e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m, e.rpe_translation_rmse_m,
               e.rpe_rotation_rmse_deg);
   EXPECT_LT(e.ate_rmse_m, 0.02 * e.length_m);
 }
 
+TEST(MonocularOdometry, BackgroundOptimizationMatchesSynchronous) {
+  SyntheticSequence sequence(slab(11), sideways, 11);
+  const RunStats s = run(sequence, OdometryConfig{}, 240);  // default: background BA
+  EXPECT_EQ(s.lost + s.rejected, 0);
+  EXPECT_GT(s.ba_merges, 3);
+  const SegmentEvaluation e = evaluateSegment(s.estimate, s.truth, EvaluationOptions{});
+  std::printf("[ odometry ] async: %zu poses, ATE %.4f m (%.2f%%), %d optimizations merged\n", s.estimate.size(),
+              e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m, s.ba_merges);
+  EXPECT_LT(e.ate_rmse_m, 0.02 * e.length_m);
+}
+
 TEST(MonocularOdometry, RejectsAMapThatFailsProbation) {
-  SyntheticSequence sequence(12);
-  MonocularOdometry odometry(OdometryConfig{}, InitializerConfig{}, kFocal);
+  SyntheticSequence sequence(slab(12), sideways, 12);
+  MonocularOdometry odometry(synchronous(), InitializerConfig{}, kFocal);
   int i = 0;
   for (; i < 200; ++i) {
     if (odometry.process(sequence.frame(i, 0.3)).event == OdometryEvent::Initialized) break;
@@ -119,6 +193,54 @@ TEST(MonocularOdometry, RejectsAMapThatFailsProbation) {
   EXPECT_FALSE(r.has_pose);
   EXPECT_EQ(r.segment, 1);
   EXPECT_TRUE(odometry.map().empty());
+}
+
+TEST(MonocularOdometry, ProvisionalPointsCarryTrackingThroughPureRotation) {
+  SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
+  const RunStats s = run(sequence, synchronous(), 270);
+  EXPECT_EQ(s.initialized, 1);
+  EXPECT_EQ(s.lost, 0);
+  EXPECT_GT(s.provisional, 0);
+
+  // Orientation along the whole run, after aligning the estimate to the truth.
+  const SegmentEvaluation e = evaluateSegment(s.estimate, s.truth, EvaluationOptions{});
+  double worst = 0.0;
+  for (size_t k = 0; k < s.estimate.size(); ++k) {
+    worst = std::max(worst, rotationAngleDeg(e.alignment.R * s.estimate[k].R, s.truth[k].R));
+  }
+  std::printf("[ odometry ] rotation run: %zu poses, %d provisional points, worst orientation error %.2f deg\n",
+              s.estimate.size(), s.provisional, worst);
+  EXPECT_LT(worst, 3.0);
+}
+
+TEST(MonocularOdometry, WithoutProvisionalPointsPureRotationLosesTracking) {
+  // Control for the test above.
+  SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
+  OdometryConfig config = synchronous();
+  config.provisional_trigger_points = 0;
+  EXPECT_GE(run(sequence, config, 270).lost, 1);
+}
+
+TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {
+  // Two frames without features force a tracking loss in the middle of the run.
+  SyntheticSequence sequence(slab(31), sideways, 31);
+  const auto blank = [](int i) { return i == 120 || i == 121; };
+  const RunStats chained = run(sequence, synchronous(), 260, blank);
+  EXPECT_EQ(chained.lost, 1);
+  EXPECT_EQ(chained.chained, 1);
+
+  OdometryConfig unchained_config = synchronous();
+  unchained_config.chain_segments = false;
+  SyntheticSequence again(slab(31), sideways, 31);
+  const RunStats unchained = run(again, unchained_config, 260, blank);
+
+  // One alignment for the whole run: only a chained trajectory stays consistent.
+  const SegmentEvaluation c = evaluateSegment(chained.estimate, chained.truth, EvaluationOptions{});
+  const SegmentEvaluation u = evaluateSegment(unchained.estimate, unchained.truth, EvaluationOptions{});
+  std::printf("[ odometry ] after a loss, single alignment: chained ATE %.3f m (%.1f%%), unchained %.3f m\n",
+              c.ate_rmse_m, 100 * c.ate_rmse_m / c.length_m, u.ate_rmse_m);
+  EXPECT_LT(c.ate_rmse_m, 0.03 * c.length_m);
+  EXPECT_GT(u.ate_rmse_m, 3.0 * c.ate_rmse_m);
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <map>
+#include <memory>
 
 namespace myvo {
 
@@ -194,7 +195,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
                                         const std::unordered_set<int64_t>& fixed) {
   if (keyframes.size() < 2) return;
   const Keyframe& oldest = keyframes.front();
-  const bool oldest_fixed = fixed.count(oldest.index) > 0;
+  const bool marginalize_pose = !fixed.count(oldest.index);
 
   // Points hosted by the leaving keyframe: every point it still observes with an unused
   // observation (it is the oldest keyframe, so nobody saw them earlier in the window).
@@ -210,76 +211,105 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
     }
   }
 
-  std::map<int64_t, Vector6d> poses;
-  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(kf.cam_from_world);
-  std::unordered_map<int64_t, Eigen::Vector3d> points;
-
-  ceres::Problem problem;
-  // Every unused residual of the hosted points (a single observation carries no depth
-  // information and would make H_mm singular, so such points are simply dropped).
+  // Pose system over every variable keyframe, the leaving one first. Each reprojection
+  // residual touches one pose and one point, so the information is accumulated block by
+  // block and every point is eliminated with its own 3x3 inverse: memory and time grow
+  // linearly with the number of points (a dense Jacobian would not fit for thousands).
+  std::vector<int64_t> order;
+  if (marginalize_pose) order.push_back(oldest.index);
   for (const auto& kf : keyframes) {
-    for (const auto& [id, observed] : kf.observations) {
-      const auto it = hosted.find(id);
-      if (it == hosted.end() || it->second < 2 || !usable(kf, map.at(id))) continue;
-      if (!points.count(id)) points[id] = map.at(id).position;
-      problem.AddResidualBlock(ReprojectionError::create(observed, focal_px_), new ceres::HuberLoss(config_.huber_px),
-                               poses[kf.index].data(), points[id].data());
+    if (kf.index != oldest.index && !fixed.count(kf.index)) order.push_back(kf.index);
+  }
+  std::unordered_map<int64_t, Eigen::Index> slot;
+  for (size_t i = 0; i < order.size(); ++i) slot[order[i]] = static_cast<Eigen::Index>(6 * i);
+  const auto dim = static_cast<Eigen::Index>(6 * order.size());
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(dim, dim);
+  Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
+
+  std::unordered_map<int64_t, Vector6d> poses;
+  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(kf.cam_from_world);
+
+  // The current prior, evaluated at the current estimate.
+  if (!prior_.empty()) {
+    Eigen::VectorXd dx(prior_.x0.size());
+    for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
+      dx.segment<6>(static_cast<Eigen::Index>(6 * i)) =
+          poses.at(prior_.keyframes[i]) - prior_.x0.segment<6>(static_cast<Eigen::Index>(6 * i));
+    }
+    const Eigen::VectorXd r = prior_.J * dx + prior_.r0;
+    for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
+      const auto si = slot.find(prior_.keyframes[i]);
+      if (si == slot.end()) continue;
+      const auto Ji = prior_.J.middleCols(static_cast<Eigen::Index>(6 * i), 6);
+      b.segment<6>(si->second) += Ji.transpose() * r;
+      for (size_t j = 0; j < prior_.keyframes.size(); ++j) {
+        const auto sj = slot.find(prior_.keyframes[j]);
+        if (sj == slot.end()) continue;
+        H.block<6, 6>(si->second, sj->second) +=
+            Ji.transpose() * prior_.J.middleCols(static_cast<Eigen::Index>(6 * j), 6);
+      }
     }
   }
-  if (!prior_.empty()) {
-    std::vector<double*> blocks;
-    for (int64_t k : prior_.keyframes) blocks.push_back(poses[k].data());
-    problem.AddResidualBlock(new PriorCost(prior_), nullptr, blocks);
-  }
-  for (auto& [index, pose] : poses) {
-    if (problem.HasParameterBlock(pose.data()) && fixed.count(index)) problem.SetParameterBlockConstant(pose.data());
+
+  // Hosted points: accumulate, then eliminate each one (Schur complement).
+  const double delta2 = config_.huber_px * config_.huber_px;
+  for (const auto& [id, count] : hosted) {
+    if (count < 2) continue;  // a single observation carries no depth information
+    const Eigen::Vector3d point = map.at(id).position;
+    Eigen::Matrix3d H_ll = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d b_l = Eigen::Vector3d::Zero();
+    std::vector<std::pair<Eigen::Index, Eigen::Matrix<double, 6, 3>>> H_pl;
+    for (const auto& kf : keyframes) {
+      const auto obs = kf.observations.find(id);
+      if (obs == kf.observations.end() || !usable(kf, map.at(id))) continue;
+      const std::unique_ptr<ceres::CostFunction> cost(ReprojectionError::create(obs->second, focal_px_));
+      const Vector6d& pose = poses.at(kf.index);
+      const double* parameters[] = {pose.data(), point.data()};
+      Eigen::Vector2d r;
+      Eigen::Matrix<double, 2, 6, Eigen::RowMajor> J_p;
+      Eigen::Matrix<double, 2, 3, Eigen::RowMajor> J_l;
+      double* jacobians[] = {J_p.data(), J_l.data()};
+      if (!cost->Evaluate(parameters, r.data(), jacobians)) continue;
+      // Huber as iteratively reweighted least squares: w = rho'(s).
+      const double s = r.squaredNorm();
+      const double w = s > delta2 ? std::sqrt(delta2 / s) : 1.0;
+      H_ll += w * J_l.transpose() * J_l;
+      b_l += w * J_l.transpose() * r;
+      const auto ps = slot.find(kf.index);
+      if (ps == slot.end()) continue;  // fixed pose: constant
+      H.block<6, 6>(ps->second, ps->second) += w * J_p.transpose() * J_p;
+      b.segment<6>(ps->second) += w * J_p.transpose() * r;
+      H_pl.emplace_back(ps->second, w * J_p.transpose() * J_l);
+    }
+    const Eigen::Matrix3d H_ll_inv =
+        (H_ll + 1e-9 * std::max(1.0, H_ll.trace()) * Eigen::Matrix3d::Identity()).inverse();
+    for (const auto& [si, A] : H_pl) {
+      const Eigen::Matrix<double, 6, 3> A_inv = A * H_ll_inv;
+      b.segment<6>(si) -= A_inv * b_l;
+      for (const auto& [sj, B] : H_pl) H.block<6, 6>(si, sj) -= A_inv * B.transpose();
+    }
   }
 
   // From now on only observations from future keyframes may be used for these points.
   for (const auto& entry : hosted) map.at(entry.first).marginalized_until = keyframes.back().index;
 
-  // Column order: marginalized blocks first, then the poses that stay.
-  std::vector<double*> blocks;
-  const bool marginalize_pose = !oldest_fixed && problem.HasParameterBlock(poses[oldest.index].data());
-  if (marginalize_pose) blocks.push_back(poses[oldest.index].data());
-  for (auto& entry : points) blocks.push_back(entry.second.data());
-  const auto marginalized_dim = static_cast<Eigen::Index>((marginalize_pose ? 6 : 0) + 3 * points.size());
-  std::vector<int64_t> kept;
-  for (auto& [index, pose] : poses) {
-    if (index == oldest.index || fixed.count(index) || !problem.HasParameterBlock(pose.data())) continue;
-    blocks.push_back(pose.data());
-    kept.push_back(index);
-  }
-  if (marginalized_dim == 0 || kept.empty() || problem.NumResidualBlocks() == 0) {
-    // Nothing to fold in, or nothing left to carry the information: keep only what
-    // still refers to poses that remain.
-    if (marginalized_dim > 0 || kept.empty()) prior_ = MarginalizationPrior{};
+  // Eliminate the leaving pose, if it is a variable.
+  const Eigen::Index m = marginalize_pose ? 6 : 0;
+  const Eigen::Index k = dim - m;
+  if (k == 0) {
+    prior_ = MarginalizationPrior{};
     return;
   }
-
-  ceres::Problem::EvaluateOptions evaluate;
-  evaluate.parameter_blocks = blocks;
-  evaluate.apply_loss_function = true;
-  std::vector<double> residuals;
-  ceres::CRSMatrix crs;
-  problem.Evaluate(evaluate, nullptr, &residuals, nullptr, &crs);
-
-  Eigen::MatrixXd J = Eigen::MatrixXd::Zero(crs.num_rows, crs.num_cols);
-  for (int r = 0; r < crs.num_rows; ++r) {
-    for (int k = crs.rows[r]; k < crs.rows[r + 1]; ++k) J(r, crs.cols[k]) = crs.values[k];
+  Eigen::MatrixXd H_prior = H.bottomRightCorner(k, k);
+  Eigen::VectorXd b_prior = b.tail(k);
+  if (m > 0) {
+    Eigen::Matrix<double, 6, 6> H_mm = H.topLeftCorner<6, 6>();
+    H_mm.diagonal().array() += 1e-9 * std::max(1.0, H_mm.diagonal().maxCoeff());
+    const Eigen::LDLT<Eigen::Matrix<double, 6, 6>> solver(H_mm);
+    const Eigen::MatrixXd H_mk = H.topRightCorner(6, k);
+    H_prior -= H_mk.transpose() * solver.solve(H_mk);
+    b_prior -= H_mk.transpose() * solver.solve(b.head<6>());
   }
-  const Eigen::VectorXd r = Eigen::Map<Eigen::VectorXd>(residuals.data(), static_cast<Eigen::Index>(residuals.size()));
-  const Eigen::MatrixXd H = J.transpose() * J;
-  const Eigen::VectorXd b = J.transpose() * r;
-
-  // Schur complement onto the kept poses.
-  const Eigen::Index m = marginalized_dim, k = H.rows() - m;
-  Eigen::MatrixXd H_mm = H.topLeftCorner(m, m);
-  H_mm.diagonal().array() += 1e-8 * std::max(1.0, H_mm.diagonal().maxCoeff());
-  const Eigen::LDLT<Eigen::MatrixXd> solver(H_mm);
-  const Eigen::MatrixXd H_mk = H.topRightCorner(m, k);
-  Eigen::MatrixXd H_prior = H.bottomRightCorner(k, k) - H_mk.transpose() * solver.solve(H_mk);
-  const Eigen::VectorXd b_prior = b.tail(k) - H_mk.transpose() * solver.solve(b.head(m));
   H_prior = 0.5 * (H_prior + H_prior.transpose());
 
   // H = J^T J and b = J^T r0 with J = sqrt(S) V^T over the significant eigenvalues.
@@ -291,17 +321,19 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
     if (S[i] > threshold) keep.push_back(i);
   }
   MarginalizationPrior prior;
-  prior.keyframes = kept;
+  prior.keyframes.assign(order.begin() + (marginalize_pose ? 1 : 0), order.end());
   prior.J.resize(static_cast<Eigen::Index>(keep.size()), k);
   prior.r0.resize(static_cast<Eigen::Index>(keep.size()));
   for (size_t row = 0; row < keep.size(); ++row) {
     const auto i = keep[row];
-    const double s = std::sqrt(S[i]);
-    prior.J.row(static_cast<Eigen::Index>(row)) = s * eigen.eigenvectors().col(i).transpose();
-    prior.r0[static_cast<Eigen::Index>(row)] = eigen.eigenvectors().col(i).dot(b_prior) / s;
+    const double sq = std::sqrt(S[i]);
+    prior.J.row(static_cast<Eigen::Index>(row)) = sq * eigen.eigenvectors().col(i).transpose();
+    prior.r0[static_cast<Eigen::Index>(row)] = eigen.eigenvectors().col(i).dot(b_prior) / sq;
   }
   prior.x0.resize(k);
-  for (size_t i = 0; i < kept.size(); ++i) prior.x0.segment<6>(static_cast<Eigen::Index>(6 * i)) = poses[kept[i]];
+  for (size_t i = 0; i < prior.keyframes.size(); ++i) {
+    prior.x0.segment<6>(static_cast<Eigen::Index>(6 * i)) = poses.at(prior.keyframes[i]);
+  }
   prior_ = std::move(prior);
 }
 

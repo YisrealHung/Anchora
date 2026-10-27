@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
 
     const bool headless = args.has("headless");
     const int max_frames = args.getInt("max-frames", 0);
-    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, initialized = 0;
+    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, initialized = 0, provisional = 0, upgraded = 0;
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
     int written_segment = -1;
@@ -126,14 +126,18 @@ int main(int argc, char** argv) {
         if (result.event != OdometryEvent::None) {
           std::cout << "[vo] frame " << frames - 1 << ": " << toString(result.event);
           if (result.event == OdometryEvent::Initialized) {
-            std::cout << " (" << toString(result.init.result.model) << ", " << result.map_points << " points)";
+            std::cout << " (" << toString(result.init.result.model) << ", " << result.map_points << " points"
+                      << (result.chained ? ", continues the previous segment" : "") << ")";
           } else {
             std::cout << " (" << result.pnp_inliers << "/" << result.pnp_correspondences << " PnP inliers)";
           }
           std::cout << ", segment " << result.segment << "\n";
         }
         if (result.keyframe_inserted) ++keyframes;
-        if (result.event == OdometryEvent::Initialized) path.clear();
+        provisional += result.provisional_points;
+        upgraded += result.upgraded_points;
+        // A chained segment continues in the same frame, so the drawn path continues too.
+        if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();
 
         if (result.has_pose) {
           ++posed;
@@ -142,10 +146,12 @@ int main(int argc, char** argv) {
               trajectory << "# segment " << result.segment << "\n";
               written_segment = result.segment;
             }
-            if (result.reference_pose_emitted) writeTumPose(trajectory, worldFromCam(result.reference_timestamp_ns, Pose{}));
+            if (result.reference_pose_emitted) {
+              writeTumPose(trajectory, worldFromCam(result.reference_timestamp_ns, result.reference_cam_from_world));
+            }
             writeTumPose(trajectory, worldFromCam(result.timestamp_ns, result.cam_from_world));
           }
-          if (result.reference_pose_emitted) path.push_back(Eigen::Vector3d::Zero());
+          if (result.reference_pose_emitted) path.push_back(result.reference_cam_from_world.centerInA());
           path.push_back(result.cam_from_world.centerInA());
         }
         if (csv) {
@@ -213,6 +219,7 @@ int main(int argc, char** argv) {
               << "initializations        " << initialized << " (rejected in probation " << rejected
               << ", tracking lost " << lost << ")\n"
               << "keyframes inserted     " << keyframes << "\n"
+              << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
     return 0;

@@ -4,9 +4,10 @@ A CPU real-time visual odometry library under the Apache-2.0 license, written fr
 published papers only (no GPL code). Development plan, architecture and phases: see
 the development report and `docs/design/`.
 
-Status: phase 0–5 (project setup, camera models, calibration tooling, recording,
+Status: phase 0–6 (project setup, camera models, calibration tooling, recording,
 front-end feature tracking, monocular initialization, PnP tracking with keyframes,
-sliding-window bundle adjustment with marginalization).
+sliding-window bundle adjustment with marginalization in a background thread,
+rotation-only handling and segment chaining after tracking loss).
 
 ## Layout
 
@@ -106,8 +107,10 @@ myvo_eval --estimate traj.txt --groundtruth <TUM sequence dir>/groundtruth.txt
 ```
 
 Parameters: `config/frontend.yaml`, `config/initializer.yaml`, `config/odometry.yaml`.
-A monocular trajectory has no metric scale; after tracking is lost the odometry
-re-initializes and starts a new segment with its own scale.
+A monocular trajectory has no metric scale. After tracking is lost the odometry
+re-initializes and starts a new segment; if the loss lasted under a second, the new
+segment continues in the previous one's frame and scale (`--merge-segments` in
+myvo_eval evaluates such a trajectory with a single alignment).
 
 ## Validation on public data
 
