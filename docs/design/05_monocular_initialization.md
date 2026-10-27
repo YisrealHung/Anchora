@@ -39,7 +39,7 @@ class MonocularInitializer {
 1. 第一個特徵數 ≥ `min_features` 的幀設為參考幀。
 2. 之後每一幀取出與參考幀相同 ID 的追蹤點。共同點數 < `min_features`，或少於參考幀的
    `min_track_ratio`，代表參考幀已經太舊，改用目前幀當新的參考幀。
-3. 共同點的像素位移中位數 < `min_disparity_px`（預設 20 px）時不嘗試，等相機移動更多。
+3. 共同點的像素位移中位數 < `min_disparity_px`（預設 30 px）時不嘗試，等相機移動更多。
 4. 否則執行兩視圖初始化；失敗就保留參考幀，下一幀再試。
 
 ## 兩視圖初始化
@@ -71,7 +71,10 @@ GRIC 會正確偏好 H；一般場景下 H 的殘差會變大，E 勝出。
 
 ### 3. 位姿假設與三角化檢驗
 - E 分解出 4 組 (R, t)；H 分解（Malis & Vargas）出最多 4 組 (R, t, n)。
-- 每組假設都用同一套檢驗：對 RANSAC 內點做線性三角化（DLT，Hartley & Zisserman 12.2），
+- 每組假設都用同一套檢驗：對 **E 與 H 內點的聯集**做線性三角化（DLT，Hartley & Zisserman 12.2）。
+  用聯集而不只用所選模型的內點，是因為 H 分解出的兩組可行解對平面上的點解釋得一樣好，
+  只有不在主平面上的點（E 的內點、H 的外點）能分辨它們（TUM 驗證中發現，見
+  `docs/validation/2026-10-27_tum_fr1_xyz.md`）。
   只接受同時滿足下列條件的點：
   - 兩個視圖中深度皆 > 0；
   - 兩個視圖的重投影誤差 < `max_reprojection_px`；
@@ -81,7 +84,7 @@ GRIC 會正確偏好 H；一般場景下 H 的殘差會變大，E 勝出。
 
 ### 4. 接受條件
 - 合格點數 ≥ `min_triangulated`（預設 50）。
-- 合格點的視差角中位數 ≥ `min_median_parallax_deg`（預設 1.5°）。
+- 合格點的視差角中位數 ≥ `min_median_parallax_deg`（預設 2.5°）。
 
 純旋轉的判定不依賴三角化：用最佳假設的 R 把目前幀的視線轉回參考幀，計算與參考幀視線的
 夾角中位數（「扣除旋轉後的視差」）。純旋轉時這個值 ≈ 0，直接以「視差不足」失敗。
@@ -97,12 +100,12 @@ GRIC 會正確偏好 H；一般場景下 H 的殘差會變大，E 勝出。
 | --- | --- | --- |
 | min_features | 100 | 參考幀與共同點的最少數量 |
 | min_track_ratio | 0.5 | 共同點 / 參考幀特徵數低於此值就換參考幀 |
-| min_disparity_px | 20 | 位移中位數低於此值就不嘗試 |
+| min_disparity_px | 30 | 位移中位數低於此值就不嘗試（TUM 驗證後由 20 調整） |
 | sigma_px | 1.0 | GRIC 與 RANSAC 的量測誤差 |
 | ransac_threshold_px | 2.0 | E、H 的 RANSAC 門檻 |
 | max_reprojection_px | 2.0 | 三角化點的重投影誤差上限 |
 | min_point_parallax_deg | 0.5 | 單點視差角下限 |
-| min_median_parallax_deg | 1.5 | 合格點視差角中位數下限 |
+| min_median_parallax_deg | 2.5 | 合格點視差角中位數下限（TUM 驗證後由 1.5 調整） |
 | min_triangulated | 50 | 合格點數下限 |
 | max_ambiguity_ratio | 0.7 | 第二名 / 最佳合格點數的上限 |
 

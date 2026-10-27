@@ -1,10 +1,16 @@
 // Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
 #include "myvo/initialization/monocular_initializer.hpp"
 
+#include "myvo/calibration/importers.hpp"
+
 #include <opencv2/calib3d.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <map>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace myvo {
@@ -64,6 +70,40 @@ Hypothesis evaluate(const Pose& pose, const std::vector<Correspondence>& matches
 }
 
 }  // namespace
+
+InitializerConfig loadInitializerConfig(const std::string& path) {
+  InitializerConfig c;
+  const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {
+      {"min_features", [&](const YAML::Node& n) { c.min_features = n.as<int>(); }},
+      {"min_track_ratio", [&](const YAML::Node& n) { c.min_track_ratio = n.as<double>(); }},
+      {"min_disparity_px", [&](const YAML::Node& n) { c.min_disparity_px = n.as<double>(); }},
+      {"sigma_px", [&](const YAML::Node& n) { c.sigma_px = n.as<double>(); }},
+      {"ransac_threshold_px", [&](const YAML::Node& n) { c.ransac_threshold_px = n.as<double>(); }},
+      {"max_reprojection_px", [&](const YAML::Node& n) { c.max_reprojection_px = n.as<double>(); }},
+      {"min_point_parallax_deg", [&](const YAML::Node& n) { c.min_point_parallax_deg = n.as<double>(); }},
+      {"min_median_parallax_deg", [&](const YAML::Node& n) { c.min_median_parallax_deg = n.as<double>(); }},
+      {"min_triangulated", [&](const YAML::Node& n) { c.min_triangulated = n.as<int>(); }},
+      {"max_ambiguity_ratio", [&](const YAML::Node& n) { c.max_ambiguity_ratio = n.as<double>(); }},
+  };
+  YAML::Node root;
+  try {
+    root = YAML::Load(readTextFile(path));
+  } catch (const YAML::Exception& e) {
+    throw std::runtime_error(path + " is not valid YAML: " + e.what());
+  }
+  if (!root.IsMap()) throw std::runtime_error(path + ": expected a map of initializer parameters");
+  for (const auto& entry : root) {
+    const std::string key = entry.first.as<std::string>();
+    const auto field = fields.find(key);
+    if (field == fields.end()) throw std::runtime_error(path + ": unknown initializer parameter '" + key + "'");
+    try {
+      field->second(entry.second);
+    } catch (const YAML::Exception&) {
+      throw std::runtime_error(path + ": bad value for '" + key + "'");
+    }
+  }
+  return c;
+}
 
 const char* toString(InitFailure failure) {
   switch (failure) {
@@ -154,9 +194,14 @@ InitializationResult initializeTwoView(const std::vector<Correspondence>& matche
       poses.push_back({toEigen3(R), -tv});
     }
   }
-  const cv::Mat& mask = use_h ? mask_h : mask_e;
-  std::vector<uchar> inliers(matches.size());
-  for (size_t i = 0; i < matches.size(); ++i) inliers[i] = mask.at<uchar>(static_cast<int>(i)) ? 1 : 0;
+  // Hypotheses are scored on the union of both models' inliers. A homography decomposes
+  // into two physically valid poses that explain the on-plane points equally well; points
+  // off the dominant plane (E inliers that H rejects) are what tell them apart.
+  std::vector<uchar> inliers(matches.size(), 0);
+  for (size_t i = 0; i < matches.size(); ++i) {
+    const int k = static_cast<int>(i);
+    inliers[i] = ((has_e && mask_e.at<uchar>(k)) || (has_h && mask_h.at<uchar>(k))) ? 1 : 0;
+  }
 
   std::vector<Hypothesis> hypotheses;
   for (const auto& pose : poses) hypotheses.push_back(evaluate(pose, matches, inliers, focal_px, config));

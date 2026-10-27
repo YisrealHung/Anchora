@@ -90,6 +90,16 @@ Each attempt prints the chosen model (essential / homography), GRIC scores, para
 the failure reason if any. The PLY file (landmarks plus both camera centers) opens in
 MeshLab or CloudCompare.
 
+## Validation on public data
+
+```powershell
+myvo_track --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --headless --init --init-repeat --init-log init.csv
+python scripts/eval_init_tum.py init.csv <TUM sequence dir>/groundtruth.txt
+```
+
+Results and the parameter study are in `docs/validation/`. Datasets are kept outside the
+repository and are not redistributed.
+
 ## License gate
 
 `scripts/check_licenses.py` fails on any GPL / LGPL / AGPL dependency and on source

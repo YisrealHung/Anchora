@@ -16,15 +16,18 @@ namespace myvo {
 struct InitializerConfig {
   int min_features = 100;
   double min_track_ratio = 0.5;
-  double min_disparity_px = 20.0;
+  double min_disparity_px = 30.0;
   double sigma_px = 1.0;
   double ransac_threshold_px = 2.0;
   double max_reprojection_px = 2.0;
   double min_point_parallax_deg = 0.5;
-  double min_median_parallax_deg = 1.5;
+  double min_median_parallax_deg = 2.5;
   int min_triangulated = 50;
   double max_ambiguity_ratio = 0.7;
 };
+
+// Reads the keys present in a YAML file over the defaults; unknown keys are an error.
+InitializerConfig loadInitializerConfig(const std::string& path);
 
 enum class InitFailure {
   None,

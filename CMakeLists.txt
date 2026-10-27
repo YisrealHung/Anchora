@@ -56,6 +56,7 @@ if(MYVO_BUILD_TOOLS)
     src/io/webcam_source.cpp
     src/io/euroc_source.cpp
     src/io/recorder.cpp
+    src/io/tum_source.cpp
     src/calibration/board.cpp
     src/calibration/calibrator.cpp
     src/calibration/validator.cpp
@@ -95,7 +96,8 @@ if(MYVO_BUILD_TESTS)
   gtest_discover_tests(myvo_core_tests)
 
   if(MYVO_BUILD_TOOLS)
-    add_executable(myvo_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp)
+    add_executable(myvo_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
+                                     tests/test_io.cpp)
     target_link_libraries(myvo_vision_tests PRIVATE myvo_vision GTest::gtest_main)
     gtest_discover_tests(myvo_vision_tests)
   endif()

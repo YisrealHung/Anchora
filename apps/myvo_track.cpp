@@ -9,6 +9,7 @@
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/initialization/monocular_initializer.hpp"
 #include "myvo/io/euroc_source.hpp"
+#include "myvo/io/tum_source.hpp"
 #include "myvo/io/webcam_source.hpp"
 
 #include <opencv2/highgui.hpp>
@@ -29,11 +30,12 @@ using app::Args;
 
 namespace {
 
-constexpr const char* kUsage = R"(myvo_track (--camera N | --euroc DIR) [options]
+constexpr const char* kUsage = R"(myvo_track (--camera N | --euroc DIR | --tum DIR) [options]
 
 Sources:
   --camera N              webcam index (--width 640 --height 480 --fps 30)
   --euroc DIR             EuRoC dataset or myvo_record folder (--cam cam0)
+  --tum DIR               TUM RGB-D sequence (color images listed in rgb.txt)
 Calibration (optional; without it RANSAC uses the fundamental matrix in pixels):
   --rig rig.yaml          [--camera-name color] [--allow-rescale]
 Other:
@@ -45,6 +47,10 @@ Other:
 Monocular initialization (needs --rig):
   --init                  try two-view initialization; landmarks are colored by depth
   --ply FILE              write the initial map and both camera centers as a PLY point cloud
+  --init-log FILE         CSV of every successful initialization (timestamps, model, R, t),
+                          for scripts/eval_init_tum.py
+  --init-repeat           after a success, log it and start a new initialization
+  --init-config FILE      initializer parameters (see config/initializer.yaml)
 Keys: Q quit, SPACE pause, G toggle grid, R restart initialization.
 )";
 
@@ -122,16 +128,21 @@ void drawGrid(cv::Mat& canvas, const FrontendConfig& config) {
 int main(int argc, char** argv) {
   try {
     const Args args(argc, argv, 1);
-    if (args.has("help") || (!args.has("camera") && !args.has("euroc"))) {
+    if (args.has("help") || (!args.has("camera") && !args.has("euroc") && !args.has("tum"))) {
       std::cout << kUsage;
       return args.has("help") ? 0 : 1;
     }
-    args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "rig", "camera-name", "allow-rescale",
-                    "config", "headless", "max-frames", "csv", "trail", "init", "ply", "help"});
+    args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
+                    "allow-rescale", "config", "headless", "max-frames", "csv", "trail", "init", "ply", "init-log",
+                    "init-repeat", "init-config", "help"});
     if (args.has("init") && !args.has("rig")) throw std::runtime_error("--init needs a calibration (--rig)");
 
     std::unique_ptr<ImageSource> source;
-    if (args.has("euroc")) {
+    if (args.has("tum")) {
+      auto tum = std::make_unique<TumSource>(args.get("tum"));
+      std::cout << "TUM sequence " << args.get("tum") << ": " << tum->size() << " frames\n";
+      source = std::move(tum);
+    } else if (args.has("euroc")) {
       auto euroc = std::make_unique<EurocSource>(args.get("euroc"), args.get("cam", "cam0"));
       std::cout << "sequence " << args.get("euroc") << ": " << euroc->size() << " frames\n";
       source = std::move(euroc);
@@ -168,12 +179,23 @@ int main(int argc, char** argv) {
 
     const bool use_init = args.has("init");
     std::unique_ptr<MonocularInitializer> initializer;
-    if (use_init) initializer = std::make_unique<MonocularInitializer>(InitializerConfig{}, camera->fx());
+    if (use_init) {
+      const InitializerConfig init_config =
+          args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{};
+      initializer = std::make_unique<MonocularInitializer>(init_config, camera->fx());
+    }
     bool initialized = false;
     InitializationResult initial_map;
     std::unordered_map<int64_t, Eigen::Vector3d> landmark_by_id;
-    int init_attempts = 0, init_frame = -1;
+    int init_attempts = 0, init_frame = -1, init_successes = 0;
     std::map<std::string, int> init_failures;
+    const bool init_repeat = args.has("init-repeat");
+    std::ofstream init_log;
+    if (args.has("init-log")) {
+      init_log.open(args.get("init-log"), std::ios::binary);
+      if (!init_log) throw std::runtime_error("cannot write " + args.get("init-log"));
+      init_log << "ref_ns,cur_ns,model,points,median_parallax_deg,r00,r01,r02,r10,r11,r12,r20,r21,r22,t0,t1,t2\n";
+    }
 
     const bool headless = args.has("headless");
     const int max_frames = args.getInt("max-frames", 0);
@@ -204,8 +226,20 @@ int main(int argc, char** argv) {
             ++init_attempts;
             printAttempt(status);
             if (status.result.success) {
-              initialized = true;
-              init_frame = summary.frames;
+              ++init_successes;
+              if (init_log) {
+                const Pose& p = status.result.cur_from_ref;
+                init_log << status.reference_timestamp_ns << "," << result.timestamp_ns << ","
+                         << toString(status.result.model) << "," << status.result.landmarks.size() << ","
+                         << std::setprecision(10) << status.result.median_parallax_deg;
+                for (int r = 0; r < 3; ++r) {
+                  for (int c = 0; c < 3; ++c) init_log << "," << p.R(r, c);
+                }
+                init_log << "," << p.t.x() << "," << p.t.y() << "," << p.t.z() << "\n";
+              }
+              initialized = !init_repeat;
+              if (init_repeat) initializer->reset();
+              if (init_frame < 0) init_frame = summary.frames;
               initial_map = status.result;
               landmark_by_id.clear();
               for (const auto& l : initial_map.landmarks) landmark_by_id[l.id] = l.position;
@@ -338,9 +372,9 @@ int main(int argc, char** argv) {
               << "front-end time mean / p95 " << mean_ms << " / " << p95_ms << " ms\n";
     if (use_init) {
       std::cout << "initialization attempts    " << init_attempts << "\n";
-      if (initialized) {
-        std::cout << "initialized at frame       " << init_frame << " (" << toString(initial_map.model) << ", "
-                  << initial_map.landmarks.size() << " points)\n";
+      if (init_successes > 0) {
+        std::cout << "successes                  " << init_successes << "\n"
+                  << "first success at frame     " << init_frame << "\n";
       } else {
         std::cout << "not initialized\n";
       }

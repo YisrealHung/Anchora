@@ -1,0 +1,72 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#include "myvo/io/euroc_source.hpp"
+#include "myvo/io/recorder.hpp"
+#include "myvo/io/tum_source.hpp"
+
+#include <gtest/gtest.h>
+#include <opencv2/imgcodecs.hpp>
+
+#include <filesystem>
+#include <fstream>
+
+namespace myvo {
+namespace {
+
+namespace fs = std::filesystem;
+
+fs::path freshDir(const std::string& name) {
+  const fs::path dir = fs::temp_directory_path() / name;
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  return dir;
+}
+
+TEST(ParseSecondsToNs, KeepsEveryDigit) {
+  EXPECT_EQ(parseSecondsToNs("1305031102.175304"), 1305031102175304000LL);
+  EXPECT_EQ(parseSecondsToNs("12"), 12000000000LL);
+  EXPECT_EQ(parseSecondsToNs("0.000000001"), 1LL);
+  EXPECT_THROW(parseSecondsToNs("1.0000000001"), std::runtime_error);
+  EXPECT_THROW(parseSecondsToNs("abc"), std::runtime_error);
+}
+
+TEST(TumSource, ReadsRgbList) {
+  const fs::path root = freshDir("myvo_tum_test");
+  fs::create_directories(root / "rgb");
+  const cv::Mat image(48, 64, CV_8UC3, cv::Scalar(10, 20, 30));
+  cv::imwrite((root / "rgb" / "1.500000.png").string(), image);
+  cv::imwrite((root / "rgb" / "1.533333.png").string(), image);
+  std::ofstream(root / "rgb.txt") << "# color images\n# timestamp filename\n"
+                                     "1.500000 rgb/1.500000.png\n1.533333 rgb/1.533333.png\n";
+
+  TumSource source(root.string());
+  EXPECT_EQ(source.size(), 2u);
+  EXPECT_EQ(source.width(), 64);
+  ImageFrame frame;
+  ASSERT_TRUE(source.next(&frame));
+  EXPECT_EQ(frame.timestamp_ns, 1500000000LL);
+  ASSERT_TRUE(source.next(&frame));
+  EXPECT_EQ(frame.timestamp_ns, 1533333000LL);
+  EXPECT_FALSE(source.next(&frame));
+}
+
+TEST(Recorder, RoundTripsThroughEurocSource) {
+  const fs::path root = freshDir("myvo_record_test");
+  {
+    Recorder recorder(root.string());
+    for (int64_t t : {100LL, 200LL, 300LL}) {
+      recorder.write({t, cv::Mat(30, 40, CV_8UC1, cv::Scalar(static_cast<double>(t % 256)))});
+    }
+    EXPECT_EQ(recorder.count(), 3u);
+  }
+  EurocSource source(root.string());
+  ASSERT_EQ(source.size(), 3u);
+  ImageFrame frame;
+  for (int64_t t : {100LL, 200LL, 300LL}) {
+    ASSERT_TRUE(source.next(&frame));
+    EXPECT_EQ(frame.timestamp_ns, t);
+    EXPECT_EQ(frame.image.at<uchar>(0, 0), t % 256);
+  }
+}
+
+}  // namespace
+}  // namespace myvo

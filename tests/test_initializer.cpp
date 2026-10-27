@@ -177,7 +177,9 @@ TrackedFrame frameFrom(const std::map<int64_t, Eigen::Vector3d>& points, const P
 
 TEST(MonocularInitializer, WaitsForDisparityThenInitializes) {
   const Synthetic s = makeScene(Scene::General, generalMotion(), 200, 0.0, 0.0, 5);
-  MonocularInitializer initializer(InitializerConfig{}, kFocal);
+  InitializerConfig config;
+  config.min_disparity_px = 15.0;  // below this scene's motion, whatever the default is
+  MonocularInitializer initializer(config, kFocal);
 
   EXPECT_TRUE(initializer.addFrame(frameFrom(s.truth, Pose{}, 0)).reference_changed);
 
@@ -185,7 +187,7 @@ TEST(MonocularInitializer, WaitsForDisparityThenInitializes) {
   small.t = Eigen::Vector3d(-0.02, 0, 0);  // ~2-3 px: below the disparity threshold
   const InitializerStatus waiting = initializer.addFrame(frameFrom(s.truth, small, 1));
   EXPECT_FALSE(waiting.attempted);
-  EXPECT_LT(waiting.disparity_px, InitializerConfig{}.min_disparity_px);
+  EXPECT_LT(waiting.disparity_px, config.min_disparity_px);
 
   const InitializerStatus done = initializer.addFrame(frameFrom(s.truth, generalMotion(), 2));
   ASSERT_TRUE(done.attempted);

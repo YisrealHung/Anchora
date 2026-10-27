@@ -1,0 +1,13 @@
+# TUM RGB-D benchmark, Freiburg 1 color camera (640x480, images NOT undistorted).
+# Intrinsics as published on https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats
+# (d0..d4 = k1, k2, p1, p2, k3). For validation only; the dataset is not shipped with MyVO.
+version: 1
+rig_name: tum_freiburg1
+cameras:
+  color:
+    model: pinhole_radtan
+    resolution: [640, 480]
+    K: [517.3, 516.5, 318.6, 255.3]
+    D: [0.2624, -0.9531, -0.0054, 0.0026, 1.1633]
+    rolling_shutter: true
+    source: tum_rgbd_website
