@@ -6,6 +6,8 @@
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/geometry/two_view.hpp"
 #include "myvo/initialization/monocular_initializer.hpp"
+#include "myvo/odometry/map.hpp"
+#include "myvo/optimization/window_optimizer.hpp"
 
 #include <Eigen/Core>
 
@@ -13,6 +15,7 @@
 #include <deque>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace myvo {
@@ -34,24 +37,11 @@ struct OdometryConfig {
   int max_keyframes = 10;
   double max_reprojection_px = 2.0;
   double min_triangulation_parallax_deg = 1.0;
+  BaConfig ba;
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.
 OdometryConfig loadOdometryConfig(const std::string& path);
-
-struct MapPoint {
-  Eigen::Vector3d position;  // world frame
-  int64_t first_keyframe = 0;
-  int observations = 0;
-  int outlier_streak = 0;
-};
-
-struct Keyframe {
-  int64_t index = 0;
-  int64_t timestamp_ns = 0;
-  Pose cam_from_world;
-  std::unordered_map<int64_t, Eigen::Vector2d> observations;  // track id -> normalized coordinates
-};
 
 enum class OdometryState { Initializing, Probation, Tracking };
 const char* toString(OdometryState state);
@@ -76,6 +66,8 @@ struct OdometryResult {
   bool keyframe_inserted = false;
   int new_points = 0;
   int map_points = 0;
+  bool ba_ran = false;
+  BaStats ba;
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -102,6 +94,8 @@ class MonocularOdometry {
   void dropMap();
   bool shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const;
   void insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result);
+  // Removes points that no longer serve tracking or the window optimization.
+  void pruneMap(const std::unordered_set<int64_t>& alive);
   int triangulateNewPoints(const Keyframe& current);
 
   OdometryConfig config_;
@@ -116,6 +110,8 @@ class MonocularOdometry {
   double probation_ratio_sum_ = 0.0;
   int tracked_at_last_keyframe_ = 0;
   int segment_ = 0;
+  WindowOptimizer optimizer_;
+  std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
 };
 
 }  // namespace myvo

@@ -7,6 +7,11 @@
     "yaml-cpp",
     "gtest",
     {
+      "name": "ceres",
+      "default-features": false,
+      "features": ["schur"]
+    },
+    {
       "name": "opencv4",
       "default-features": false,
       "features": [

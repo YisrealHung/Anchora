@@ -53,6 +53,23 @@ target_link_libraries(myvo_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp)
 # ---------------------------------------------------------------------------
 if(MYVO_BUILD_TOOLS)
   find_package(OpenCV 4.7 REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui calib3d objdetect video)
+  # Built without SuiteSparse / CXSparse / LAPACK (see vcpkg.json); DENSE_SCHUR only.
+  find_package(Ceres CONFIG REQUIRED)
+  # License guard: refuse a Ceres build that links SuiteSparse (LGPL/GPL components).
+  get_target_property(_ceres_includes Ceres::ceres INTERFACE_INCLUDE_DIRECTORIES)
+  set(_ceres_checked FALSE)
+  foreach(_dir IN LISTS _ceres_includes)
+    if(EXISTS "${_dir}/ceres/internal/config.h")
+      file(READ "${_dir}/ceres/internal/config.h" _ceres_config)
+      if(NOT _ceres_config MATCHES "\n#define CERES_NO_SUITESPARSE")
+        message(FATAL_ERROR "Ceres was built with SuiteSparse; MyVO requires a build without it (see vcpkg.json)")
+      endif()
+      set(_ceres_checked TRUE)
+    endif()
+  endforeach()
+  if(NOT _ceres_checked)
+    message(WARNING "Could not find ceres/internal/config.h to verify the build has no SuiteSparse")
+  endif()
 
   add_library(myvo_vision
     src/io/webcam_source.cpp
@@ -69,8 +86,9 @@ if(MYVO_BUILD_TOOLS)
     src/frontend/feature_tracker.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
+    src/optimization/window_optimizer.cpp
   )
-  target_link_libraries(myvo_vision PUBLIC myvo_core ${OpenCV_LIBS})
+  target_link_libraries(myvo_vision PUBLIC myvo_core ${OpenCV_LIBS} Ceres::ceres)
   target_include_directories(myvo_vision PUBLIC ${OpenCV_INCLUDE_DIRS})
 
   add_executable(myvo_calib apps/myvo_calib.cpp)
@@ -107,7 +125,7 @@ if(MYVO_BUILD_TESTS)
 
   if(MYVO_BUILD_TOOLS)
     add_executable(myvo_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
-                                     tests/test_io.cpp tests/test_odometry.cpp)
+                                     tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp)
     target_link_libraries(myvo_vision_tests PRIVATE myvo_vision GTest::gtest_main)
     gtest_discover_tests(myvo_vision_tests)
   endif()

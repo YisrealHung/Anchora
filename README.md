@@ -4,8 +4,9 @@ A CPU real-time visual odometry library under the Apache-2.0 license, written fr
 published papers only (no GPL code). Development plan, architecture and phases: see
 the development report and `docs/design/`.
 
-Status: phase 0–4 (project setup, camera models, calibration tooling, recording,
-front-end feature tracking, monocular initialization, PnP tracking with keyframes).
+Status: phase 0–5 (project setup, camera models, calibration tooling, recording,
+front-end feature tracking, monocular initialization, PnP tracking with keyframes,
+sliding-window bundle adjustment with marginalization).
 
 ## Layout
 
@@ -17,6 +18,7 @@ include/myvo/frontend      grid Shi-Tomasi detection, pyramidal KLT tracker, epi
 include/myvo/geometry      two-view geometry: DLT triangulation, Sampson / transfer errors, GRIC
 include/myvo/initialization  monocular initialization (E vs H by GRIC, pose hypotheses)
 include/myvo/odometry      PnP tracking, keyframes, continuous triangulation
+include/myvo/optimization  sliding-window BA (Ceres, DENSE_SCHUR) and Schur marginalization
 include/myvo/evaluation    TUM trajectories, Umeyama alignment, ATE / RPE
 apps/                      myvo_calib, myvo_record, myvo_track, myvo_run, myvo_eval
 tests/                     GoogleTest unit tests

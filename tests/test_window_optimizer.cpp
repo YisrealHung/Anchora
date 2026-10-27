@@ -1,0 +1,194 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#include "myvo/optimization/window_optimizer.hpp"
+
+#include <Eigen/Geometry>
+#include <gtest/gtest.h>
+
+#include <random>
+
+namespace myvo {
+namespace {
+
+constexpr double kFocal = 500.0;
+
+// Six keyframes moving sideways; every point is "born" (hosted) at some keyframe and
+// observed from there on, like tracks of a real front end.
+struct Window {
+  std::deque<Keyframe> keyframes;
+  std::unordered_map<int64_t, MapPoint> map;
+  std::vector<Pose> truth;
+  std::unordered_map<int64_t, Eigen::Vector3d> true_points;
+};
+
+Window makeWindow(double noise_px, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> u(-1.0, 1.0), depth(3.0, 7.0);
+  std::uniform_int_distribution<int> host(0, 3);
+  std::normal_distribution<double> noise(0.0, noise_px / kFocal);
+  Window w;
+  for (int i = 0; i < 6; ++i) {
+    Pose cam_from_world;
+    cam_from_world.R = Eigen::AngleAxisd(0.03 * i, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d center(0.15 * i, 0.02 * i, 0.03 * i);
+    cam_from_world.t = -cam_from_world.R * center;
+    w.truth.push_back(cam_from_world);
+    Keyframe kf;
+    kf.index = i;
+    kf.timestamp_ns = i;
+    kf.cam_from_world = cam_from_world;
+    w.keyframes.push_back(kf);
+  }
+  for (int64_t id = 0; id < 240; ++id) {
+    const double z = depth(rng);
+    const Eigen::Vector3d X(u(rng) * 0.5 * z + 0.4, u(rng) * 0.4 * z, z);
+    const int h = host(rng);
+    MapPoint point;
+    point.position = X;
+    point.first_keyframe = h;
+    w.map[id] = point;
+    w.true_points[id] = X;
+    for (int i = h; i < 6; ++i) {
+      const Eigen::Vector3d p = w.truth[static_cast<size_t>(i)].apply(X);
+      w.keyframes[static_cast<size_t>(i)].observations[id] =
+          p.head<2>() / p.z() + Eigen::Vector2d(noise(rng), noise(rng));
+    }
+  }
+  return w;
+}
+
+void perturb(Window& w, const std::unordered_set<int64_t>& fixed, double amount, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> n(0.0, amount);
+  for (auto& kf : w.keyframes) {
+    if (fixed.count(kf.index)) continue;
+    Eigen::Matrix<double, 6, 1> v = poseToVector(kf.cam_from_world);
+    for (int k = 0; k < 6; ++k) v[k] += n(rng);
+    kf.cam_from_world = vectorToPose(v);
+  }
+  for (auto& [id, point] : w.map) {
+    point.position += Eigen::Vector3d(n(rng), n(rng), n(rng)) * 5.0;
+  }
+}
+
+double poseDistance(const Pose& a, const Pose& b) { return (poseToVector(a) - poseToVector(b)).norm(); }
+
+BaConfig thorough() {
+  BaConfig c;
+  c.max_iterations = 100;
+  c.outlier_px = 1e9;  // keep every observation so the problems stay comparable
+  return c;
+}
+
+TEST(PoseVector, RoundTrip) {
+  Pose p;
+  p.R = Eigen::AngleAxisd(0.4, Eigen::Vector3d(1, -2, 0.5).normalized()).toRotationMatrix();
+  p.t = Eigen::Vector3d(0.1, -0.2, 0.3);
+  const Pose q = vectorToPose(poseToVector(p));
+  EXPECT_TRUE(q.R.isApprox(p.R, 1e-12));
+  EXPECT_TRUE(q.t.isApprox(p.t, 1e-12));
+}
+
+TEST(WindowOptimizer, ConvergesToTheTruthWithoutNoise) {
+  Window w = makeWindow(0.0, 1);
+  const std::unordered_set<int64_t> fixed = {0, 1};
+  perturb(w, fixed, 0.01, 2);
+  WindowOptimizer optimizer(thorough(), kFocal);
+  const BaStats stats = optimizer.optimize(w.keyframes, w.map, fixed);
+  EXPECT_GT(stats.residuals, 500);
+  EXPECT_LT(stats.final_cost, 1e-12 + 1e-6 * stats.initial_cost);
+  for (size_t i = 0; i < w.keyframes.size(); ++i) EXPECT_LT(poseDistance(w.keyframes[i].cam_from_world, w.truth[i]), 1e-6);
+}
+
+TEST(WindowOptimizer, MarginalizationPreservesTheOptimum) {
+  // Gauge fixed by the two newest keyframes so the oldest pose itself gets marginalized.
+  Window w = makeWindow(0.5, 3);
+  const std::unordered_set<int64_t> fixed = {4, 5};
+  WindowOptimizer optimizer(thorough(), kFocal);
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  std::vector<Pose> optimum;
+  for (const auto& kf : w.keyframes) optimum.push_back(kf.cam_from_world);
+
+  // Fold keyframe 0 and the points it hosts into a prior, then drop it.
+  optimizer.marginalizeOldest(w.keyframes, w.map, fixed);
+  const MarginalizationPrior& prior = optimizer.prior();
+  ASSERT_EQ(prior.keyframes, (std::vector<int64_t>{1, 2, 3}));
+  EXPECT_EQ(prior.J.rows(), 18);  // full rank: the fixed keyframes remove the gauge
+  w.keyframes.pop_front();
+
+  // The reduced problem must have the same minimizer for the remaining poses.
+  perturb(w, fixed, 0.005, 4);
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  for (size_t i = 0; i < w.keyframes.size(); ++i) {
+    EXPECT_LT(poseDistance(w.keyframes[i].cam_from_world, optimum[i + 1]), 1e-5) << "keyframe " << i + 1;
+  }
+}
+
+TEST(WindowOptimizer, WithoutThePriorTheOptimumMoves) {
+  // Control for the test above: dropping keyframe 0 instead of marginalizing it loses
+  // information, so the remaining poses settle somewhere else.
+  Window w = makeWindow(0.5, 3);
+  const std::unordered_set<int64_t> fixed = {4, 5};
+  WindowOptimizer optimizer(thorough(), kFocal);
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  std::vector<Pose> optimum;
+  for (const auto& kf : w.keyframes) optimum.push_back(kf.cam_from_world);
+  w.keyframes.pop_front();
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  double moved = 0.0;
+  for (size_t i = 0; i < w.keyframes.size(); ++i) {
+    moved = std::max(moved, poseDistance(w.keyframes[i].cam_from_world, optimum[i + 1]));
+  }
+  EXPECT_GT(moved, 1e-4);
+}
+
+TEST(WindowOptimizer, MarginalizationRetiresUsedObservations) {
+  Window w = makeWindow(0.0, 5);
+  const std::unordered_set<int64_t> fixed = {0, 1};
+  WindowOptimizer optimizer(BaConfig{}, kFocal);
+  optimizer.marginalizeOldest(w.keyframes, w.map, fixed);
+  for (const auto& [id, point] : w.map) {
+    // Points seen by keyframe 0 had all their window observations folded into the prior.
+    EXPECT_EQ(point.marginalized_until, point.first_keyframe == 0 ? 5 : -1) << id;
+  }
+  // Keyframe 0 was fixed, so only points were marginalized: keyframe 1 is fixed too and
+  // the prior covers keyframes 2..5.
+  EXPECT_EQ(optimizer.prior().keyframes, (std::vector<int64_t>{2, 3, 4, 5}));
+}
+
+TEST(WindowOptimizer, PointsStayVariableAfterTheirHostLeaves) {
+  // A point marginalized with keyframe 0 becomes a variable again once two newer
+  // keyframes observe it.
+  Window w = makeWindow(0.0, 7);
+  const std::unordered_set<int64_t> fixed = {0, 1};
+  WindowOptimizer optimizer(thorough(), kFocal);
+  optimizer.marginalizeOldest(w.keyframes, w.map, fixed);
+  w.keyframes.pop_front();
+  int64_t id = -1;
+  for (const auto& [pid, point] : w.map) {
+    if (point.marginalized_until == 5) id = pid;
+  }
+  ASSERT_GE(id, 0);
+  const Eigen::Vector3d truth = w.true_points.at(id);
+  for (int i = 6; i < 8; ++i) {
+    Keyframe kf;
+    kf.index = i;
+    kf.cam_from_world.t = Eigen::Vector3d(-0.15 * i, 0, 0);
+    const Eigen::Vector3d p = kf.cam_from_world.apply(truth);
+    kf.observations[id] = p.head<2>() / p.z();
+    w.keyframes.push_back(kf);
+  }
+  w.map.at(id).position += Eigen::Vector3d(0.05, -0.05, 0.1);
+  optimizer.optimize(w.keyframes, w.map, {1, 6, 7});
+  EXPECT_LT((w.map.at(id).position - truth).norm(), 1e-6);
+}
+
+TEST(WindowOptimizer, RemovesGrossOutliers) {
+  Window w = makeWindow(0.0, 6);
+  w.keyframes[3].observations.begin()->second += Eigen::Vector2d(0.05, 0.0);  // 25 px off
+  WindowOptimizer optimizer(BaConfig{}, kFocal);
+  const BaStats stats = optimizer.optimize(w.keyframes, w.map, {0, 1});
+  EXPECT_EQ(stats.removed_observations, 1);
+}
+
+}  // namespace
+}  // namespace myvo

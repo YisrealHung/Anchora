@@ -60,6 +60,11 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"max_reprojection_px", [&](const YAML::Node& n) { c.max_reprojection_px = n.as<double>(); }},
       {"min_triangulation_parallax_deg",
        [&](const YAML::Node& n) { c.min_triangulation_parallax_deg = n.as<double>(); }},
+      {"enable_ba", [&](const YAML::Node& n) { c.ba.enable_ba = n.as<bool>(); }},
+      {"ba_huber_px", [&](const YAML::Node& n) { c.ba.huber_px = n.as<double>(); }},
+      {"ba_max_iterations", [&](const YAML::Node& n) { c.ba.max_iterations = n.as<int>(); }},
+      {"ba_outlier_px", [&](const YAML::Node& n) { c.ba.outlier_px = n.as<double>(); }},
+      {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
   };
   YAML::Node root;
   try {
@@ -102,7 +107,10 @@ const char* toString(OdometryEvent event) {
 
 MonocularOdometry::MonocularOdometry(const OdometryConfig& config, const InitializerConfig& init_config,
                                      double focal_px)
-    : config_(config), focal_px_(focal_px), initializer_(init_config, focal_px) {}
+    : config_(config),
+      focal_px_(focal_px),
+      initializer_(init_config, focal_px),
+      optimizer_(config.ba, focal_px) {}
 
 void MonocularOdometry::dropMap() {
   map_.clear();
@@ -111,6 +119,8 @@ void MonocularOdometry::dropMap() {
   frames_since_init_ = 0;
   probation_ratio_sum_ = 0.0;
   tracked_at_last_keyframe_ = 0;
+  optimizer_.reset();
+  fixed_keyframes_.clear();
 }
 
 void MonocularOdometry::reset() {
@@ -132,6 +142,8 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
     point.observations = 2;
     map_[l.id] = point;
   }
+  // The two initialization keyframes fix the gauge (origin and scale) until they leave.
+  fixed_keyframes_ = {keyframes_[0].index, keyframes_[1].index};
   tracked_at_last_keyframe_ = static_cast<int>(map_.size());
   state_ = OdometryState::Probation;
 }
@@ -227,7 +239,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   result.has_pose = true;
   result.cam_from_world = pose;
 
-  // --- Map maintenance: drop PnP outliers and landmarks whose track ended.
+  // --- Map maintenance: drop persistent PnP outliers and points nobody needs any more.
   std::vector<bool> is_inlier(ids.size(), false);
   for (int i : inliers) is_inlier[static_cast<size_t>(i)] = true;
   for (size_t i = 0; i < ids.size(); ++i) {
@@ -242,14 +254,34 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       if (++point.outlier_streak >= config_.max_outlier_streak) map_.erase(ids[i]);
     }
   }
-  for (auto it = map_.begin(); it != map_.end();) it = alive.count(it->first) ? std::next(it) : map_.erase(it);
+  pruneMap(alive);
 
   if (state_ == OdometryState::Probation && ++frames_since_init_ >= config_.probation_frames) {
     state_ = OdometryState::Tracking;
   }
   ++frames_since_keyframe_;
-  if (shouldInsertKeyframe(frame, pose, result.pnp_inliers)) insertKeyframe(frame, pose, &result);
+  if (shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
+    insertKeyframe(frame, pose, &result);
+    // The new keyframe is this frame; report its optimized pose.
+    result.cam_from_world = keyframes_.back().cam_from_world;
+    pruneMap(alive);
+  }
   return finish();
+}
+
+void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
+  // A point whose track ended stays while a window keyframe still has an unused
+  // observation of it, for the window optimization.
+  std::unordered_map<int64_t, int64_t> newest_observation;
+  for (const auto& kf : keyframes_) {
+    for (const auto& entry : kf.observations) newest_observation[entry.first] = kf.index;
+  }
+  for (auto it = map_.begin(); it != map_.end();) {
+    const auto seen = newest_observation.find(it->first);
+    const bool keep = alive.count(it->first) ||
+                      (seen != newest_observation.end() && seen->second > it->second.marginalized_until);
+    it = keep ? std::next(it) : map_.erase(it);
+  }
 }
 
 bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame&, const Pose& pose, int tracked) const {
@@ -271,7 +303,23 @@ void MonocularOdometry::insertKeyframe(const TrackedFrame& frame, const Pose& po
   keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, pose));
   result->keyframe_inserted = true;
   result->new_points = triangulateNewPoints(keyframes_.back());
-  while (static_cast<int>(keyframes_.size()) > config_.max_keyframes) keyframes_.pop_front();
+
+  if (config_.ba.enable_ba) {
+    // Without marginalization the gauge has to come from fixing the two oldest keyframes.
+    std::unordered_set<int64_t> fixed = fixed_keyframes_;
+    if (!config_.ba.enable_marginalization && keyframes_.size() >= 2) {
+      fixed = {keyframes_[0].index, keyframes_[1].index};
+    }
+    result->ba = optimizer_.optimize(keyframes_, map_, fixed);
+    result->ba_ran = true;
+  }
+  while (static_cast<int>(keyframes_.size()) > config_.max_keyframes) {
+    if (config_.ba.enable_ba && config_.ba.enable_marginalization) {
+      optimizer_.marginalizeOldest(keyframes_, map_, fixed_keyframes_);
+    }
+    fixed_keyframes_.erase(keyframes_.front().index);
+    keyframes_.pop_front();
+  }
   frames_since_keyframe_ = 0;
   tracked_at_last_keyframe_ = 0;
   for (const auto& entry : keyframes_.back().observations) {
