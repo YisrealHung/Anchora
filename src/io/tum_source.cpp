@@ -3,24 +3,11 @@
 
 #include <opencv2/imgcodecs.hpp>
 
-#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 
 namespace myvo {
-
-int64_t parseSecondsToNs(const std::string& text) {
-  const auto dot = text.find('.');
-  const std::string whole = text.substr(0, dot);
-  std::string fraction = dot == std::string::npos ? "" : text.substr(dot + 1);
-  if (whole.empty() || fraction.size() > 9) throw std::runtime_error("bad timestamp '" + text + "'");
-  for (char c : whole + fraction) {
-    if (!std::isdigit(static_cast<unsigned char>(c))) throw std::runtime_error("bad timestamp '" + text + "'");
-  }
-  fraction.resize(9, '0');
-  return std::stoll(whole) * 1'000'000'000LL + std::stoll(fraction);
-}
 
 TumSource::TumSource(const std::string& root) {
   std::ifstream list(root + "/rgb.txt");

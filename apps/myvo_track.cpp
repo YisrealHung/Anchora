@@ -2,15 +2,10 @@
 // myvo_track: run the front-end tracker (and optionally monocular initialization) on a
 // webcam or a recorded sequence and show or summarize the result.
 // See docs/design/04_frontend_tracking.md and 05_monocular_initialization.md.
-#include "app_common.hpp"
+#include "app_sources.hpp"
 
-#include "myvo/calibration/mode.hpp"
-#include "myvo/calibration/rig_io.hpp"
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/initialization/monocular_initializer.hpp"
-#include "myvo/io/euroc_source.hpp"
-#include "myvo/io/tum_source.hpp"
-#include "myvo/io/webcam_source.hpp"
 
 #include <opencv2/highgui.hpp>
 
@@ -128,7 +123,7 @@ void drawGrid(cv::Mat& canvas, const FrontendConfig& config) {
 int main(int argc, char** argv) {
   try {
     const Args args(argc, argv, 1);
-    if (args.has("help") || (!args.has("camera") && !args.has("euroc") && !args.has("tum"))) {
+    if (args.has("help") || !app::hasSource(args)) {
       std::cout << kUsage;
       return args.has("help") ? 0 : 1;
     }
@@ -137,39 +132,12 @@ int main(int argc, char** argv) {
                     "init-repeat", "init-config", "help"});
     if (args.has("init") && !args.has("rig")) throw std::runtime_error("--init needs a calibration (--rig)");
 
-    std::unique_ptr<ImageSource> source;
-    if (args.has("tum")) {
-      auto tum = std::make_unique<TumSource>(args.get("tum"));
-      std::cout << "TUM sequence " << args.get("tum") << ": " << tum->size() << " frames\n";
-      source = std::move(tum);
-    } else if (args.has("euroc")) {
-      auto euroc = std::make_unique<EurocSource>(args.get("euroc"), args.get("cam", "cam0"));
-      std::cout << "sequence " << args.get("euroc") << ": " << euroc->size() << " frames\n";
-      source = std::move(euroc);
-    } else {
-      WebcamOptions options;
-      options.index = args.getInt("camera", 0);
-      options.width = args.getInt("width", 640);
-      options.height = args.getInt("height", 480);
-      options.fps = args.getDouble("fps", 30.0);
-      auto webcam = std::make_unique<WebcamSource>(options);
-      if (!webcam->isOpened()) throw std::runtime_error("cannot open camera " + std::to_string(options.index));
-      for (const auto& w : webcam->warnings()) std::cout << "warning: " << w << "\n";
-      source = std::move(webcam);
-    }
+    const std::unique_ptr<ImageSource> source = app::openSource(args);
     std::cout << "resolution " << source->width() << "x" << source->height() << "\n";
 
     CameraModelPtr camera;
     if (args.has("rig")) {
-      const Rig rig = loadRig(args.get("rig"));
-      ResolveOptions options;
-      options.camera = args.get("camera-name", "color");
-      options.runtime_width = source->width();
-      options.runtime_height = source->height();
-      options.allow_rescale = args.has("allow-rescale");
-      const ResolvedCalibration resolved = resolveCalibration(rig, options);
-      printUsageReport(std::cout, rig, options, resolved);
-      camera = resolved.camera;
+      camera = app::loadCamera(args, *source);
     } else {
       std::cout << "no --rig: outlier rejection uses the fundamental matrix in pixels\n";
     }

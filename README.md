@@ -4,8 +4,8 @@ A CPU real-time visual odometry library under the Apache-2.0 license, written fr
 published papers only (no GPL code). Development plan, architecture and phases: see
 the development report and `docs/design/`.
 
-Status: phase 0–3 (project setup, camera models, calibration tooling, recording,
-front-end feature tracking, monocular initialization).
+Status: phase 0–4 (project setup, camera models, calibration tooling, recording,
+front-end feature tracking, monocular initialization, PnP tracking with keyframes).
 
 ## Layout
 
@@ -16,7 +16,9 @@ include/myvo/io            webcam, EuRoC reader, recorder
 include/myvo/frontend      grid Shi-Tomasi detection, pyramidal KLT tracker, epipolar RANSAC
 include/myvo/geometry      two-view geometry: DLT triangulation, Sampson / transfer errors, GRIC
 include/myvo/initialization  monocular initialization (E vs H by GRIC, pose hypotheses)
-apps/                      myvo_calib, myvo_record, myvo_track
+include/myvo/odometry      PnP tracking, keyframes, continuous triangulation
+include/myvo/evaluation    TUM trajectories, Umeyama alignment, ATE / RPE
+apps/                      myvo_calib, myvo_record, myvo_track, myvo_run, myvo_eval
 tests/                     GoogleTest unit tests
 docs/design/               clean-room design notes (written before the code)
 scripts/                   dependency setup, build, license gate
@@ -89,6 +91,21 @@ myvo_track --camera 0 --rig rig.yaml --init --ply initial_map.ply
 Each attempt prints the chosen model (essential / homography), GRIC scores, parallax and
 the failure reason if any. The PLY file (landmarks plus both camera centers) opens in
 MeshLab or CloudCompare.
+
+## Visual odometry
+
+```powershell
+# Live: left the image (green = landmarks used by the pose), right a top view of the path.
+myvo_run --camera 0 --rig rig.yaml --trajectory trajectory.txt
+
+# Dataset, then accuracy against ground truth (each segment aligned with Sim(3))
+myvo_run --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --headless --trajectory traj.txt
+myvo_eval --estimate traj.txt --groundtruth <TUM sequence dir>/groundtruth.txt
+```
+
+Parameters: `config/frontend.yaml`, `config/initializer.yaml`, `config/odometry.yaml`.
+A monocular trajectory has no metric scale; after tracking is lost the odometry
+re-initializes and starts a new segment with its own scale.
 
 ## Validation on public data
 

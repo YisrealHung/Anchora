@@ -1,6 +1,7 @@
 // Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "myvo/common/time.hpp"
 #include "myvo/io/image_source.hpp"
 
 #include <string>
@@ -30,8 +31,5 @@ class TumSource : public ImageSource {
   int width_ = 0;
   int height_ = 0;
 };
-
-// "1305031102.175304" -> 1305031102175304000, parsed as text so no digits are lost.
-int64_t parseSecondsToNs(const std::string& text);
 
 }  // namespace myvo

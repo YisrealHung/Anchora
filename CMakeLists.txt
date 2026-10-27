@@ -41,6 +41,8 @@ add_library(myvo_core
   src/calibration/mode.cpp
   src/calibration/sanity.cpp
   src/geometry/two_view.cpp
+  src/common/time.cpp
+  src/evaluation/trajectory.cpp
 )
 target_include_directories(myvo_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
@@ -66,6 +68,7 @@ if(MYVO_BUILD_TOOLS)
     src/frontend/outlier_rejection.cpp
     src/frontend/feature_tracker.cpp
     src/initialization/monocular_initializer.cpp
+    src/odometry/monocular_odometry.cpp
   )
   target_link_libraries(myvo_vision PUBLIC myvo_core ${OpenCV_LIBS})
   target_include_directories(myvo_vision PUBLIC ${OpenCV_INCLUDE_DIRS})
@@ -78,6 +81,12 @@ if(MYVO_BUILD_TOOLS)
 
   add_executable(myvo_track apps/myvo_track.cpp)
   target_link_libraries(myvo_track PRIVATE myvo_vision)
+
+  add_executable(myvo_run apps/myvo_run.cpp)
+  target_link_libraries(myvo_run PRIVATE myvo_vision)
+
+  add_executable(myvo_eval apps/myvo_eval.cpp)
+  target_link_libraries(myvo_eval PRIVATE myvo_vision)
 endif()
 
 if(MYVO_BUILD_TESTS)
@@ -91,13 +100,14 @@ if(MYVO_BUILD_TESTS)
     tests/test_mode.cpp
     tests/test_sanity.cpp
     tests/test_two_view.cpp
+    tests/test_trajectory.cpp
   )
   target_link_libraries(myvo_core_tests PRIVATE myvo_core GTest::gtest_main)
   gtest_discover_tests(myvo_core_tests)
 
   if(MYVO_BUILD_TOOLS)
     add_executable(myvo_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
-                                     tests/test_io.cpp)
+                                     tests/test_io.cpp tests/test_odometry.cpp)
     target_link_libraries(myvo_vision_tests PRIVATE myvo_vision GTest::gtest_main)
     gtest_discover_tests(myvo_vision_tests)
   endif()
