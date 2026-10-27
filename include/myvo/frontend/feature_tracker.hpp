@@ -104,6 +104,7 @@ class CpuKltTracker : public IFeatureTracker {
   MotionPrior prior_;
   double readout_s_ = 0.0;
   int64_t previous_timestamp_ns_ = 0;
+  int frames_since_detection_ = 0;
 };
 
 }  // namespace myvo

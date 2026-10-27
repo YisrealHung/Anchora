@@ -16,4 +16,7 @@ ransac_threshold_px: 1.0
 ransac_confidence: 0.999
 min_flow_for_ransac_px: 0.5
 max_ransac_reject_ratio: 0.5
+ransac_max_iterations: 250
+redetect_ratio: 0.85
+redetect_max_interval: 5
 use_clahe: false

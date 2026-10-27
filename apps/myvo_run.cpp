@@ -12,6 +12,7 @@
 #include <opencv2/highgui.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -212,7 +213,8 @@ int main(int argc, char** argv) {
       csv.open(args.get("csv"), std::ios::binary);
       if (!csv) throw std::runtime_error("cannot write " + args.get("csv"));
       csv << "timestamp_ns,state,event,segment,has_pose,features,pnp_correspondences,pnp_inliers,map_points,"
-             "keyframe,new_points,ms_frontend,ms_odometry\n";
+             "keyframe,new_points,ms_frontend,ms_depth,ms_odometry,ms_merge,ms_pnp,ms_keyframe,ba_ran,"
+             "ms_preprocess,ms_track,ms_ransac,ms_detect\n";
     }
 
     const bool headless = args.has("headless");
@@ -230,15 +232,18 @@ int main(int argc, char** argv) {
       if (!paused) {
         if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior());
         tracked = tracker.track(frame);
+        const auto depth_start = std::chrono::steady_clock::now();
         if (use_depth && !frame.depth.empty()) {
           cv::Mat depth_m = depthToMeters(frame.depth, calibration.depth->scale);
           if (registration) depth_m = registration->apply(depth_m);
           fillFeatureDepths(&tracked, depth_m, *sampler);
         }
+        const double ms_depth =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - depth_start).count();
         result = odometry.process(tracked);
         if (depth_check && result.keyframe_inserted && result.has_pose) check.add(tracked, result, odometry);
         ++frames;
-        ms_total.push_back(tracked.stats.ms_total + result.ms);
+        ms_total.push_back(tracked.stats.ms_total + ms_depth + result.ms);
 
         if (result.event == OdometryEvent::Initialized) ++initialized;
         if (result.event == OdometryEvent::InitializationRejected) ++rejected;
@@ -280,7 +285,10 @@ int main(int argc, char** argv) {
               << result.segment << "," << result.has_pose << "," << tracked.features.size() << ","
               << result.pnp_correspondences << "," << result.pnp_inliers << "," << result.map_points << ","
               << result.keyframe_inserted << "," << result.new_points << "," << tracked.stats.ms_total << ","
-              << result.ms << "\n";
+              << ms_depth << ","
+              << result.ms << "," << result.ms_merge << "," << result.ms_pnp << "," << result.ms_keyframe << ","
+              << result.ba_ran << "," << tracked.stats.ms_preprocess << "," << tracked.stats.ms_track << ","
+              << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "\n";
         }
 
         if (!headless) {

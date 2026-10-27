@@ -193,7 +193,7 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   options.function_tolerance = 1e-10;
   options.gradient_tolerance = 1e-12;
   options.parameter_tolerance = 1e-10;
-  options.num_threads = 2;
+  options.num_threads = config_.num_threads;
   options.logging_type = ceres::SILENT;
   ceres::Solver::Summary summary;
   ceres::Solve(options, &problem, &summary);

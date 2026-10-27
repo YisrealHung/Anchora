@@ -73,6 +73,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"ba_max_iterations", [&](const YAML::Node& n) { c.ba.max_iterations = n.as<int>(); }},
       {"ba_outlier_px", [&](const YAML::Node& n) { c.ba.outlier_px = n.as<double>(); }},
       {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
+      {"ba_num_threads", [&](const YAML::Node& n) { c.ba.num_threads = n.as<int>(); }},
       {"synchronous_ba", [&](const YAML::Node& n) { c.synchronous_ba = n.as<bool>(); }},
       {"provisional_trigger_points", [&](const YAML::Node& n) { c.provisional_trigger_points = n.as<int>(); }},
       {"provisional_trigger_ratio", [&](const YAML::Node& n) { c.provisional_trigger_ratio = n.as<double>(); }},
@@ -313,7 +314,11 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   };
 
   // A finished background optimization is merged before tracking this frame.
+  const auto since = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  };
   if (pollBa(&result.ba, false)) result.ba_ran = true;
+  result.ms_merge = since(start);
 
   if (state_ == OdometryState::Initializing && rgbd_) {
     int with_depth = 0;
@@ -341,6 +346,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     return finish();
   }
 
+  const auto pnp_start = std::chrono::steady_clock::now();
   // --- 2D-3D correspondences for the landmarks still being tracked.
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> image;
@@ -432,6 +438,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       failed = true;
     }
   }
+  result.ms_pnp = since(pnp_start);
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
                                                       : OdometryEvent::TrackingLost;
@@ -481,6 +488,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
 
   ++frames_since_keyframe_;
+  const auto keyframe_start = std::chrono::steady_clock::now();
   if (shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
     insertKeyframe(frame, pose, &result);
     // The new keyframe is this frame; report its (possibly already optimized) pose.
@@ -490,6 +498,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     // Keyframes added while the previous optimization was running still need one.
     maybeStartBa(&result);
   }
+  result.ms_keyframe = since(keyframe_start);
   return finish();
 }
 

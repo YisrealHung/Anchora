@@ -21,6 +21,8 @@ struct BaConfig {
   int max_iterations = 10;
   double outlier_px = 4.0;
   bool enable_marginalization = true;
+  // Ceres threads; the optimization runs beside the tracking thread, so it competes with it.
+  int num_threads = 2;
   // RGB-D: depth residuals (z_pred - z_meas) / sigma(z_meas), sigma(z) = a + b z^2.
   bool use_depth = false;
   double depth_noise_a = 0.0015;

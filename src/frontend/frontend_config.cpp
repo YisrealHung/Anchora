@@ -32,6 +32,9 @@ FrontendConfig loadFrontendConfig(const std::string& path) {
       {"min_flow_for_ransac_px", [&](const YAML::Node& n) { c.min_flow_for_ransac_px = n.as<double>(); }},
       {"max_ransac_reject_ratio", [&](const YAML::Node& n) { c.max_ransac_reject_ratio = n.as<double>(); }},
       {"use_clahe", [&](const YAML::Node& n) { c.use_clahe = n.as<bool>(); }},
+      {"ransac_max_iterations", [&](const YAML::Node& n) { c.ransac_max_iterations = n.as<int>(); }},
+      {"redetect_ratio", [&](const YAML::Node& n) { c.redetect_ratio = n.as<double>(); }},
+      {"redetect_max_interval", [&](const YAML::Node& n) { c.redetect_max_interval = n.as<int>(); }},
   };
 
   YAML::Node root;

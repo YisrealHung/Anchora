@@ -94,6 +94,10 @@ struct OdometryResult {
   int64_t reference_timestamp_ns = 0;
   Pose reference_cam_from_world;
   double ms = 0.0;
+  // Breakdown of ms (the rest is bookkeeping).
+  double ms_merge = 0.0;     // merging a finished background optimization
+  double ms_pnp = 0.0;       // correspondences + PnP + inlier classification
+  double ms_keyframe = 0.0;  // keyframe insertion: new points, BA job snapshot (or sync BA)
 };
 
 class MonocularOdometry {

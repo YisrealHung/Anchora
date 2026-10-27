@@ -43,8 +43,12 @@ class IFeatureTracker {
    - 安全閥：RANSAC 若判定超過 `max_ransac_reject_ratio`（預設 0.5）的點為外點，視為退化估計
      （例如整個畫面是平面時 F 不唯一），本幀不套用剔除，並在統計中標記。前後向檢查之後的
      真實外點比例極少超過一半。
+   - 迭代上限 `ransac_max_iterations`（預設 250）：這一步只負責剔除明顯外點，後面的 PnP 與 BA
+     本身有穩健估計，所以以上限換取可預期的最壞情況耗時（原本 1000 次時單幀可達 7 ms）。
 6. **補點**：影像切成 `grid_cols × grid_rows` 個格子，每格目標數 = `max_features / 格數`。
    對特徵不足的格子補偵測，新點與既有點的距離至少 `min_distance_px`。
+   偵測是最耗時的一步，所以不是每幀都做：追蹤中的點少於 `redetect_ratio × max_features`
+   （預設 85%）、或距上次偵測已 `redetect_max_interval` 幀（預設 5，讓逐漸變空的格子也會補上）時才偵測。
 
 ## 網格角點偵測（自行實作的 Shi–Tomasi 選點）
 
@@ -83,6 +87,9 @@ class IFeatureTracker {
 | ransac_confidence | 0.999 | |
 | min_flow_for_ransac_px | 0.5 | 低於此中位數光流就跳過 RANSAC |
 | max_ransac_reject_ratio | 0.5 | 剔除比例超過此值視為退化，不套用 |
+| ransac_max_iterations | 250 | 對極 RANSAC 迭代上限 |
+| redetect_ratio | 0.85 | 追蹤點少於此比例才補偵測 |
+| redetect_max_interval | 5 | 最多隔幾幀一定補偵測一次（1 = 每幀） |
 | use_clahe | false | 亮度正規化 |
 
 ## 已知限制（之後階段處理）
@@ -103,7 +110,8 @@ class IFeatureTracker {
 | 網格偵測 | 0.8–1.0 ms |
 | **合計** | **平均 6–7.7 ms，p95 7.7–10.2 ms** |
 
-追蹤保留率 99.4%。真實影像（模糊、曝光變化）的數字需用 `myvo_track --headless` 在
+追蹤保留率 99.4%。TUM 真實影像上的量測與最慢 5% 幀的分析見
+`docs/validation/2026-10-27_rgbd_latency.md`。真實影像（模糊、曝光變化）的數字需用 `myvo_track --headless` 在
 EuRoC 或自錄資料上重新量測。
 
 ## 驗證

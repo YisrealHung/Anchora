@@ -9,6 +9,8 @@ front-end feature tracking, monocular initialization, PnP tracking with keyframe
 sliding-window bundle adjustment with marginalization in a background thread,
 rotation-only handling and segment chaining after tracking loss, rotation-predicted
 KLT and optional rolling shutter correction, RGB-D with metric scale).
+`myvo_run --csv` writes per-frame stage timings (front end parts, depth, PnP, keyframe,
+BA merge); RGB-D runs at p95 16–18 ms per frame on TUM fr1 (i5-8300H).
 
 ## Layout
 

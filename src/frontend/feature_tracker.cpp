@@ -37,6 +37,7 @@ CpuKltTracker::CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera
 void CpuKltTracker::reset() {
   previous_pyramid_.clear();
   previous_features_.clear();
+  frames_since_detection_ = 0;
   detector_state_ = GridDetectorState{};
 }
 
@@ -185,7 +186,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
 
       std::vector<uchar> inliers;
       stats.ransac_ran = epipolarInliers(a, b, calibrated ? EpipolarModel::Essential : EpipolarModel::Fundamental,
-                                         threshold, config_.ransac_confidence, &inliers);
+                                         threshold, config_.ransac_confidence, &inliers, config_.ransac_max_iterations);
       const auto rejected = static_cast<int>(std::count(inliers.begin(), inliers.end(), 0));
       if (stats.ransac_ran && rejected > config_.max_ransac_reject_ratio * static_cast<double>(kept.size())) {
         stats.ransac_degenerate = true;
@@ -206,11 +207,19 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   }
   stats.tracked = static_cast<int>(kept.size());
 
-  // --- Top up empty grid cells with new features.
+  // --- Top up empty grid cells with new features, when enough tracks were lost or a
+  // few frames went by (detection is the most expensive step of a frame).
   const auto detect_start = Clock::now();
+  ++frames_since_detection_;
+  const bool detect = previous_features_.empty() ||
+                      static_cast<double>(kept.size()) < config_.redetect_ratio * config_.max_features ||
+                      frames_since_detection_ >= config_.redetect_max_interval;
   std::vector<cv::Point2f> existing;
   for (const auto& f : kept) existing.push_back(f.pixel);
-  for (const auto& p : detectGridFeatures(gray, existing, config_, &detector_state_)) {
+  if (detect) frames_since_detection_ = 0;
+  const std::vector<cv::Point2f> added =
+      detect ? detectGridFeatures(gray, existing, config_, &detector_state_) : std::vector<cv::Point2f>{};
+  for (const auto& p : added) {
     TrackedFeature f;
     f.pixel = p;
     f.has_normalized = camera_ && normalize(p, gray.rows, &f.normalized);

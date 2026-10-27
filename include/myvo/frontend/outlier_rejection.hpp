@@ -16,6 +16,7 @@ enum class EpipolarModel {
 // units of the points. Sets inliers[i] to 1 or 0. Returns false (and marks every
 // point an inlier) when no model can be estimated.
 bool epipolarInliers(const std::vector<cv::Point2f>& previous, const std::vector<cv::Point2f>& current,
-                     EpipolarModel model, double threshold, double confidence, std::vector<uchar>* inliers);
+                     EpipolarModel model, double threshold, double confidence, std::vector<uchar>* inliers,
+                     int max_iterations = 1000);
 
 }  // namespace myvo

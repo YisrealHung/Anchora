@@ -29,6 +29,14 @@ struct FrontendConfig {
   double ransac_confidence = 0.999;
   double min_flow_for_ransac_px = 0.5;
   double max_ransac_reject_ratio = 0.5;
+  // The epipolar check only removes gross outliers (PnP and BA are robust on their own),
+  // so its iteration count is capped to bound the worst-case time.
+  int ransac_max_iterations = 250;
+
+  // Re-detection: only when tracks fell below this share of max_features, or at least
+  // every redetect_max_interval frames (to refill cells that emptied out).
+  double redetect_ratio = 0.85;
+  int redetect_max_interval = 5;
 
   // Preprocessing
   bool use_clahe = false;
