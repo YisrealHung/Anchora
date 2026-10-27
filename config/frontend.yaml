@@ -1,0 +1,19 @@
+# Front-end tracking parameters (docs/design/04_frontend_tracking.md).
+# Every key is optional; omitted keys keep their defaults (tuned for 640x480).
+max_features: 200
+grid_cols: 8
+grid_rows: 6
+min_distance_px: 15
+quality_level: 0.01
+min_response: 1.0e-5
+border_px: 8
+klt_window: 21
+klt_levels: 3
+klt_iterations: 30
+klt_epsilon: 0.01
+fb_threshold_px: 1.0
+ransac_threshold_px: 1.0
+ransac_confidence: 0.999
+min_flow_for_ransac_px: 0.5
+max_ransac_reject_ratio: 0.5
+use_clahe: false

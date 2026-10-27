@@ -1,0 +1,7 @@
+# Calibration board. Print board.png at 100% scale on flat, rigid material, then
+# measure one square (and one marker) in meters and update the values below.
+type: charuco          # charuco | chessboard
+squares: [7, 5]        # squares along x and y
+square_size: 0.04
+marker_size: 0.03      # charuco only
+dictionary: DICT_5X5_100

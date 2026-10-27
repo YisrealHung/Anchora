@@ -1,0 +1,97 @@
+# MyVO
+
+A CPU real-time visual odometry library under the Apache-2.0 license, written from
+published papers only (no GPL code). Development plan, architecture and phases: see
+the development report and `docs/design/`.
+
+Status: phase 0–3 (project setup, camera models, calibration tooling, recording,
+front-end feature tracking, monocular initialization).
+
+## Layout
+
+```
+include/myvo/camera        camera models (pinhole + Brown-Conrady / rational, Kannala-Brandt)
+include/myvo/calibration   rig.yaml, importers, mode resolution, sanity checks, board tools
+include/myvo/io            webcam, EuRoC reader, recorder
+include/myvo/frontend      grid Shi-Tomasi detection, pyramidal KLT tracker, epipolar RANSAC
+include/myvo/geometry      two-view geometry: DLT triangulation, Sampson / transfer errors, GRIC
+include/myvo/initialization  monocular initialization (E vs H by GRIC, pose hypotheses)
+apps/                      myvo_calib, myvo_record, myvo_track
+tests/                     GoogleTest unit tests
+docs/design/               clean-room design notes (written before the code)
+scripts/                   dependency setup, build, license gate
+```
+
+`myvo_core` (camera + calibration) depends only on Eigen and yaml-cpp, so it builds on
+targets without OpenCV. `myvo_vision` adds OpenCV for sensors and calibration boards.
+
+## Build on Windows
+
+Requirements: Visual Studio 2022 with the C++ workload (it ships CMake and Ninja), Git, Python 3.
+
+```powershell
+.\scripts\setup_deps.ps1      # clones vcpkg to D:\vcpkg, builds dependencies, checks licenses
+.\scripts\build.ps1           # configure + build + run unit tests
+```
+
+Binaries end up in `build/windows-msvc/`.
+
+## Calibrating a webcam
+
+```powershell
+# 1. Board: writes config/board_charuco.yaml if missing and renders a printable PNG
+myvo_calib board --board config/board_charuco.yaml -o board.png
+
+# 2a. Calibrate with MyVO (live; SPACE/auto capture, C to finish)
+myvo_calib calibrate --board config/board_charuco.yaml --camera 0 -o rig.yaml --ros-out ost.yaml
+
+# 2b. ...or import an existing ROS camera_calibration result
+myvo_calib import ost.yaml -o rig.yaml
+
+# 3. Check the result on new views
+myvo_calib validate --rig rig.yaml --board config/board_charuco.yaml --camera 0
+
+# 4. See what a mode will use
+myvo_calib report --rig rig.yaml --mode mono --width 640 --height 480
+```
+
+Keep autofocus off and use the same resolution for calibration and runtime.
+
+## Recording
+
+```powershell
+myvo_record --camera 0 -o recordings/desk_01    # R to start/stop, Q to quit
+```
+
+Recordings use the EuRoC folder layout, so they replay with the same reader as the
+public datasets.
+
+## Feature tracking
+
+```powershell
+# Live, with calibration (essential-matrix RANSAC). Q quit, SPACE pause, G grid.
+myvo_track --camera 0 --rig rig.yaml
+
+# Recorded sequence or EuRoC dataset, no window, summary + per-frame CSV
+myvo_track --euroc recordings/desk_01 --rig rig.yaml --headless --csv track_stats.csv
+```
+
+Parameters live in `config/frontend.yaml` (`--config`). Without `--rig` the tool still
+runs, using the fundamental matrix in pixels for outlier rejection.
+
+## Monocular initialization
+
+```powershell
+# Move the camera sideways (rotation alone cannot create depth). R restarts.
+myvo_track --camera 0 --rig rig.yaml --init --ply initial_map.ply
+```
+
+Each attempt prints the chosen model (essential / homography), GRIC scores, parallax and
+the failure reason if any. The PLY file (landmarks plus both camera centers) opens in
+MeshLab or CloudCompare.
+
+## License gate
+
+`scripts/check_licenses.py` fails on any GPL / LGPL / AGPL dependency and on source
+text that suggests copied code. `setup_deps.ps1` runs it after every install. Adding
+a dependency also means adding a row to `THIRD_PARTY_NOTICES.md`.

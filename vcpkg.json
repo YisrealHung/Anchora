@@ -1,0 +1,44 @@
+{
+  "name": "myvo",
+  "version-string": "0.1.0",
+  "license": "Apache-2.0",
+  "dependencies": [
+    "eigen3",
+    "yaml-cpp",
+    "gtest",
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "calib3d",
+        "highgui",
+        "jpeg",
+        "png",
+        "thread",
+        "fs",
+        "intrinsics",
+        {
+          "name": "dshow",
+          "platform": "windows & !uwp"
+        },
+        {
+          "name": "msmf",
+          "platform": "windows & !uwp & !mingw"
+        },
+        {
+          "name": "win32ui",
+          "platform": "windows & !uwp"
+        },
+        {
+          "name": "v4l",
+          "platform": "linux"
+        },
+        {
+          "name": "gtk",
+          "platform": "linux"
+        }
+      ]
+    }
+  ],
+  "builtin-baseline": "0e5030f583a5427123cd3b714255e5ae62faa3ba"
+}

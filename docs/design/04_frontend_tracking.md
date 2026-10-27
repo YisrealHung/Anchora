@@ -1,0 +1,126 @@
+# 設計說明 04：前端特徵追蹤
+
+狀態：已實作（階段 2）
+依據：下列公開文獻；未參考任何 GPL 專案原始碼。
+
+## 目標
+
+每一幀輸出一組帶 ID 的特徵點軌跡，供階段 3 之後的初始化、PnP 與 BA 使用。
+
+- 特徵均勻分布在整張影像（幾何估計的條件數較好）。
+- 同一個實體點在連續幀中維持同一個 ID。
+- 錯誤的對應在進入後端之前就被剔除。
+- 在 x86 單核心上，640×480 每幀前端處理 < 10 ms（階段 6 的總預算是 20 ms）。
+
+## 介面
+
+```
+class IFeatureTracker {
+  TrackedFrame track(const ImageFrame& frame);   // 依序呼叫，每幀一次
+};
+```
+
+`TrackedFrame` 包含：時間戳、每個特徵的 `{id, 像素座標, 正規化座標, 年齡(已追蹤幀數)}`、
+以及統計數字（追蹤成功、前後向檢查剔除、RANSAC 剔除、新偵測、各階段耗時）。
+
+`CpuKltTracker` 是第一個實作。之後 ARM（NEON）與 GPU（CUDA）版本實作同一介面，
+上層程式不需要改動（開發報告「運算層」）。
+
+## 處理流程（每幀）
+
+1. **前處理**：轉灰階；可選 CLAHE（對抗 webcam 自動曝光造成的亮度變化）。
+2. **影像金字塔**：每幀只建立一次（`buildOpticalFlowPyramid`），本幀當「目前」，
+   下一幀時直接當「前一幀」重用。
+3. **正向追蹤**：金字塔 Lucas–Kanade，前一幀 → 目前幀。
+4. **反向檢查**：目前幀 → 前一幀再追一次，回到起點的距離 > `fb_threshold_px`（預設 1.0）
+   即剔除。這能有效抓到遮擋、重複紋理、出畫面等造成的錯誤追蹤。
+5. **幾何外點剔除**：
+   - 有相機模型時：用 `CameraModel::unprojectNormalized` 把兩幀的點轉成正規化座標，
+     以 RANSAC 估計本質矩陣 E，殘差門檻 = `ransac_threshold_px / fx`。
+   - 沒有相機模型時（未校正的快速測試）：在像素座標上以 RANSAC 估計基礎矩陣 F。
+   - 退化情況：中位數光流 < `min_flow_for_ransac_px`（預設 0.5 px，幾乎靜止）或點數 < 8 時跳過，
+     因為此時 E/F 無法被可靠估計，硬做反而會誤刪好點；前後向檢查仍然有效。
+   - 安全閥：RANSAC 若判定超過 `max_ransac_reject_ratio`（預設 0.5）的點為外點，視為退化估計
+     （例如整個畫面是平面時 F 不唯一），本幀不套用剔除，並在統計中標記。前後向檢查之後的
+     真實外點比例極少超過一半。
+6. **補點**：影像切成 `grid_cols × grid_rows` 個格子，每格目標數 = `max_features / 格數`。
+   對特徵不足的格子補偵測，新點與既有點的距離至少 `min_distance_px`。
+
+## 網格角點偵測（自行實作的 Shi–Tomasi 選點）
+
+1. 對整張影像計算最小特徵值響應 R（`cornerMinEigenVal`，Shi & Tomasi 1994）。
+2. 門檻 = max(`quality_level` × 全圖最大響應, `min_response`)。用**全圖**最大值而不是格內最大值，
+   這樣沒有紋理的格子（白牆、天空）不會被迫挑出雜訊點。
+3. 3×3 非極大值抑制（R 等於其膨脹結果的位置）。
+4. 每個格子內把候選點依響應由大到小排序，貪婪地挑選，跳過距離既有點或已選點
+   小於 `min_distance_px` 的候選。
+5. 新點以 `cornerSubPix` 做次像素精修。精修位移 > 1 px 或落到邊界外時保留整數位置：
+   在角點不明顯的紋理上，精修可能漂移數個像素，破壞最小間距與邊界條件。
+
+每格配額 = ⌊max_features / 格數⌋，總數不超過 max_features。
+
+**增量計算**：通常只有少數格子需要補點，所以響應只在這些格子（各向外擴 4 px）上計算。
+門檻用的全圖最大響應會被快取，只在超過一半格子需要補點、或每 30 幀時重新對全圖計算。
+實測（i5-8300H，640×480）偵測時間由 5.4 ms 降到約 0.9 ms。
+
+與 OpenCV `goodFeaturesToTrack` 的差異：網格配額、全圖門檻、增量計算，以及與既有軌跡一起做距離抑制。
+
+## 參數（`FrontendConfig`，預設值針對 640×480）
+
+| 參數 | 預設 | 說明 |
+| --- | --- | --- |
+| max_features | 200 | 全圖目標特徵數 |
+| grid_cols × grid_rows | 8 × 6 | 配額網格 |
+| min_distance_px | 15 | 特徵最小間距 |
+| quality_level | 0.01 | 相對全圖最大響應 |
+| min_response | 1e-5 | 絕對下限 |
+| border_px | 8 | 邊界內縮 |
+| klt_window | 21 | LK 視窗邊長 |
+| klt_levels | 3 | 金字塔層數（不含原圖） |
+| klt_iterations / klt_epsilon | 30 / 0.01 | LK 收斂條件 |
+| fb_threshold_px | 1.0 | 前後向誤差上限 |
+| ransac_threshold_px | 1.0 | 對極幾何殘差上限 |
+| ransac_confidence | 0.999 | |
+| min_flow_for_ransac_px | 0.5 | 低於此中位數光流就跳過 RANSAC |
+| max_ransac_reject_ratio | 0.5 | 剔除比例超過此值視為退化，不套用 |
+| use_clahe | false | 亮度正規化 |
+
+## 已知限制（之後階段處理）
+
+- 魚眼鏡頭超過 90° 的點沒有正規化座標，目前在 RANSAC 前被略過；階段 7 之後改用單位方向向量的對極約束。
+- 快速旋轉時 KLT 需要較大的搜尋範圍；之後可用 IMU（階段 8）預測特徵位置作為初值。
+- 偵測器目前只有 Shi–Tomasi；`IFeatureTracker` 介面保留替換成 FAST 或學習式特徵的空間。
+
+## 量測結果（階段 2 完成時）
+
+合成 640×480 序列 200 幀（平移 + 旋轉），i5-8300H，Release：
+
+| 階段 | 平均耗時 |
+| --- | --- |
+| 前處理 + 金字塔 | 1.1–1.3 ms |
+| KLT 正向 + 反向 | 3.0–3.9 ms |
+| RANSAC | 0.7–0.9 ms |
+| 網格偵測 | 0.8–1.0 ms |
+| **合計** | **平均 6–7.7 ms，p95 7.7–10.2 ms** |
+
+追蹤保留率 99.4%。真實影像（模糊、曝光變化）的數字需用 `myvo_track --headless` 在
+EuRoC 或自錄資料上重新量測。
+
+## 驗證
+
+- 單元測試：合成紋理影像做已知次像素平移，追蹤誤差 < 0.05 px 且 ID 保持不變；
+  網格分布與最小間距；無紋理區域不產生特徵；被遮擋區域的特徵被前後向檢查剔除；
+  在合成 3D 場景加入 20% 外點時，本質矩陣 RANSAC 的剔除率與誤刪率。
+- 工具 `myvo_track`：webcam 或 EuRoC / 錄製資料的即時視覺化與統計，可用 `--headless`
+  在資料集上輸出平均追蹤數、軌跡長度與耗時，作為之後調參的基準。
+
+## 參考文獻
+
+- Shi & Tomasi, "Good Features to Track", CVPR 1994。
+- Lucas & Kanade, "An Iterative Image Registration Technique with an Application to Stereo Vision", IJCAI 1981。
+- Bouguet, "Pyramidal Implementation of the Lucas Kanade Feature Tracker", Intel 技術報告 2000。
+- Kalal, Mikolajczyk & Matas, "Forward-Backward Error: Automatic Detection of Tracking Failures", ICPR 2010。
+- Fischler & Bolles, "Random Sample Consensus", CACM 1981。
+- Nistér, "An Efficient Solution to the Five-Point Relative Pose Problem", TPAMI 2004。
+- Hartley, "In Defense of the Eight-Point Algorithm", TPAMI 1997。
+- Zuiderveld, "Contrast Limited Adaptive Histogram Equalization", Graphics Gems IV 1994。

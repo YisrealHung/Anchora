@@ -1,0 +1,4 @@
+# Packages whose copyright file mentions a copyleft license but that we use under a
+# permissive option. One package per line: <vcpkg package name> <reason>.
+# Every entry needs a reason that a reviewer can verify.
+eigen3 Licensed MPL-2.0 / Apache-2.0 / MINPACK. The GPL match is the MPL-2.0 text's own definition of "Secondary License" (section 1.12); no Eigen header carries a GPL notice (checked 2026-10-27, Eigen 5.0.1).

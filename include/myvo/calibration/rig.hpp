@@ -1,0 +1,77 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "myvo/camera/camera_model.hpp"
+
+#include <Eigen/Core>
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace myvo {
+
+// Everything known about one camera. Describes the hardware only; which fields are
+// used at runtime is decided by resolveCalibration() (see mode.hpp).
+struct CameraCalibration {
+  std::string model = "pinhole_radtan";
+  int width = 0;
+  int height = 0;
+  Eigen::Vector4d K = Eigen::Vector4d::Zero();  // fx, fy, cx, cy
+  std::vector<double> D;
+  // Projection matrix of the rectified image (ROS camera_info P).
+  std::optional<Eigen::Matrix<double, 3, 4>> P;
+  // Rectification rotation (ROS camera_info R), used for stereo.
+  std::optional<Eigen::Matrix3d> R;
+  bool rolling_shutter = true;
+  std::string source;
+
+  std::unique_ptr<CameraModel> makeModel() const;
+};
+
+struct DepthCalibration {
+  // Camera the depth image is pixel-aligned with. Only "color" is supported for now.
+  std::string registered_to = "color";
+  double scale = 0.001;  // raw depth unit -> meters
+  double min_range = 0.3;
+  double max_range = 5.0;
+  // Depth standard deviation in meters: sigma(z) = noise_a + noise_b * z^2.
+  double noise_a = 0.0;
+  double noise_b = 0.0;
+  std::string source;
+};
+
+// Continuous-time noise densities and random walks.
+struct ImuNoise {
+  double rate_hz = 0.0;
+  double gyro_noise = 0.0;  // rad/s/sqrt(Hz)
+  double gyro_walk = 0.0;   // rad/s^2/sqrt(Hz)
+  double acc_noise = 0.0;   // m/s^2/sqrt(Hz)
+  double acc_walk = 0.0;    // m/s^3/sqrt(Hz)
+};
+
+// Noise and camera-IMU extrinsics usually come from different files (for example
+// Kalibr's imu.yaml and camchain-imucam.yaml), so each part is optional on its own.
+struct ImuCalibration {
+  std::optional<ImuNoise> noise;
+  std::optional<Eigen::Matrix4d> T_cam_imu;
+  // t_imu = t_cam + time_offset_s; belongs to the extrinsic calibration.
+  double time_offset_s = 0.0;
+  std::string source;
+};
+
+struct Rig {
+  int version = 1;
+  std::string name;
+  std::map<std::string, CameraCalibration> cameras;
+  std::optional<DepthCalibration> depth;
+  std::optional<ImuCalibration> imu;
+
+  // Replaces every section that `other` defines and keeps the rest, so importing an
+  // IMU calibration does not discard an existing camera calibration.
+  void merge(const Rig& other);
+};
+
+}  // namespace myvo

@@ -1,0 +1,62 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#include "myvo/frontend/frontend_config.hpp"
+
+#include "myvo/calibration/importers.hpp"
+
+#include <yaml-cpp/yaml.h>
+
+#include <functional>
+#include <map>
+#include <stdexcept>
+
+namespace myvo {
+
+FrontendConfig loadFrontendConfig(const std::string& path) {
+  FrontendConfig c;
+  // Every accepted key and how to read it; anything else in the file is a typo.
+  const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {
+      {"max_features", [&](const YAML::Node& n) { c.max_features = n.as<int>(); }},
+      {"grid_cols", [&](const YAML::Node& n) { c.grid_cols = n.as<int>(); }},
+      {"grid_rows", [&](const YAML::Node& n) { c.grid_rows = n.as<int>(); }},
+      {"min_distance_px", [&](const YAML::Node& n) { c.min_distance_px = n.as<double>(); }},
+      {"quality_level", [&](const YAML::Node& n) { c.quality_level = n.as<double>(); }},
+      {"min_response", [&](const YAML::Node& n) { c.min_response = n.as<double>(); }},
+      {"border_px", [&](const YAML::Node& n) { c.border_px = n.as<int>(); }},
+      {"klt_window", [&](const YAML::Node& n) { c.klt_window = n.as<int>(); }},
+      {"klt_levels", [&](const YAML::Node& n) { c.klt_levels = n.as<int>(); }},
+      {"klt_iterations", [&](const YAML::Node& n) { c.klt_iterations = n.as<int>(); }},
+      {"klt_epsilon", [&](const YAML::Node& n) { c.klt_epsilon = n.as<double>(); }},
+      {"fb_threshold_px", [&](const YAML::Node& n) { c.fb_threshold_px = n.as<double>(); }},
+      {"ransac_threshold_px", [&](const YAML::Node& n) { c.ransac_threshold_px = n.as<double>(); }},
+      {"ransac_confidence", [&](const YAML::Node& n) { c.ransac_confidence = n.as<double>(); }},
+      {"min_flow_for_ransac_px", [&](const YAML::Node& n) { c.min_flow_for_ransac_px = n.as<double>(); }},
+      {"max_ransac_reject_ratio", [&](const YAML::Node& n) { c.max_ransac_reject_ratio = n.as<double>(); }},
+      {"use_clahe", [&](const YAML::Node& n) { c.use_clahe = n.as<bool>(); }},
+  };
+
+  YAML::Node root;
+  try {
+    root = YAML::Load(readTextFile(path));
+  } catch (const YAML::Exception& e) {
+    throw std::runtime_error(path + " is not valid YAML: " + e.what());
+  }
+  if (!root.IsMap()) throw std::runtime_error(path + ": expected a map of frontend parameters");
+  for (const auto& entry : root) {
+    const std::string key = entry.first.as<std::string>();
+    const auto field = fields.find(key);
+    if (field == fields.end()) throw std::runtime_error(path + ": unknown frontend parameter '" + key + "'");
+    try {
+      field->second(entry.second);
+    } catch (const YAML::Exception&) {
+      throw std::runtime_error(path + ": bad value for '" + key + "'");
+    }
+  }
+
+  if (c.max_features < 1 || c.grid_cols < 1 || c.grid_rows < 1 || c.klt_window < 5 || c.klt_levels < 0 ||
+      c.fb_threshold_px <= 0 || c.ransac_threshold_px <= 0) {
+    throw std::runtime_error(path + ": frontend parameter out of range");
+  }
+  return c;
+}
+
+}  // namespace myvo

@@ -1,0 +1,40 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <string>
+
+namespace myvo {
+
+// Front-end tracking parameters; defaults are tuned for 640x480.
+// See docs/design/04_frontend_tracking.md for what each one controls.
+struct FrontendConfig {
+  // Detection
+  int max_features = 200;
+  int grid_cols = 8;
+  int grid_rows = 6;
+  double min_distance_px = 15.0;
+  double quality_level = 0.01;
+  double min_response = 1e-5;
+  int border_px = 8;
+
+  // KLT
+  int klt_window = 21;
+  int klt_levels = 3;
+  int klt_iterations = 30;
+  double klt_epsilon = 0.01;
+  double fb_threshold_px = 1.0;
+
+  // Outlier rejection
+  double ransac_threshold_px = 1.0;
+  double ransac_confidence = 0.999;
+  double min_flow_for_ransac_px = 0.5;
+  double max_ransac_reject_ratio = 0.5;
+
+  // Preprocessing
+  bool use_clahe = false;
+};
+
+// Reads the keys present in a YAML file over the defaults; unknown keys are an error.
+FrontendConfig loadFrontendConfig(const std::string& path);
+
+}  // namespace myvo

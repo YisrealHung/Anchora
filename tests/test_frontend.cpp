@@ -1,0 +1,257 @@
+// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#include "myvo/camera/pinhole_distortion.hpp"
+#include "myvo/frontend/feature_tracker.hpp"
+#include "myvo/frontend/grid_detector.hpp"
+#include "myvo/frontend/outlier_rejection.hpp"
+
+#include <Eigen/Geometry>
+#include <gtest/gtest.h>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <numeric>
+#include <random>
+
+namespace myvo {
+namespace {
+
+// Blurred noise: plenty of well-conditioned corners at every scale KLT uses.
+cv::Mat texture(int width, int height, uint64_t seed) {
+  cv::Mat noise(height, width, CV_8U);
+  cv::RNG rng(seed);
+  rng.fill(noise, cv::RNG::UNIFORM, 0, 256);
+  cv::Mat smooth;
+  cv::GaussianBlur(noise, smooth, cv::Size(0, 0), 2.0);
+  cv::normalize(smooth, smooth, 0, 255, cv::NORM_MINMAX);
+  return smooth;
+}
+
+cv::Mat warp(const cv::Mat& image, double dx, double dy, double angle_deg) {
+  cv::Mat m = cv::getRotationMatrix2D(cv::Point2f(image.cols / 2.0f, image.rows / 2.0f), angle_deg, 1.0);
+  m.at<double>(0, 2) += dx;
+  m.at<double>(1, 2) += dy;
+  cv::Mat out;
+  cv::warpAffine(image, out, m, image.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+  return out;
+}
+
+CameraModelPtr pinhole() {
+  return std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(500, 500, 319.5, 239.5),
+                                             std::vector<double>(5, 0.0));
+}
+
+std::map<int64_t, cv::Point2f> byId(const TrackedFrame& frame) {
+  std::map<int64_t, cv::Point2f> m;
+  for (const auto& f : frame.features) m[f.id] = f.pixel;
+  return m;
+}
+
+TEST(GridDetector, SpreadsFeaturesOverEveryCell) {
+  const cv::Mat image = texture(640, 480, 1);
+  FrontendConfig config;
+  const auto points = detectGridFeatures(image, {}, config);
+  EXPECT_LE(static_cast<int>(points.size()), config.max_features);
+  EXPECT_GE(static_cast<int>(points.size()), static_cast<int>(0.8 * config.max_features));
+
+  std::vector<int> per_cell(static_cast<size_t>(config.grid_cols * config.grid_rows), 0);
+  for (const auto& p : points) {
+    ++per_cell[static_cast<size_t>(static_cast<int>(p.y / 80) * config.grid_cols + static_cast<int>(p.x / 80))];
+  }
+  for (int n : per_cell) EXPECT_GE(n, 1);
+
+  // Sub-pixel refinement may move points slightly closer than the selection distance.
+  for (size_t i = 0; i < points.size(); ++i) {
+    for (size_t j = i + 1; j < points.size(); ++j) {
+      EXPECT_GE(cv::norm(points[i] - points[j]), config.min_distance_px - 2.0);
+    }
+  }
+}
+
+TEST(GridDetector, LeavesTexturelessRegionsEmpty) {
+  cv::Mat image = texture(640, 480, 2);
+  image.colRange(0, 320).setTo(128);
+  for (const auto& p : detectGridFeatures(image, {}, FrontendConfig{})) EXPECT_GT(p.x, 316.0f);
+}
+
+TEST(GridDetector, RespectsExistingFeatures) {
+  const cv::Mat image = texture(640, 480, 3);
+  FrontendConfig config;
+  const auto first = detectGridFeatures(image, {}, config);
+  // Cells already at quota get nothing new, and anything added keeps its distance.
+  const auto second = detectGridFeatures(image, first, config);
+  EXPECT_LE(second.size(), first.size() / 20);
+  for (const auto& p : second) {
+    for (const auto& q : first) EXPECT_GE(cv::norm(p - q), config.min_distance_px - 1.0);
+  }
+}
+
+TEST(CpuKltTracker, FollowsSubpixelTranslationAndKeepsIds) {
+  const cv::Mat frame0 = texture(640, 480, 4);
+  const cv::Mat frame1 = warp(frame0, 3.3, -2.1, 0.0);
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+
+  const TrackedFrame t0 = tracker.track({0, frame0});
+  const TrackedFrame t1 = tracker.track({33'000'000, frame1});
+  const auto before = byId(t0);
+
+  int matched = 0;
+  std::vector<double> errors;
+  for (const auto& f : t1.features) {
+    const auto it = before.find(f.id);
+    if (it == before.end()) continue;
+    ++matched;
+    EXPECT_EQ(f.age, 2);
+    errors.push_back(cv::norm(f.pixel - (it->second + cv::Point2f(3.3f, -2.1f))));
+  }
+  EXPECT_GE(matched, static_cast<int>(0.9 * t0.features.size()));
+  std::sort(errors.begin(), errors.end());
+  EXPECT_LT(errors[errors.size() / 2], 0.05);
+  EXPECT_TRUE(t1.stats.ransac_ran);
+  EXPECT_FALSE(t1.stats.ransac_degenerate);
+}
+
+TEST(CpuKltTracker, KeepsMostTracksOverASequence) {
+  const cv::Mat base = texture(640, 480, 5);
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  const TrackedFrame first = tracker.track({0, base});
+  TrackedFrame last;
+  for (int i = 1; i <= 10; ++i) last = tracker.track({i, warp(base, 1.5 * i, 0.8 * i, 0.3 * i)});
+
+  const auto initial = byId(first);
+  int survived = 0;
+  for (const auto& f : last.features) {
+    if (initial.count(f.id)) {
+      ++survived;
+      EXPECT_EQ(f.age, 11);
+    }
+  }
+  EXPECT_GE(survived, static_cast<int>(0.7 * initial.size()));
+  EXPECT_LE(static_cast<int>(last.features.size()), 2 * FrontendConfig{}.max_features);
+}
+
+TEST(CpuKltTracker, DropsTracksInAnOccludedRegion) {
+  const cv::Mat frame0 = texture(640, 480, 6);
+  cv::Mat frame1 = warp(frame0, 2.0, 1.0, 0.0);
+  const cv::Rect occluder(200, 150, 200, 150);
+  texture(640, 480, 99)(occluder).copyTo(frame1(occluder));
+
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  const TrackedFrame t0 = tracker.track({0, frame0});
+  const TrackedFrame t1 = tracker.track({1, frame1});
+  const auto after = byId(t1);
+
+  const cv::Rect inner(occluder.x + 15, occluder.y + 15, occluder.width - 30, occluder.height - 30);
+  int inside = 0, survived = 0;
+  for (const auto& f : t0.features) {
+    if (!inner.contains(f.pixel)) continue;
+    ++inside;
+    if (after.count(f.id)) ++survived;
+  }
+  ASSERT_GT(inside, 5);
+  EXPECT_LE(survived, static_cast<int>(0.2 * inside));
+}
+
+TEST(CpuKltTracker, StaticSceneSkipsRansac) {
+  const cv::Mat image = texture(640, 480, 7);
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  tracker.track({0, image});
+  const TrackedFrame t1 = tracker.track({1, image.clone()});
+  EXPECT_FALSE(t1.stats.ransac_ran);
+  EXPECT_EQ(t1.stats.tracked, t1.stats.previous);
+}
+
+TEST(CpuKltTracker, DoesNotAliasTheCallersBuffer) {
+  // Capture devices overwrite the same cv::Mat every frame; the tracker must copy.
+  const cv::Mat frame0 = texture(640, 480, 8);
+  cv::Mat buffer = frame0.clone();
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  const TrackedFrame t0 = tracker.track({0, buffer});
+  warp(frame0, 2.0, 0.0, 0.0).copyTo(buffer);
+  const TrackedFrame t1 = tracker.track({1, buffer});
+  EXPECT_GE(t1.stats.tracked, static_cast<int>(0.9 * t0.features.size()));
+  EXPECT_GT(t1.stats.median_flow_px, 1.5);
+}
+
+TEST(CpuKltTracker, StaysWithinTheFrameBudget) {
+  // 200 frames of 640x480 with steady motion; the design budget is < 10 ms per frame.
+  // The assertion is loose so slow CI machines pass, the printout is the measurement.
+  const cv::Mat base = texture(900, 700, 10);
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  std::vector<double> ms;
+  double pre = 0, trk = 0, rsc = 0, det = 0;
+  int tracked = 0, previous = 0;
+  for (int i = 0; i < 200; ++i) {
+    const double phase = i * 0.05;
+    const cv::Mat view = warp(base, 60 * std::sin(phase), 40 * std::cos(0.7 * phase), 3 * std::sin(0.5 * phase))(
+        cv::Rect(130, 110, 640, 480));
+    const TrackedFrame t = tracker.track({i, view.clone()});
+    if (i > 0) {
+      ms.push_back(t.stats.ms_total);
+      pre += t.stats.ms_preprocess;
+      trk += t.stats.ms_track;
+      rsc += t.stats.ms_ransac;
+      det += t.stats.ms_detect;
+      tracked += t.stats.tracked;
+      previous += t.stats.previous;
+    }
+  }
+  std::sort(ms.begin(), ms.end());
+  const double mean = std::accumulate(ms.begin(), ms.end(), 0.0) / ms.size();
+  const double p95 = ms[static_cast<size_t>(0.95 * ms.size())];
+  const double n = static_cast<double>(ms.size());
+  std::printf("[ timing   ] front-end 640x480: mean %.2f ms, p95 %.2f ms, tracked ratio %.3f\n", mean, p95,
+              static_cast<double>(tracked) / previous);
+  std::printf("[ timing   ]   pyramid %.2f, klt %.2f, ransac %.2f, detect %.2f ms\n", pre / n, trk / n, rsc / n,
+              det / n);
+  EXPECT_LT(mean, 30.0);
+  EXPECT_GT(static_cast<double>(tracked) / previous, 0.9);
+}
+
+TEST(EpipolarInliers, FindsInjectedOutliers) {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> xy(-1.0, 1.0), depth(3.0, 6.0), coin(0.0, 1.0);
+  std::normal_distribution<double> noise(0.0, 0.5 / 500.0);  // 0.5 px at f = 500
+  const Eigen::Matrix3d R = Eigen::AngleAxisd(0.09, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const Eigen::Vector3d t(0.3, 0.0, 0.05);
+
+  std::vector<cv::Point2f> a, b;
+  std::vector<bool> is_outlier;
+  for (int i = 0; i < 200; ++i) {
+    const Eigen::Vector3d X(xy(rng) * 2.0, xy(rng) * 1.5, depth(rng));
+    const Eigen::Vector3d Y = R * X + t;
+    a.emplace_back(static_cast<float>(X.x() / X.z() + noise(rng)), static_cast<float>(X.y() / X.z() + noise(rng)));
+    const bool outlier = coin(rng) < 0.2;
+    is_outlier.push_back(outlier);
+    if (outlier) {
+      b.emplace_back(static_cast<float>(xy(rng) * 0.6), static_cast<float>(xy(rng) * 0.45));
+    } else {
+      b.emplace_back(static_cast<float>(Y.x() / Y.z() + noise(rng)), static_cast<float>(Y.y() / Y.z() + noise(rng)));
+    }
+  }
+
+  std::vector<uchar> inliers;
+  ASSERT_TRUE(epipolarInliers(a, b, EpipolarModel::Essential, 1.5 / 500.0, 0.999, &inliers));
+  int outliers = 0, caught = 0, good = 0, wrongly_rejected = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (is_outlier[i]) {
+      ++outliers;
+      if (!inliers[i]) ++caught;
+    } else {
+      ++good;
+      if (!inliers[i]) ++wrongly_rejected;
+    }
+  }
+  EXPECT_GE(caught, static_cast<int>(0.95 * outliers));
+  EXPECT_LE(wrongly_rejected, static_cast<int>(0.05 * good));
+}
+
+TEST(EpipolarInliers, TooFewPointsKeepsEverything) {
+  std::vector<uchar> inliers;
+  EXPECT_FALSE(epipolarInliers({{0, 0}, {1, 1}}, {{0, 0}, {1, 1}}, EpipolarModel::Essential, 0.01, 0.99, &inliers));
+  EXPECT_EQ(inliers, (std::vector<uchar>{1, 1}));
+}
+
+}  // namespace
+}  // namespace myvo
