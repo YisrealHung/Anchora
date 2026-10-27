@@ -24,6 +24,7 @@ cameras:
     P: [12 個值, 列優先]          # 選填：已校正影像用
     R: [9 個值, 列優先]           # 選填：雙目校正旋轉
     rolling_shutter: true
+    readout_s: 0.0               # 選填：rolling shutter 讀出時間（設計說明 09）
     source: ros_camera_calibration
 depth:                            # 選填
   registered_to: color

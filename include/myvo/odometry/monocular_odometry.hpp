@@ -44,6 +44,9 @@ struct OdometryConfig {
   // Below this many tracked map points, tracks that cannot be triangulated get a
   // provisional point (rotation-only motion); see docs/design/08_async_ba_and_robustness.md.
   int provisional_trigger_points = 60;
+  // ... or when fewer than this fraction of the tracked features have a map point (the map
+  // is not keeping up with the motion, e.g. a fast turn).
+  double provisional_trigger_ratio = 0.3;
   // After a re-initialization, continue in the previous segment's frame and scale, if
   // the last good pose is at most max_chain_gap_s older than the new reference frame
   // (the motion in between is unknown and assumed small).
@@ -105,6 +108,9 @@ class MonocularOdometry {
   void reset();
 
   OdometryState state() const { return state_; }
+  // Angular velocity from the last two posed frames, for the front end's next frame
+  // (docs/design/09_fast_rotation.md). Invalid until two consecutive frames had a pose.
+  MotionPrior motionPrior() const { return motion_prior_; }
   const std::unordered_map<int64_t, MapPoint>& map() const { return map_; }
   const std::deque<Keyframe>& keyframes() const { return keyframes_; }
 
@@ -135,6 +141,7 @@ class MonocularOdometry {
   bool pollBa(BaStats* stats, bool wait);
   void mergeBa(BaJobResult result);
   bool shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const;
+  bool mapRunningLow(int tracked, size_t features) const;
   void insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result);
   // Removes points that no longer serve tracking or the window optimization.
   void pruneMap(const std::unordered_set<int64_t>& alive);
@@ -162,6 +169,12 @@ class MonocularOdometry {
   Pose last_good_pose_;
   int64_t last_good_timestamp_ns_ = 0;
   double last_good_depth_ = 1.0;  // median depth of its PnP inliers
+  // Constant angular velocity model.
+  void updateMotion(const OdometryResult& result);
+  MotionPrior motion_prior_;
+  bool has_previous_pose_ = false;
+  Eigen::Matrix3d previous_R_wc_ = Eigen::Matrix3d::Identity();
+  int64_t previous_pose_timestamp_ns_ = 0;
 };
 
 }  // namespace myvo

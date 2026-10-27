@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <functional>
 #include <random>
+#include <string>
 
 namespace myvo {
 namespace {
@@ -110,6 +111,7 @@ struct RunStats {
   TrajectorySegment estimate, truth;
   int initialized = 0, chained = 0, rejected = 0, lost = 0, keyframes = 0, provisional = 0, ba_merges = 0;
   int min_map = 1 << 30;
+  std::string events;  // "frame:event" list, for failure messages
 };
 
 // Feeds frames [0, frames) except those in `blank` (no features: the front end lost everything).
@@ -125,6 +127,10 @@ RunStats run(SyntheticSequence& sequence, const OdometryConfig& config, int fram
     if (r.chained) ++s.chained;
     if (r.event == OdometryEvent::InitializationRejected) ++s.rejected;
     if (r.event == OdometryEvent::TrackingLost) ++s.lost;
+    if (r.event != OdometryEvent::None) {
+      s.events += std::to_string(i) + ":" + toString(r.event) + "(" + std::to_string(r.pnp_inliers) + "/" +
+                  std::to_string(r.pnp_correspondences) + ") ";
+    }
     if (r.keyframe_inserted) ++s.keyframes;
     if (r.ba_ran) ++s.ba_merges;
     s.provisional += r.provisional_points;
@@ -198,8 +204,8 @@ TEST(MonocularOdometry, RejectsAMapThatFailsProbation) {
 TEST(MonocularOdometry, ProvisionalPointsCarryTrackingThroughPureRotation) {
   SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
   const RunStats s = run(sequence, synchronous(), 270);
-  EXPECT_EQ(s.initialized, 1);
-  EXPECT_EQ(s.lost, 0);
+  EXPECT_EQ(s.initialized, 1) << s.events;
+  EXPECT_EQ(s.lost, 0) << s.events;
   EXPECT_GT(s.provisional, 0);
 
   // Orientation along the whole run, after aligning the estimate to the truth.
@@ -213,11 +219,31 @@ TEST(MonocularOdometry, ProvisionalPointsCarryTrackingThroughPureRotation) {
   EXPECT_LT(worst, 3.0);
 }
 
+TEST(MonocularOdometry, EstimatesTheAngularVelocity) {
+  // The turn in translateTurnTranslate runs at 70 deg / 3 s about the camera's y axis.
+  SyntheticSequence sequence(arc(22), translateTurnTranslate, 22);
+  MonocularOdometry odometry(synchronous(), InitializerConfig{}, kFocal);
+  const double rate = 70.0 * M_PI / 180.0 / 3.0;
+  int checked = 0;
+  for (int i = 0; i < 170; ++i) {
+    const OdometryResult r = odometry.process(sequence.frame(i, 0.3));
+    const MotionPrior prior = odometry.motionPrior();
+    if (i >= 100 && i < 170) {
+      ASSERT_TRUE(prior.valid) << "frame " << i << ": " << toString(r.event) << ", " << r.pnp_inliers << "/"
+                               << r.pnp_correspondences << " PnP inliers, has_pose " << r.has_pose;
+      EXPECT_LT((prior.angular_velocity - Eigen::Vector3d(0, rate, 0)).norm(), 0.05) << "frame " << i;
+      ++checked;
+    }
+  }
+  EXPECT_EQ(checked, 70);
+}
+
 TEST(MonocularOdometry, WithoutProvisionalPointsPureRotationLosesTracking) {
   // Control for the test above.
   SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
   OdometryConfig config = synchronous();
   config.provisional_trigger_points = 0;
+  config.provisional_trigger_ratio = 0.0;
   EXPECT_GE(run(sequence, config, 270).lost, 1);
 }
 

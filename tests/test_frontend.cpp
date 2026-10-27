@@ -174,6 +174,51 @@ TEST(CpuKltTracker, DoesNotAliasTheCallersBuffer) {
   EXPECT_GT(t1.stats.median_flow_px, 1.5);
 }
 
+// Fraction of the first frame's features that are tracked to where a pure rotation by
+// `angle` about y puts them (within 1 px), optionally with the matching motion prior.
+double trackedUnderRotation(double angle, bool with_prior) {
+  const cv::Mat frame0 = texture(640, 480, 12);
+  const Eigen::Matrix3d K = (Eigen::Matrix3d() << 500, 0, 319.5, 0, 500, 239.5, 0, 0, 1).finished();
+  const double dt = 1.0 / 30.0;
+  const Eigen::Vector3d omega(0.0, angle / dt, 0.0);
+  // Bearings rotate by exp(-omega dt) when the camera turns by exp(omega dt).
+  const Eigen::Matrix3d H = K * Eigen::AngleAxisd(-angle, Eigen::Vector3d::UnitY()).toRotationMatrix() * K.inverse();
+  cv::Mat Hcv(3, 3, CV_64F);
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) Hcv.at<double>(r, c) = H(r, c);
+  }
+  cv::Mat frame1;
+  cv::warpPerspective(frame0, frame1, Hcv, frame0.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+
+  CpuKltTracker tracker(FrontendConfig{}, pinhole());
+  const TrackedFrame t0 = tracker.track({0, frame0});
+  if (with_prior) tracker.setMotionPrior({omega, true});
+  const TrackedFrame t1 = tracker.track({33'333'333, frame1});
+  const auto after = byId(t1);
+
+  int expected = 0, correct = 0;
+  for (const auto& f : t0.features) {
+    const Eigen::Vector3d p = H * Eigen::Vector3d(f.pixel.x, f.pixel.y, 1.0);
+    const cv::Point2f target(static_cast<float>(p.x() / p.z()), static_cast<float>(p.y() / p.z()));
+    if (target.x < 20 || target.y < 20 || target.x > 619 || target.y > 459) continue;  // left the view
+    ++expected;
+    const auto it = after.find(f.id);
+    if (it != after.end() && cv::norm(it->second - target) < 1.0) ++correct;
+  }
+  return expected ? static_cast<double>(correct) / expected : 0.0;
+}
+
+TEST(CpuKltTracker, RotationPriorKeepsTracksUnderLargeMotion) {
+  // 0.25 rad in one frame shifts the image by about 125 px, beyond what the pyramid
+  // reaches from a zero initial guess.
+  const double with_prior = trackedUnderRotation(0.25, true);
+  const double without_prior = trackedUnderRotation(0.25, false);
+  std::printf("[ rotation ] 125 px rotation: %.0f%% tracked with prior, %.0f%% without\n", 100 * with_prior,
+              100 * without_prior);
+  EXPECT_GT(with_prior, 0.8);
+  EXPECT_LT(without_prior, 0.5);
+}
+
 TEST(CpuKltTracker, StaysWithinTheFrameBudget) {
   // 200 frames of 640x480 with steady motion; the design budget is < 10 ms per frame.
   // The assertion is loose so slow CI machines pass, the printout is the measurement.

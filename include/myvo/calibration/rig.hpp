@@ -26,6 +26,9 @@ struct CameraCalibration {
   // Rectification rotation (ROS camera_info R), used for stereo.
   std::optional<Eigen::Matrix3d> R;
   bool rolling_shutter = true;
+  // Time from the first to the last row of a rolling shutter exposure (0 = do not
+  // correct). See docs/design/09_fast_rotation.md.
+  double readout_s = 0.0;
   std::string source;
 
   std::unique_ptr<CameraModel> makeModel() const;

@@ -7,7 +7,8 @@ the development report and `docs/design/`.
 Status: phase 0–6 (project setup, camera models, calibration tooling, recording,
 front-end feature tracking, monocular initialization, PnP tracking with keyframes,
 sliding-window bundle adjustment with marginalization in a background thread,
-rotation-only handling and segment chaining after tracking loss).
+rotation-only handling and segment chaining after tracking loss, rotation-predicted
+KLT and optional rolling shutter correction).
 
 ## Layout
 

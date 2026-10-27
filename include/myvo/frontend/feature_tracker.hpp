@@ -6,6 +6,7 @@
 #include "myvo/frontend/grid_detector.hpp"
 #include "myvo/io/image_source.hpp"
 
+#include <Eigen/Core>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -33,6 +34,7 @@ struct TrackerStats {
   int detected = 0;      // new features this frame
   bool ransac_ran = false;
   bool ransac_degenerate = false;  // rejection ratio too high; result not applied
+  bool predicted = false;          // KLT started from rotation-predicted positions
   double median_flow_px = 0.0;
   double ms_preprocess = 0.0;
   double ms_track = 0.0;
@@ -49,6 +51,12 @@ struct TrackedFrame {
   TrackerStats stats;
 };
 
+// Predicted camera rotation for the next frame (docs/design/09_fast_rotation.md).
+struct MotionPrior {
+  Eigen::Vector3d angular_velocity = Eigen::Vector3d::Zero();  // rad/s, camera frame
+  bool valid = false;
+};
+
 // Front-end tracker interface. Implementations for other compute targets (NEON,
 // CUDA) plug in here; see docs/design/04_frontend_tracking.md.
 class IFeatureTracker {
@@ -58,6 +66,9 @@ class IFeatureTracker {
   virtual TrackedFrame track(const ImageFrame& frame) = 0;
   // Forget all tracks (e.g. after tracking failure).
   virtual void reset() = 0;
+  // Rotation expected until the next frame; used to predict feature positions and to
+  // correct rolling shutter distortion. Cleared after each track() call.
+  virtual void setMotionPrior(const MotionPrior& prior) = 0;
 };
 
 // Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.
@@ -68,10 +79,17 @@ class CpuKltTracker : public IFeatureTracker {
 
   TrackedFrame track(const ImageFrame& frame) override;
   void reset() override;
+  void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
+  // Rolling shutter readout of the camera (0 = global shutter, no correction).
+  void setRollingShutterReadout(double seconds) { readout_s_ = seconds; }
 
  private:
   cv::Mat toGray(const cv::Mat& image) const;
-  bool normalize(const cv::Point2f& pixel, cv::Point2f* xy) const;
+  // Normalized coordinates of a pixel, corrected to the frame-center time when the
+  // camera has a rolling shutter and the angular velocity is known.
+  bool normalize(const cv::Point2f& pixel, int height, cv::Point2f* xy) const;
+  // Where a feature at `pixel` should appear after rotating by the prior for dt seconds.
+  bool predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const;
 
   FrontendConfig config_;
   CameraModelPtr camera_;
@@ -80,6 +98,9 @@ class CpuKltTracker : public IFeatureTracker {
   std::vector<TrackedFeature> previous_features_;
   GridDetectorState detector_state_;
   int64_t next_id_ = 0;
+  MotionPrior prior_;
+  double readout_s_ = 0.0;
+  int64_t previous_timestamp_ns_ = 0;
 };
 
 }  // namespace myvo

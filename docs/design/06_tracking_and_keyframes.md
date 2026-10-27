@@ -47,7 +47,7 @@ Initializing ──初始化成功──▶ Probation ──連續 N 幀通過�
 ## 每幀追蹤
 
 1. 取出目前幀中「有地圖點」的特徵，組成 2D（正規化座標）–3D 對應。
-2. PnP：EPnP（Lepetit 2009）+ RANSAC 求初值，門檻 `pnp_threshold_px / fx`；再以 Levenberg–Marquardt
+2. PnP：SQPnP（Terzakis & Lourakis 2020；階段 4 原用 EPnP，見設計說明 09）+ RANSAC 求初值，門檻 `pnp_threshold_px / fx`；再以 Levenberg–Marquardt
    在內點上最小化重投影誤差。
 3. 判斷是否失敗（見上）。
 4. PnP 外點不參與本幀位姿；地圖點連續 `max_outlier_streak` 次被判為外點才移除。
@@ -109,6 +109,7 @@ Initializing ──初始化成功──▶ Probation ──連續 N 幀通過�
 ## 參考文獻
 
 - Lepetit, Moreno-Noguer & Fua, "EPnP: An Accurate O(n) Solution to the PnP Problem", IJCV 2009。
+- Terzakis & Lourakis, "A Consistently Fast and Globally Optimal Solution to the Perspective-n-Point Problem", ECCV 2020（SQPnP）。
 - Fischler & Bolles, "Random Sample Consensus", CACM 1981。
 - Umeyama, "Least-Squares Estimation of Transformation Parameters Between Two Point Patterns", TPAMI 1991。
 - Sturm et al., "A Benchmark for the Evaluation of RGB-D SLAM Systems", IROS 2012（ATE / RPE 的定義）。

@@ -41,6 +41,7 @@ struct UsageReport {
 
 struct ResolvedCalibration {
   CameraModelPtr camera;
+  double readout_s = 0.0;  // rolling shutter readout of the selected camera (0 = none)
   std::optional<DepthCalibration> depth;
   std::optional<ImuCalibration> imu;
   UsageReport report;

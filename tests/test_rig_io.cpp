@@ -142,6 +142,7 @@ TEST(RigIo, EmitParseRoundTrip) {
   Rig rig = importRos(kRosOst);
   rig.merge(importKalibrImu(kKalibrImu));
   rig.merge(importKalibr(kKalibrCamchain, "aux"));
+  rig.cameras.at("color").readout_s = 0.0215;
   DepthCalibration depth;
   depth.scale = 0.0002;
   depth.min_range = 0.2;
@@ -161,6 +162,8 @@ TEST(RigIo, EmitParseRoundTrip) {
   EXPECT_EQ(a.D, b.D);
   EXPECT_TRUE(a.P->isApprox(*b.P));
   EXPECT_TRUE(a.R->isApprox(*b.R));
+  EXPECT_DOUBLE_EQ(b.readout_s, 0.0215);
+  EXPECT_DOUBLE_EQ(parsed.cameras.at("aux").readout_s, 0.0);
   ASSERT_TRUE(parsed.depth.has_value());
   EXPECT_DOUBLE_EQ(parsed.depth->scale, 0.0002);
   EXPECT_DOUBLE_EQ(parsed.depth->max_range, 8.0);

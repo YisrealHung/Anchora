@@ -47,7 +47,8 @@ inline std::unique_ptr<ImageSource> openSource(const Args& args) {
 }
 
 // Resolves --rig for monocular use at the source's resolution and prints the usage report.
-inline CameraModelPtr loadCamera(const Args& args, const ImageSource& source) {
+// `readout_s` (optional) receives the camera's rolling shutter readout time.
+inline CameraModelPtr loadCamera(const Args& args, const ImageSource& source, double* readout_s = nullptr) {
   const Rig rig = loadRig(args.require("rig"));
   ResolveOptions options;
   options.camera = args.get("camera-name", "color");
@@ -56,6 +57,7 @@ inline CameraModelPtr loadCamera(const Args& args, const ImageSource& source) {
   options.allow_rescale = args.has("allow-rescale");
   const ResolvedCalibration resolved = resolveCalibration(rig, options);
   printUsageReport(std::cout, rig, options, resolved);
+  if (readout_s) *readout_s = resolved.readout_s;
   return resolved.camera;
 }
 

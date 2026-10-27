@@ -41,6 +41,7 @@ add_library(myvo_core
   src/calibration/mode.cpp
   src/calibration/sanity.cpp
   src/geometry/two_view.cpp
+  src/geometry/rotation.cpp
   src/common/time.cpp
   src/evaluation/trajectory.cpp
 )
@@ -119,6 +120,7 @@ if(MYVO_BUILD_TESTS)
     tests/test_sanity.cpp
     tests/test_two_view.cpp
     tests/test_trajectory.cpp
+    tests/test_rotation.cpp
   )
   target_link_libraries(myvo_core_tests PRIVATE myvo_core GTest::gtest_main)
   gtest_discover_tests(myvo_core_tests)

@@ -26,6 +26,8 @@ constexpr const char* kUsage = R"(myvo_run (--camera N | --euroc DIR | --tum DIR
 
 %SOURCES%Calibration:
   --rig rig.yaml          [--camera-name color] [--allow-rescale]
+  --readout-s S           override the rolling shutter readout time from rig.yaml
+  --no-motion-prior       no rotation prediction / rolling shutter correction (comparison)
 Parameters:
   --config frontend.yaml  --init-config initializer.yaml  --odometry-config odometry.yaml
 Output:
@@ -80,11 +82,18 @@ int main(int argc, char** argv) {
       return args.has("help") ? 0 : 1;
     }
     args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name", "allow-rescale",
-                    "config", "init-config", "odometry-config", "trajectory", "csv", "headless", "max-frames", "help"});
+                    "config", "init-config", "odometry-config", "trajectory", "csv", "headless", "max-frames",
+                    "readout-s", "no-motion-prior", "help"});
 
     const std::unique_ptr<ImageSource> source = app::openSource(args);
-    const CameraModelPtr camera = app::loadCamera(args, *source);
+    double readout_s = 0.0;
+    const CameraModelPtr camera = app::loadCamera(args, *source, &readout_s);
+    if (args.has("readout-s")) readout_s = args.getDouble("readout-s", 0.0);
+    const bool use_motion_prior = !args.has("no-motion-prior");
+    std::cout << "rolling shutter readout " << readout_s * 1000.0 << " ms, motion prior "
+              << (use_motion_prior ? "on" : "off") << "\n";
     CpuKltTracker tracker(args.has("config") ? loadFrontendConfig(args.get("config")) : FrontendConfig{}, camera);
+    tracker.setRollingShutterReadout(readout_s);
     MonocularOdometry odometry(
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config")) : OdometryConfig{},
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
@@ -115,6 +124,7 @@ int main(int argc, char** argv) {
 
     while (paused || source->next(&frame)) {
       if (!paused) {
+        if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior());
         tracked = tracker.track(frame);
         result = odometry.process(tracked);
         ++frames;

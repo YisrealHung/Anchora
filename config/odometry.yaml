@@ -23,5 +23,6 @@ enable_marginalization: true
 # Threading and robustness (docs/design/08_async_ba_and_robustness.md)
 synchronous_ba: false
 provisional_trigger_points: 60
+provisional_trigger_ratio: 0.3
 chain_segments: true
 max_chain_gap_s: 1.0

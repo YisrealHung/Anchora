@@ -2,6 +2,7 @@
 #include "myvo/frontend/feature_tracker.hpp"
 
 #include "myvo/frontend/grid_detector.hpp"
+#include "myvo/geometry/rotation.hpp"
 #include "myvo/frontend/outlier_rejection.hpp"
 
 #include <opencv2/video/tracking.hpp>
@@ -58,10 +59,24 @@ cv::Mat CpuKltTracker::toGray(const cv::Mat& image) const {
   return gray;
 }
 
-bool CpuKltTracker::normalize(const cv::Point2f& pixel, cv::Point2f* xy) const {
-  Eigen::Vector2d n;
-  if (!camera_ || !camera_->unprojectNormalized(Eigen::Vector2d(pixel.x, pixel.y), &n)) return false;
-  *xy = cv::Point2f(static_cast<float>(n.x()), static_cast<float>(n.y()));
+bool CpuKltTracker::normalize(const cv::Point2f& pixel, int height, cv::Point2f* xy) const {
+  Eigen::Vector3d bearing;
+  if (!camera_ || !camera_->unproject(Eigen::Vector2d(pixel.x, pixel.y), &bearing)) return false;
+  if (readout_s_ > 0.0 && prior_.valid) {
+    bearing = rollingShutterCorrect(bearing, pixel.y, height, readout_s_, prior_.angular_velocity);
+  }
+  if (bearing.z() <= 1e-9) return false;
+  *xy = cv::Point2f(static_cast<float>(bearing.x() / bearing.z()), static_cast<float>(bearing.y() / bearing.z()));
+  return true;
+}
+
+bool CpuKltTracker::predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const {
+  Eigen::Vector3d bearing;
+  if (!camera_ || !camera_->unproject(Eigen::Vector2d(pixel.x, pixel.y), &bearing)) return false;
+  // The camera turns by exp(w dt), so a fixed direction appears rotated by exp(-w dt).
+  Eigen::Vector2d p;
+  if (!camera_->project(expSO3(-prior_.angular_velocity * dt) * bearing, &p)) return false;
+  *predicted = cv::Point2f(static_cast<float>(p.x()), static_cast<float>(p.y()));
   return true;
 }
 
@@ -89,10 +104,31 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
     std::vector<float> error;
     const cv::TermCriteria criteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, config_.klt_iterations,
                                     config_.klt_epsilon);
+    // With a rotation prior, start KLT where the rotation says each feature went, so it
+    // only has to correct the prediction error instead of the whole motion.
+    int flags = 0;
+    const double dt = static_cast<double>(frame.timestamp_ns - previous_timestamp_ns_) * 1e-9;
+    if (prior_.valid && camera_ && dt > 0.0 && dt < 0.5) {
+      current_points.resize(previous_points.size());
+      for (size_t i = 0; i < previous_points.size(); ++i) {
+        if (!predict(previous_points[i], dt, &current_points[i])) current_points[i] = previous_points[i];
+      }
+      flags = cv::OPTFLOW_USE_INITIAL_FLOW;
+      stats.predicted = true;
+    }
     cv::calcOpticalFlowPyrLK(previous_pyramid_, pyramid, previous_points, current_points, status, error, window,
-                             config_.klt_levels, criteria);
+                             config_.klt_levels, criteria, flags);
+    // The backward pass must not start at the original positions (that would bias the
+    // forward-backward check toward passing): it starts from the tracked positions, moved
+    // back by the inverse rotation when a prior exists.
+    back_points = current_points;
+    if (flags == cv::OPTFLOW_USE_INITIAL_FLOW) {
+      for (size_t i = 0; i < current_points.size(); ++i) {
+        if (!predict(current_points[i], -dt, &back_points[i])) back_points[i] = current_points[i];
+      }
+    }
     cv::calcOpticalFlowPyrLK(pyramid, previous_pyramid_, current_points, back_points, back_status, error, window,
-                             config_.klt_levels, criteria);
+                             config_.klt_levels, criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
 
     const float border = static_cast<float>(config_.border_px);
     std::vector<double> flow;
@@ -111,7 +147,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       f.pixel = p;
       const bool inside = p.x >= border && p.y >= border && p.x <= gray.cols - 1 - border &&
                           p.y <= gray.rows - 1 - border;
-      f.has_normalized = camera_ && normalize(p, &f.normalized);
+      f.has_normalized = camera_ && normalize(p, gray.rows, &f.normalized);
       if (!inside || (camera_ && !f.has_normalized)) {
         ++stats.lost_border;
         continue;
@@ -177,7 +213,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   for (const auto& p : detectGridFeatures(gray, existing, config_, &detector_state_)) {
     TrackedFeature f;
     f.pixel = p;
-    f.has_normalized = camera_ && normalize(p, &f.normalized);
+    f.has_normalized = camera_ && normalize(p, gray.rows, &f.normalized);
     if (camera_ && !f.has_normalized) continue;
     f.id = next_id_++;
     kept.push_back(f);
@@ -188,6 +224,8 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   out.features = kept;
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);
+  previous_timestamp_ns_ = frame.timestamp_ns;
+  prior_ = MotionPrior{};
   stats.ms_total = millisecondsSince(start);
   return out;
 }

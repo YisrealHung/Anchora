@@ -147,6 +147,11 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
     }
   }
 
+  if (camera->readout_s > 0.0) {
+    result.readout_s = camera->readout_s;
+    report.used.push_back(cam + ".readout_s (rolling shutter " + std::to_string(camera->readout_s * 1000.0).substr(0, 5) +
+                          " ms)");
+  }
   report.checks = checkCamera(*model);
   result.camera = std::move(model);
   return result;

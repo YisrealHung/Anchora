@@ -25,6 +25,8 @@ CameraCalibration parseCamera(const YAML::Node& node, const std::string& name) {
   if (node["P"]) camera.P = yaml::toMatrix<3, 4>(yaml::readNumbers(node, "P", where, 12));
   if (node["R"]) camera.R = yaml::toMatrix<3, 3>(yaml::readNumbers(node, "R", where, 9));
   if (node["rolling_shutter"]) camera.rolling_shutter = node["rolling_shutter"].as<bool>();
+  if (node["readout_s"]) camera.readout_s = yaml::readNumber(node, "readout_s", where);
+  if (camera.readout_s < 0.0 || camera.readout_s > 0.2) throw CalibrationError(where + ": readout_s must be in [0, 0.2]");
   if (node["source"]) camera.source = node["source"].as<std::string>();
   try {
     camera.makeModel();
@@ -123,6 +125,7 @@ std::string emitRig(const Rig& rig) {
     if (camera.P) yaml::emitNumbers(out, "P", yaml::fromMatrix(*camera.P));
     if (camera.R) yaml::emitNumbers(out, "R", yaml::fromMatrix(*camera.R));
     out << YAML::Key << "rolling_shutter" << YAML::Value << camera.rolling_shutter;
+    if (camera.readout_s > 0.0) out << YAML::Key << "readout_s" << YAML::Value << camera.readout_s;
     out << YAML::Key << "source" << YAML::Value << camera.source;
     out << YAML::EndMap;
   }

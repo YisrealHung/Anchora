@@ -2,6 +2,7 @@
 #include "myvo/odometry/monocular_odometry.hpp"
 
 #include "myvo/calibration/importers.hpp"
+#include "myvo/geometry/rotation.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <yaml-cpp/yaml.h>
@@ -67,6 +68,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
       {"synchronous_ba", [&](const YAML::Node& n) { c.synchronous_ba = n.as<bool>(); }},
       {"provisional_trigger_points", [&](const YAML::Node& n) { c.provisional_trigger_points = n.as<int>(); }},
+      {"provisional_trigger_ratio", [&](const YAML::Node& n) { c.provisional_trigger_ratio = n.as<double>(); }},
       {"chain_segments", [&](const YAML::Node& n) { c.chain_segments = n.as<bool>(); }},
       {"max_chain_gap_s", [&](const YAML::Node& n) { c.max_chain_gap_s = n.as<double>(); }},
   };
@@ -263,6 +265,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   OdometryResult result;
   result.timestamp_ns = frame.timestamp_ns;
   auto finish = [&]() {
+    updateMotion(result);
     result.state = state_;
     result.segment = segment_;
     result.map_points = static_cast<int>(map_.size());
@@ -306,23 +309,59 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
   result.pnp_correspondences = static_cast<int>(ids.size());
 
-  // --- PnP: EPnP + RANSAC, then Levenberg-Marquardt on the inliers.
-  bool ok = static_cast<int>(ids.size()) >= config_.min_pnp_inliers;
+  // --- PnP: EPnP + RANSAC, then Levenberg-Marquardt on the inliers. Provisional points
+  // are a fallback: when enough triangulated points are tracked, the pose comes from them
+  // alone (provisional points with wrong depths must never outvote them), and provisional
+  // points are only classified against that pose afterwards.
+  std::vector<size_t> solve_set;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (!provisional[i]) solve_set.push_back(i);
+  }
+  if (static_cast<int>(solve_set.size()) < config_.min_pnp_inliers) {
+    solve_set.resize(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) solve_set[i] = i;
+  }
+  bool ok = static_cast<int>(solve_set.size()) >= config_.min_pnp_inliers;
   cv::Mat rvec, tvec;
   std::vector<int> inliers;
+  const double threshold = config_.pnp_threshold_px / focal_px_;
   if (ok) {
     const cv::Mat identity = cv::Mat::eye(3, 3, CV_64F);
-    ok = cv::solvePnPRansac(object, image, identity, cv::noArray(), rvec, tvec, false, 200,
-                            static_cast<float>(config_.pnp_threshold_px / focal_px_), 0.999, inliers,
-                            cv::SOLVEPNP_EPNP);
-    if (ok && inliers.size() >= 6) {
+    std::vector<cv::Point3d> solve_object;
+    std::vector<cv::Point2d> solve_image;
+    for (size_t i : solve_set) {
+      solve_object.push_back(object[i]);
+      solve_image.push_back(image[i]);
+    }
+    std::vector<int> solve_inliers;
+    ok = cv::solvePnPRansac(solve_object, solve_image, identity, cv::noArray(), rvec, tvec, false, 200,
+                            static_cast<float>(threshold), 0.999, solve_inliers, cv::SOLVEPNP_SQPNP);
+    if (ok && solve_inliers.size() >= 6) {
       std::vector<cv::Point3d> inlier_object;
       std::vector<cv::Point2d> inlier_image;
-      for (int i : inliers) {
-        inlier_object.push_back(object[static_cast<size_t>(i)]);
-        inlier_image.push_back(image[static_cast<size_t>(i)]);
+      for (int i : solve_inliers) {
+        inlier_object.push_back(solve_object[static_cast<size_t>(i)]);
+        inlier_image.push_back(solve_image[static_cast<size_t>(i)]);
       }
       cv::solvePnPRefineLM(inlier_object, inlier_image, identity, cv::noArray(), rvec, tvec);
+    }
+    if (ok) {
+      // Classify every correspondence (provisional ones included) against the pose.
+      cv::Mat R_mat;
+      cv::Rodrigues(rvec, R_mat);
+      Eigen::Matrix3d R_eig;
+      Eigen::Vector3d t_eig;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) R_eig(r, c) = R_mat.at<double>(r, c);
+        t_eig[r] = tvec.at<double>(r);
+      }
+      for (size_t i = 0; i < object.size(); ++i) {
+        const Eigen::Vector3d p = R_eig * Eigen::Vector3d(object[i].x, object[i].y, object[i].z) + t_eig;
+        if (p.z() <= 1e-6) continue;
+        if (std::hypot(p.x() / p.z() - image[i].x, p.y() / p.z() - image[i].y) <= threshold) {
+          inliers.push_back(static_cast<int>(i));
+        }
+      }
     }
   }
   result.pnp_inliers = static_cast<int>(inliers.size());
@@ -403,6 +442,26 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   return finish();
 }
 
+void MonocularOdometry::updateMotion(const OdometryResult& result) {
+  if (!result.has_pose) {
+    has_previous_pose_ = false;
+    motion_prior_ = MotionPrior{};
+    return;
+  }
+  const Eigen::Matrix3d R_wc = result.cam_from_world.R.transpose();
+  const double dt = static_cast<double>(result.timestamp_ns - previous_pose_timestamp_ns_) * 1e-9;
+  // Only consecutive frames give a usable rate; an initialization jumps over many frames.
+  if (has_previous_pose_ && result.event != OdometryEvent::Initialized && dt > 0.0 && dt < 0.2) {
+    motion_prior_.angular_velocity = angularVelocity(previous_R_wc_, R_wc, dt);
+    motion_prior_.valid = true;
+  } else {
+    motion_prior_ = MotionPrior{};
+  }
+  has_previous_pose_ = true;
+  previous_R_wc_ = R_wc;
+  previous_pose_timestamp_ns_ = result.timestamp_ns;
+}
+
 void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
   // A point whose track ended stays while a window keyframe still has an unused
   // observation of it, for the window optimization (provisional points never take part).
@@ -419,7 +478,15 @@ void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
   }
 }
 
-bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame&, const Pose& pose, int tracked) const {
+bool MonocularOdometry::mapRunningLow(int tracked, size_t features) const {
+  return tracked < config_.provisional_trigger_points ||
+         tracked < config_.provisional_trigger_ratio * static_cast<double>(features);
+}
+
+bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const {
+  // The map is running low: a keyframe is the only place new (or provisional) points are
+  // made, so do not wait for the usual spacing.
+  if (frames_since_keyframe_ >= 1 && mapRunningLow(tracked, frame.features.size())) return true;
   if (frames_since_keyframe_ < config_.kf_min_frames) return false;
   if (frames_since_keyframe_ >= config_.kf_max_frames) return true;
   if (tracked < config_.kf_min_tracked_ratio * tracked_at_last_keyframe_) return true;
@@ -468,7 +535,7 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     ++tracked;
     if (!it->second.provisional) depths.push_back(current.cam_from_world.apply(it->second.position).z());
   }
-  const bool allow_provisional = tracked < config_.provisional_trigger_points;
+  const bool allow_provisional = mapRunningLow(tracked, current.observations.size());
   const double typical_depth = depths.empty() ? 1.0 : std::max(median(depths), 1e-3);
 
   for (const auto& [id, in_current] : current.observations) {
