@@ -110,8 +110,22 @@ TEST(Mode, RgbdPassesDepthThrough) {
   ASSERT_TRUE(r.depth.has_value());
   EXPECT_DOUBLE_EQ(r.depth->scale, 0.001);
 
+  // Depth in a separate camera needs that camera and the extrinsics...
   rig.depth->registered_to = "ir";
-  EXPECT_NE(errorOf(rig, options).find("registered"), std::string::npos);
+  EXPECT_NE(errorOf(rig, options).find("depth.T_color_depth"), std::string::npos);
+
+  // ...and with both, MyVO aligns the depth itself.
+  CameraCalibration ir = rig.cameras.at("color");
+  ir.width = 320;
+  ir.height = 240;
+  ir.K = Eigen::Vector4d(290, 290, 159.5, 119.5);
+  rig.cameras["ir"] = ir;
+  rig.depth->T_color_depth = Eigen::Matrix4d::Identity();
+  const ResolvedCalibration aligned = resolveCalibration(rig, options);
+  ASSERT_TRUE(aligned.depth_camera);
+  EXPECT_EQ(aligned.depth_camera->width(), 320);
+  EXPECT_TRUE(contains(aligned.report.used, "depth aligned by MyVO"));
+  EXPECT_FALSE(contains(aligned.report.ignored, "cameras.ir"));
 }
 
 TEST(Mode, ResolutionMismatchNeedsAllowRescale) {

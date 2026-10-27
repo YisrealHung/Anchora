@@ -42,6 +42,28 @@ struct ReprojectionError {
   double focal_;
 };
 
+// Depth of a world point in a keyframe against the sensor measurement, in standard
+// deviations of the measurement (the reprojection residual is in pixels, i.e. in
+// standard deviations of a 1 px feature error, so the two add up consistently).
+struct DepthError {
+  DepthError(double measured, double sigma) : measured_(measured), sigma_(sigma) {}
+
+  template <typename T>
+  bool operator()(const T* pose, const T* point, T* residual) const {
+    T p[3];
+    ceres::AngleAxisRotatePoint(pose, point, p);
+    residual[0] = (p[2] + pose[5] - T(measured_)) / T(sigma_);
+    return true;
+  }
+
+  static ceres::CostFunction* create(double measured, double sigma) {
+    return new ceres::AutoDiffCostFunction<DepthError, 1, 6, 3>(new DepthError(measured, sigma));
+  }
+
+  double measured_;
+  double sigma_;
+};
+
 // Linear prior r = J (x - x0) + r0 over a list of 6-dimensional pose blocks.
 class PriorCost : public ceres::CostFunction {
  public:
@@ -115,7 +137,11 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   for (const auto& kf : keyframes) {
     for (const auto& entry : kf.observations) {
       const auto it = map.find(entry.first);
-      if (it != map.end() && usable(kf, it->second)) ++count[entry.first];
+      if (it != map.end() && usable(kf, it->second)) {
+        ++count[entry.first];
+        // A depth measurement fixes the point along its ray: one view is then enough.
+        if (config_.use_depth && kf.depths.count(entry.first)) ++count[entry.first];
+      }
     }
   }
   std::unordered_map<int64_t, Eigen::Vector3d> points;
@@ -129,6 +155,12 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
       problem.AddResidualBlock(ReprojectionError::create(observed, focal_px_), new ceres::HuberLoss(config_.huber_px),
                                poses[kf.index].data(), it->second.data());
       ++stats.residuals;
+      const auto depth = config_.use_depth ? kf.depths.find(id) : kf.depths.end();
+      if (depth != kf.depths.end()) {
+        problem.AddResidualBlock(DepthError::create(depth->second, depthSigma(depth->second)),
+                                 new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
+        ++stats.residuals;
+      }
     }
   }
   if (stats.residuals == 0) return stats;
@@ -185,6 +217,16 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
     }
     for (int64_t id : bad) kf.observations.erase(id);
     stats.removed_observations += static_cast<int>(bad.size());
+    // Depth measurements the optimized map disagrees with (outlier_px standard deviations).
+    std::vector<int64_t> bad_depth;
+    for (const auto& [id, measured] : kf.depths) {
+      const auto it = points.find(id);
+      if (it == points.end() || !kf.observations.count(id) || !usable(kf, map.at(id))) continue;
+      const double z = vectorToPose(poses[kf.index]).apply(it->second).z();
+      if (std::abs(z - measured) > config_.outlier_px * depthSigma(measured)) bad_depth.push_back(id);
+    }
+    for (int64_t id : bad_depth) kf.depths.erase(id);
+    stats.removed_observations += static_cast<int>(bad_depth.size());
   }
   stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   return stats;
@@ -207,7 +249,10 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
   for (const auto& kf : keyframes) {
     for (const auto& entry : kf.observations) {
       const auto it = hosted.find(entry.first);
-      if (it != hosted.end() && usable(kf, map.at(entry.first))) ++it->second;
+      if (it != hosted.end() && usable(kf, map.at(entry.first))) {
+        ++it->second;
+        if (config_.use_depth && kf.depths.count(entry.first)) ++it->second;
+      }
     }
   }
 
@@ -277,6 +322,28 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
       b_l += w * J_l.transpose() * r;
       const auto ps = slot.find(kf.index);
       if (ps == slot.end()) continue;  // fixed pose: constant
+      H.block<6, 6>(ps->second, ps->second) += w * J_p.transpose() * J_p;
+      b.segment<6>(ps->second) += w * J_p.transpose() * r;
+      H_pl.emplace_back(ps->second, w * J_p.transpose() * J_l);
+    }
+    // Depth residuals of the same point, accumulated the same way.
+    for (const auto& kf : keyframes) {
+      if (!config_.use_depth || !kf.observations.count(id) || !usable(kf, map.at(id))) continue;
+      const auto depth = kf.depths.find(id);
+      if (depth == kf.depths.end()) continue;
+      const std::unique_ptr<ceres::CostFunction> cost(DepthError::create(depth->second, depthSigma(depth->second)));
+      const Vector6d& pose = poses.at(kf.index);
+      const double* parameters[] = {pose.data(), point.data()};
+      double r = 0.0;
+      Eigen::Matrix<double, 1, 6> J_p;
+      Eigen::Matrix<double, 1, 3> J_l;
+      double* jacobians[] = {J_p.data(), J_l.data()};
+      if (!cost->Evaluate(parameters, &r, jacobians)) continue;
+      const double w = r * r > delta2 ? std::sqrt(delta2 / (r * r)) : 1.0;
+      H_ll += w * J_l.transpose() * J_l;
+      b_l += w * J_l.transpose() * r;
+      const auto ps = slot.find(kf.index);
+      if (ps == slot.end()) continue;
       H.block<6, 6>(ps->second, ps->second) += w * J_p.transpose() * J_p;
       b.segment<6>(ps->second) += w * J_p.transpose() * r;
       H_pl.emplace_back(ps->second, w * J_p.transpose() * J_l);

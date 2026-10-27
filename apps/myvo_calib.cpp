@@ -10,7 +10,10 @@
 #include "myvo/calibration/opencv_import.hpp"
 #include "myvo/calibration/rig_io.hpp"
 #include "myvo/calibration/sanity.hpp"
+#include "myvo/calibration/rgbd_check.hpp"
 #include "myvo/calibration/validator.hpp"
+#include "myvo/depth/depth_image.hpp"
+#include "myvo/io/tum_source.hpp"
 #include "myvo/io/webcam_source.hpp"
 
 #include <opencv2/highgui.hpp>
@@ -53,6 +56,11 @@ Commands:
       Print which calibration fields a mode uses, ignores or misses.
 
   export-ros --rig rig.yaml -o ost.yaml [--camera-name color]
+
+  validate-rgbd --rig rig.yaml --board board.yaml --tum DIR [--every N] [--camera-name color]
+                [--board-margin M]   white border around the squares in meters, if known
+      Check the depth calibration against the board seen in the color images: depth scale,
+      bias and noise against the board plane, and the depth-to-color pixel offset.
       Write a camera as ROS camera_info YAML.
 )";
 
@@ -296,6 +304,65 @@ int cmdReport(const Args& args) {
   }
 }
 
+int cmdValidateRgbd(const Args& args) {
+  args.allowOnly({"rig", "board", "tum", "every", "camera-name", "board-margin"});
+  const Rig rig = loadRig(args.require("rig"));
+  const BoardConfig board = loadBoardConfig(args.require("board"));
+  const BoardDetector detector(board);
+  TumSource source(args.require("tum"), true);
+
+  ResolveOptions options;
+  options.mode = Mode::Rgbd;
+  options.camera = args.get("camera-name", "color");
+  options.runtime_width = source.width();
+  options.runtime_height = source.height();
+  const ResolvedCalibration resolved = resolveCalibration(rig, options);
+  printUsageReport(std::cout, rig, options, resolved);
+  const DepthSampler sampler(*resolved.depth);
+  std::unique_ptr<DepthRegistration> registration;
+  if (resolved.depth_camera) {
+    const Eigen::Matrix4d& T = *resolved.depth->T_color_depth;
+    registration = std::make_unique<DepthRegistration>(resolved.depth_camera, resolved.camera,
+                                                       Pose{T.topLeftCorner<3, 3>(), T.topRightCorner<3, 1>()});
+  }
+
+  const int every = std::max(1, args.getInt("every", 10));
+  std::vector<RgbdBoardCheck> checks;
+  ImageFrame frame;
+  for (int i = 0; source.next(&frame); ++i) {
+    if (i % every != 0 || frame.depth.empty()) continue;
+    BoardObservation observation;
+    if (!detector.detect(frame.image, &observation)) continue;
+    cv::Mat depth_m = depthToMeters(frame.depth, resolved.depth->scale);
+    if (registration) depth_m = registration->apply(depth_m);
+    const RgbdBoardCheck c =
+        checkRgbdBoard(*resolved.camera, board, observation, depth_m, [&](double z) { return sampler.sigma(z); },
+                       args.getDouble("board-margin", 0.0));
+    if (!c.ok) continue;
+    checks.push_back(c);
+    std::cout << std::fixed << std::setprecision(3) << "  frame " << i << ": distance " << c.distance_m
+              << " m, scale " << std::setprecision(4) << c.scale_ratio << ", bias " << std::setprecision(1)
+              << c.bias_m * 1000 << " mm, noise " << c.noise_m * 1000 << " mm, offset ";
+    if (c.offset_observable) {
+      std::cout << "(" << c.offset.x << ", " << c.offset.y << ") px\n";
+    } else {
+      std::cout << "not observable\n";
+    }
+  }
+  const RgbdCheckSummary summary = summarizeRgbdChecks(checks);
+  std::cout << std::fixed << "\n" << summary.views << " views: depth scale ratio " << std::setprecision(4)
+            << summary.scale_ratio << ", bias " << std::setprecision(1) << summary.bias_m * 1000 << " mm, noise "
+            << summary.noise_m * 1000 << " mm";
+  if (summary.offset_views > 0) {
+    std::cout << ", offset (" << summary.offset.x << ", " << summary.offset.y << ") px over " << summary.offset_views
+              << " views";
+  }
+  std::cout << "\n";
+  for (const auto& f : summary.findings) std::cout << "  ! " << f << "\n";
+  if (summary.findings.empty()) std::cout << "  depth calibration consistent with the color calibration\n";
+  return summary.views > 0 && summary.findings.empty() ? 0 : 2;
+}
+
 int cmdExportRos(const Args& args) {
   args.allowOnly({"rig", "out", "camera-name"});
   const Rig rig = loadRig(args.require("rig"));
@@ -326,6 +393,7 @@ int main(int argc, char** argv) {
     if (command == "validate") return cmdValidate(args);
     if (command == "report") return cmdReport(args);
     if (command == "export-ros") return cmdExportRos(args);
+    if (command == "validate-rgbd") return cmdValidateRgbd(args);
     std::cerr << "unknown command '" << command << "'\n\n" << kUsage;
     return 1;
   } catch (const std::exception& e) {

@@ -22,6 +22,9 @@ struct TrackedFeature {
   cv::Point2f normalized;
   bool has_normalized = false;
   int age = 1;  // number of frames this feature has been observed in
+  // Sensor depth in meters at this feature (RGB-D only; 0 = none). Filled after
+  // tracking by fillFeatureDepths (docs/design/10_rgbd.md).
+  float depth_m = 0.0f;
 };
 
 struct TrackerStats {

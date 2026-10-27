@@ -36,9 +36,16 @@ Keyframe makeKeyframe(int64_t index, const TrackedFrame& frame, const Pose& pose
   kf.timestamp_ns = frame.timestamp_ns;
   kf.cam_from_world = pose;
   for (const auto& f : frame.features) {
-    if (f.has_normalized) kf.observations[f.id] = Eigen::Vector2d(f.normalized.x, f.normalized.y);
+    if (!f.has_normalized) continue;
+    kf.observations[f.id] = Eigen::Vector2d(f.normalized.x, f.normalized.y);
+    if (f.depth_m > 0.0f) kf.depths[f.id] = f.depth_m;
   }
   return kf;
+}
+
+// Point in the camera frame from a normalized observation and its sensor depth (z).
+Eigen::Vector3d fromDepth(const Eigen::Vector2d& normalized, double depth) {
+  return Eigen::Vector3d(normalized.x(), normalized.y(), 1.0) * depth;
 }
 
 }  // namespace
@@ -116,7 +123,16 @@ MonocularOdometry::MonocularOdometry(const OdometryConfig& config, const Initial
     : config_(config),
       focal_px_(focal_px),
       initializer_(init_config, focal_px),
-      optimizer_(config.ba, focal_px) {}
+      optimizer_(config.ba, focal_px),
+      init_min_features_(init_config.min_features) {}
+
+void MonocularOdometry::enableDepth(const DepthCalibration& depth) {
+  rgbd_ = true;
+  config_.ba.use_depth = true;
+  config_.ba.depth_noise_a = depth.noise_a;
+  config_.ba.depth_noise_b = depth.noise_b;
+  optimizer_.setConfig(config_.ba);
+}
 
 MonocularOdometry::~MonocularOdometry() {
   if (ba_job_.valid()) ba_job_.wait();
@@ -160,24 +176,47 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
     map_[l.id] = point;
   }
 
-  // Continue in the previous segment's frame: the new reference camera is placed at the
-  // last good pose and the map is scaled to the depth seen there.
-  const double gap_s =
-      static_cast<double>(keyframes_.front().timestamp_ns - last_good_timestamp_ns_) * 1e-9;
-  if (config_.chain_segments && has_last_good_ && gap_s <= config_.max_chain_gap_s) {
-    const double s = last_good_depth_;
-    const Pose& last = last_good_pose_;
-    for (auto& kf : keyframes_) {
-      kf.cam_from_world = {kf.cam_from_world.R * last.R, kf.cam_from_world.R * last.t + s * kf.cam_from_world.t};
-    }
-    for (auto& entry : map_) entry.second.position = last.R.transpose() * (s * entry.second.position - last.t);
-    result->chained = true;
-  }
+  // A monocular map has median depth 1: scale it to the depth seen at the last good pose.
+  chain(last_good_depth_, result);
 
   // The two initialization keyframes fix the gauge (origin and scale) until they leave.
   fixed_keyframes_ = {keyframes_[0].index, keyframes_[1].index};
   tracked_at_last_keyframe_ = static_cast<int>(map_.size());
   state_ = OdometryState::Probation;
+}
+
+void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult* result) {
+  dropMap();
+  // One frame is enough: the depth gives every point and the metric scale.
+  keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, Pose{}));
+  const Keyframe& kf = keyframes_.front();
+  for (const auto& [id, depth] : kf.depths) {
+    MapPoint point;
+    point.position = fromDepth(kf.observations.at(id), depth);
+    point.first_keyframe = kf.index;
+    point.observations = 1;
+    map_[id] = point;
+  }
+  chain(1.0, result);  // already metric
+  // Depth fixes the scale, so one keyframe is enough for the gauge.
+  fixed_keyframes_ = {kf.index};
+  tracked_at_last_keyframe_ = static_cast<int>(map_.size());
+  state_ = OdometryState::Probation;
+}
+
+void MonocularOdometry::chain(double scale, OdometryResult* result) {
+  // Continue in the previous segment's frame: the new reference camera is placed at the
+  // last good pose (the motion during the gap is unknown and assumed small).
+  const double gap_s =
+      static_cast<double>(keyframes_.front().timestamp_ns - last_good_timestamp_ns_) * 1e-9;
+  if (!config_.chain_segments || !has_last_good_ || gap_s > config_.max_chain_gap_s) return;
+  const double s = scale;
+  const Pose& last = last_good_pose_;
+  for (auto& kf : keyframes_) {
+    kf.cam_from_world = {kf.cam_from_world.R * last.R, kf.cam_from_world.R * last.t + s * kf.cam_from_world.t};
+  }
+  for (auto& entry : map_) entry.second.position = last.R.transpose() * (s * entry.second.position - last.t);
+  result->chained = true;
 }
 
 MonocularOdometry::BaJobResult MonocularOdometry::runBaJob(WindowOptimizer& optimizer, BaJob job) {
@@ -275,6 +314,18 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
 
   // A finished background optimization is merged before tracking this frame.
   if (pollBa(&result.ba, false)) result.ba_ran = true;
+
+  if (state_ == OdometryState::Initializing && rgbd_) {
+    int with_depth = 0;
+    for (const auto& f : frame.features) with_depth += (f.has_normalized && f.depth_m > 0.0f) ? 1 : 0;
+    if (with_depth >= init_min_features_) {
+      startFromDepth(frame, &result);
+      result.event = OdometryEvent::Initialized;
+      result.has_pose = true;
+      result.cam_from_world = keyframes_.front().cam_from_world;
+    }
+    return finish();
+  }
 
   if (state_ == OdometryState::Initializing) {
     result.init = initializer_.addFrame(frame);
@@ -542,6 +593,22 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     const auto existing = map_.find(id);
     const bool upgrade = existing != map_.end() && existing->second.provisional;
     if (existing != map_.end() && !upgrade) continue;
+
+    // RGB-D: a reliable sensor depth gives the point directly.
+    const auto depth = current.depths.find(id);
+    if (rgbd_ && depth != current.depths.end()) {
+      MapPoint point;
+      point.position = world_from_current.apply(fromDepth(in_current, depth->second));
+      point.first_keyframe = current.index;
+      point.observations = 1;
+      map_[id] = point;
+      if (upgrade) {
+        ++result->upgraded_points;
+      } else {
+        ++result->new_points;
+      }
+      continue;
+    }
 
     // The oldest keyframe that saw this track gives the widest baseline.
     const Keyframe* first = nullptr;

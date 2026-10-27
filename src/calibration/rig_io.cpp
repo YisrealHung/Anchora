@@ -49,6 +49,9 @@ DepthCalibration parseDepth(const YAML::Node& node) {
     depth.noise_a = yaml::readNumber(noise, "a", "depth.noise");
     depth.noise_b = yaml::readNumber(noise, "b", "depth.noise");
   }
+  if (node["T_color_depth"]) {
+    depth.T_color_depth = yaml::toMatrix<4, 4>(yaml::readNumbers(node, "T_color_depth", "depth", 16));
+  }
   if (node["source"]) depth.source = node["source"].as<std::string>();
   if (depth.scale <= 0 || depth.min_range < 0 || depth.max_range <= depth.min_range) {
     throw CalibrationError("depth: scale must be > 0 and range must satisfy 0 <= min < max");
@@ -140,6 +143,7 @@ std::string emitRig(const Rig& rig) {
     out << YAML::Key << "noise" << YAML::Value << YAML::Flow << YAML::BeginMap;
     out << YAML::Key << "a" << YAML::Value << d.noise_a << YAML::Key << "b" << YAML::Value << d.noise_b;
     out << YAML::EndMap;
+    if (d.T_color_depth) yaml::emitNumbers(out, "T_color_depth", yaml::fromMatrix(*d.T_color_depth));
     out << YAML::Key << "source" << YAML::Value << d.source;
     out << YAML::EndMap;
   }

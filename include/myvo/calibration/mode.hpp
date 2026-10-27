@@ -43,6 +43,8 @@ struct ResolvedCalibration {
   CameraModelPtr camera;
   double readout_s = 0.0;  // rolling shutter readout of the selected camera (0 = none)
   std::optional<DepthCalibration> depth;
+  // Set when the depth comes from a separate camera that MyVO has to align.
+  CameraModelPtr depth_camera;
   std::optional<ImuCalibration> imu;
   UsageReport report;
 };

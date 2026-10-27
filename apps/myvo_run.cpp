@@ -3,6 +3,8 @@
 // camera trajectory in TUM format; see docs/design/06_tracking_and_keyframes.md.
 #include "app_sources.hpp"
 
+#include "myvo/common/time.hpp"
+#include "myvo/depth/depth_image.hpp"
 #include "myvo/evaluation/trajectory.hpp"
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/odometry/monocular_odometry.hpp"
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
@@ -28,6 +31,10 @@ constexpr const char* kUsage = R"(myvo_run (--camera N | --euroc DIR | --tum DIR
   --rig rig.yaml          [--camera-name color] [--allow-rescale]
   --readout-s S           override the rolling shutter readout time from rig.yaml
   --no-motion-prior       no rotation prediction / rolling shutter correction (comparison)
+Mode:
+  --mode mono|rgbd        rgbd needs a depth section in rig.yaml and a depth stream (--tum)
+  --depth-check           mono mode: compare map depths with sensor depths at every keyframe
+                          (checks the depth scale without a board; docs/design/10_rgbd.md)
 Parameters:
   --config frontend.yaml  --init-config initializer.yaml  --odometry-config odometry.yaml
 Output:
@@ -70,6 +77,83 @@ cv::Mat drawTopView(const std::vector<Eigen::Vector3d>& path, const std::deque<K
   return view;
 }
 
+// Board-free depth scale check (docs/design/10_rgbd.md, 6.2): at every keyframe, the
+// ratio of sensor depth to map depth for features that have both. A correct depth scale
+// gives one constant ratio k across depths; k equals the metric scale of the map, which
+// the Sim(3) alignment of the same trajectory to ground truth reports independently.
+struct DepthCheck {
+  struct Sample {
+    double sensor_m;
+    double ratio;
+    int64_t timestamp_ns;
+  };
+  std::vector<Sample> samples;
+  int segment = -1;
+
+  void add(const TrackedFrame& frame, const OdometryResult& result, const MonocularOdometry& odometry) {
+    // Monocular segments have unrelated scales: only the longest-running (latest) one counts.
+    if (result.segment != segment) {
+      samples.clear();
+      segment = result.segment;
+    }
+    for (const auto& f : frame.features) {
+      if (f.depth_m <= 0.0f) continue;
+      const auto it = odometry.map().find(f.id);
+      if (it == odometry.map().end() || it->second.provisional) continue;
+      const double z = result.cam_from_world.apply(it->second.position).z();
+      if (z > 0.0) samples.push_back({f.depth_m, f.depth_m / z, frame.timestamp_ns});
+    }
+  }
+
+  static double median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+    return v[v.size() / 2];
+  }
+
+  void print() const {
+    std::vector<double> ratios;
+    for (const auto& s : samples) ratios.push_back(s.ratio);
+    const double k = median(ratios);
+    std::vector<double> deviations;
+    for (double r : ratios) deviations.push_back(std::abs(r - k));
+    const double spread = 1.4826 * median(deviations) / std::max(k, 1e-12);
+    std::cout << std::fixed << std::setprecision(4) << "\ndepth check (segment " << segment << ", " << samples.size()
+              << " samples)\n"
+              << "  sensor / map depth ratio k   " << k << "  (= meters per map unit if the depth scale is right)\n"
+              << "  robust relative spread       " << std::setprecision(1) << 100.0 * spread << " %\n"
+              << "  by sensor depth (linearity):\n";
+    const double edges[] = {0.0, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 10.0};
+    for (size_t b = 0; b + 1 < std::size(edges); ++b) {
+      std::vector<double> bin;
+      for (const auto& s : samples) {
+        if (s.sensor_m >= edges[b] && s.sensor_m < edges[b + 1]) bin.push_back(s.ratio);
+      }
+      if (bin.size() < 20) continue;
+      std::cout << "    " << std::setprecision(2) << edges[b] << "-" << edges[b + 1] << " m: k = " << std::setprecision(4)
+                << median(bin) << " (" << bin.size() << ")\n";
+    }
+    // Monocular scale drifts: k per time window shows it (compare with myvo_eval --from/--to).
+    if (samples.empty()) return;
+    const int64_t t0 = samples.front().timestamp_ns;
+    std::cout << "  by time (scale drift), seconds from " << formatNsAsSeconds(t0) << ":\n";
+    for (double from = 0.0;; from += 5.0) {
+      std::vector<double> window;
+      bool later = false;
+      for (const auto& s : samples) {
+        const double t = static_cast<double>(s.timestamp_ns - t0) * 1e-9;
+        if (t >= from + 5.0) later = true;
+        if (t >= from && t < from + 5.0) window.push_back(s.ratio);
+      }
+      if (window.size() >= 20) {
+        std::cout << "    " << std::setprecision(0) << from << "-" << from + 5.0 << " s: k = " << std::setprecision(4)
+                  << median(window) << " (" << window.size() << ")\n";
+      }
+      if (!later) break;
+    }
+  }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -83,12 +167,30 @@ int main(int argc, char** argv) {
     }
     args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name", "allow-rescale",
                     "config", "init-config", "odometry-config", "trajectory", "csv", "headless", "max-frames",
-                    "readout-s", "no-motion-prior", "help"});
+                    "readout-s", "no-motion-prior", "mode", "depth-check", "help"});
 
-    const std::unique_ptr<ImageSource> source = app::openSource(args);
-    double readout_s = 0.0;
-    const CameraModelPtr camera = app::loadCamera(args, *source, &readout_s);
+    const Mode mode = parseMode(args.get("mode", "mono"));
+    if (mode != Mode::Mono && mode != Mode::Rgbd) throw std::runtime_error("myvo_run supports --mode mono or rgbd");
+    const bool depth_check = args.has("depth-check");
+    if (depth_check && mode != Mode::Mono) throw std::runtime_error("--depth-check is for --mode mono");
+    const bool use_depth = mode == Mode::Rgbd || depth_check;
+
+    const std::unique_ptr<ImageSource> source = app::openSource(args, use_depth);
+    const ResolvedCalibration calibration = app::loadCalibration(args, *source, use_depth ? Mode::Rgbd : Mode::Mono);
+    const CameraModelPtr camera = calibration.camera;
+    double readout_s = calibration.readout_s;
     if (args.has("readout-s")) readout_s = args.getDouble("readout-s", 0.0);
+    std::unique_ptr<DepthSampler> sampler;
+    std::unique_ptr<DepthRegistration> registration;
+    if (use_depth) {
+      sampler = std::make_unique<DepthSampler>(*calibration.depth);
+      if (calibration.depth_camera) {
+        const Eigen::Matrix4d& T = *calibration.depth->T_color_depth;
+        registration = std::make_unique<DepthRegistration>(calibration.depth_camera, camera,
+                                                           Pose{T.topLeftCorner<3, 3>(), T.topRightCorner<3, 1>()});
+      }
+    }
+    DepthCheck check;
     const bool use_motion_prior = !args.has("no-motion-prior");
     std::cout << "rolling shutter readout " << readout_s * 1000.0 << " ms, motion prior "
               << (use_motion_prior ? "on" : "off") << "\n";
@@ -97,12 +199,14 @@ int main(int argc, char** argv) {
     MonocularOdometry odometry(
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config")) : OdometryConfig{},
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
+    if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
 
     std::ofstream trajectory, csv;
     if (args.has("trajectory")) {
       trajectory.open(args.get("trajectory"), std::ios::binary);
       if (!trajectory) throw std::runtime_error("cannot write " + args.get("trajectory"));
-      trajectory << "# MyVO monocular trajectory: timestamp tx ty tz qx qy qz qw (world_from_cam)\n";
+      trajectory << "# MyVO " << toString(mode) << " trajectory: timestamp tx ty tz qx qy qz qw (world_from_cam)"
+                 << (mode == Mode::Rgbd ? ", meters" : ", arbitrary monocular scale") << "\n";
     }
     if (args.has("csv")) {
       csv.open(args.get("csv"), std::ios::binary);
@@ -126,7 +230,13 @@ int main(int argc, char** argv) {
       if (!paused) {
         if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior());
         tracked = tracker.track(frame);
+        if (use_depth && !frame.depth.empty()) {
+          cv::Mat depth_m = depthToMeters(frame.depth, calibration.depth->scale);
+          if (registration) depth_m = registration->apply(depth_m);
+          fillFeatureDepths(&tracked, depth_m, *sampler);
+        }
         result = odometry.process(tracked);
+        if (depth_check && result.keyframe_inserted && result.has_pose) check.add(tracked, result, odometry);
         ++frames;
         ms_total.push_back(tracked.stats.ms_total + result.ms);
 
@@ -136,7 +246,8 @@ int main(int argc, char** argv) {
         if (result.event != OdometryEvent::None) {
           std::cout << "[vo] frame " << frames - 1 << ": " << toString(result.event);
           if (result.event == OdometryEvent::Initialized) {
-            std::cout << " (" << toString(result.init.result.model) << ", " << result.map_points << " points"
+            std::cout << " (" << (odometry.rgbd() ? "depth" : toString(result.init.result.model)) << ", "
+                      << result.map_points << " points"
                       << (result.chained ? ", continues the previous segment" : "") << ")";
           } else {
             std::cout << " (" << result.pnp_inliers << "/" << result.pnp_correspondences << " PnP inliers)";
@@ -232,6 +343,7 @@ int main(int argc, char** argv) {
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
+    if (depth_check) check.print();
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";

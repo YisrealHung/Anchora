@@ -31,6 +31,7 @@ struct Keyframe {
   int64_t timestamp_ns = 0;
   Pose cam_from_world;
   std::unordered_map<int64_t, Eigen::Vector2d> observations;  // track id -> normalized coordinates
+  std::unordered_map<int64_t, double> depths;                 // track id -> sensor depth (m), RGB-D only
 };
 
 }  // namespace myvo

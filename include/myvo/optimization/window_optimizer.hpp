@@ -21,6 +21,10 @@ struct BaConfig {
   int max_iterations = 10;
   double outlier_px = 4.0;
   bool enable_marginalization = true;
+  // RGB-D: depth residuals (z_pred - z_meas) / sigma(z_meas), sigma(z) = a + b z^2.
+  bool use_depth = false;
+  double depth_noise_a = 0.0015;
+  double depth_noise_b = 0.0019;
 };
 
 // Gaussian prior on keyframe poses left by marginalization:
@@ -65,9 +69,12 @@ class WindowOptimizer {
                          const std::unordered_set<int64_t>& fixed);
 
   void reset() { prior_ = MarginalizationPrior{}; }
+  void setConfig(const BaConfig& config) { config_ = config; }
   const MarginalizationPrior& prior() const { return prior_; }
 
  private:
+  double depthSigma(double z) const { return config_.depth_noise_a + config_.depth_noise_b * z * z; }
+
   BaConfig config_;
   double focal_px_;
   MarginalizationPrior prior_;

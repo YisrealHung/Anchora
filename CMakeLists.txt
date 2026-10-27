@@ -81,6 +81,7 @@ if(MYVO_BUILD_TOOLS)
     src/calibration/calibrator.cpp
     src/calibration/validator.cpp
     src/calibration/opencv_import.cpp
+    src/calibration/rgbd_check.cpp
     src/frontend/frontend_config.cpp
     src/frontend/grid_detector.cpp
     src/frontend/outlier_rejection.cpp
@@ -88,6 +89,7 @@ if(MYVO_BUILD_TOOLS)
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
     src/optimization/window_optimizer.cpp
+    src/depth/depth_image.cpp
   )
   target_link_libraries(myvo_vision PUBLIC myvo_core ${OpenCV_LIBS} Ceres::ceres)
   target_include_directories(myvo_vision PUBLIC ${OpenCV_INCLUDE_DIRS})
@@ -127,7 +129,8 @@ if(MYVO_BUILD_TESTS)
 
   if(MYVO_BUILD_TOOLS)
     add_executable(myvo_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
-                                     tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp)
+                                     tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp
+                                     tests/test_rgbd.cpp)
     target_link_libraries(myvo_vision_tests PRIVATE myvo_vision GTest::gtest_main)
     gtest_discover_tests(myvo_vision_tests)
   endif()

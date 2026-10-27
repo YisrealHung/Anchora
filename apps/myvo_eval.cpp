@@ -3,9 +3,11 @@
 // See docs/design/06_tracking_and_keyframes.md.
 #include "app_common.hpp"
 
+#include "myvo/common/time.hpp"
 #include "myvo/evaluation/trajectory.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -21,6 +23,7 @@ constexpr const char* kUsage = R"(myvo_eval --estimate traj.txt --groundtruth gr
   --max-dt S            association window in seconds (default 0.02)
   --rpe-delta S         relative pose error time step in seconds (default 1.0)
   --min-poses N         skip segments with fewer matched poses (default 10)
+  --from T --to T       only poses with timestamps in [T_from, T_to] (seconds, absolute)
   --merge-segments      evaluate all segments as one trajectory with a single alignment
                         (meaningful when segments were chained into one frame)
 
@@ -36,9 +39,21 @@ int main(int argc, char** argv) {
       std::cout << kUsage;
       return args.has("help") ? 0 : 1;
     }
-    args.allowOnly({"estimate", "groundtruth", "se3", "max-dt", "rpe-delta", "min-poses", "merge-segments", "help"});
+    args.allowOnly({"estimate", "groundtruth", "se3", "max-dt", "rpe-delta", "min-poses", "merge-segments", "from",
+                    "to", "help"});
 
     auto estimate = readTumTrajectory(args.get("estimate"));
+    if (args.has("from") || args.has("to")) {
+      const int64_t from = args.has("from") ? parseSecondsToNs(args.get("from")) : 0;
+      const int64_t to = args.has("to") ? parseSecondsToNs(args.get("to")) : INT64_MAX;
+      for (auto& segment : estimate) {
+        segment.erase(std::remove_if(segment.begin(), segment.end(),
+                                     [&](const StampedPose& p) { return p.timestamp_ns < from || p.timestamp_ns > to; }),
+                      segment.end());
+      }
+      estimate.erase(std::remove_if(estimate.begin(), estimate.end(), [](const auto& s) { return s.empty(); }),
+                     estimate.end());
+    }
     if (args.has("merge-segments") && estimate.size() > 1) {
       TrajectorySegment merged;
       for (const auto& segment : estimate) merged.insert(merged.end(), segment.begin(), segment.end());

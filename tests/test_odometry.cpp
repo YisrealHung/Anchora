@@ -28,7 +28,8 @@ class SyntheticSequence {
 
   StampedPose truth(int i) const { return path_(i); }
 
-  TrackedFrame frame(int i, double noise_px) {
+  // with_depth: features also carry the sensor depth (z), with Kinect-like noise.
+  TrackedFrame frame(int i, double noise_px, bool with_depth = false) {
     const StampedPose pose = truth(i);
     std::normal_distribution<double> noise(0.0, noise_px / kFocal);
     TrackedFrame f;
@@ -43,6 +44,10 @@ class SyntheticSequence {
       t.normalized = cv::Point2f(static_cast<float>(nx), static_cast<float>(ny));
       t.pixel = cv::Point2f(static_cast<float>(nx * kFocal + 320), static_cast<float>(ny * kFocal + 240));
       t.has_normalized = true;
+      if (with_depth && X.z() < 4.0) {
+        std::normal_distribution<double> depth_noise(0.0, 0.0012 + 0.0016 * X.z() * X.z());
+        t.depth_m = static_cast<float>(X.z() + depth_noise(rng_));
+      }
       f.features.push_back(t);
     }
     return f;
@@ -245,6 +250,45 @@ TEST(MonocularOdometry, WithoutProvisionalPointsPureRotationLosesTracking) {
   config.provisional_trigger_points = 0;
   config.provisional_trigger_ratio = 0.0;
   EXPECT_GE(run(sequence, config, 270).lost, 1);
+}
+
+TEST(MonocularOdometry, RgbdIsMetricAndInitializesWithoutMotion) {
+  // Points within sensor range so that most features have depth.
+  std::mt19937 rng(41);
+  std::uniform_real_distribution<double> x(-2.0, 4.0), y(-1.2, 1.2), z(1.5, 3.8);
+  std::vector<Eigen::Vector3d> points;
+  for (int i = 0; i < 2500; ++i) points.emplace_back(x(rng), y(rng), z(rng));
+  SyntheticSequence sequence(points, sideways, 41);
+
+  OdometryConfig config = synchronous();
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  DepthCalibration depth;
+  depth.noise_a = 0.0012;
+  depth.noise_b = 0.0016;
+  odometry.enableDepth(depth);
+
+  TrajectorySegment estimate, truth;
+  int first_pose = -1, resets = 0;
+  for (int i = 0; i < 200; ++i) {
+    const OdometryResult r = odometry.process(sequence.frame(i, 0.3, true));
+    if (r.event == OdometryEvent::TrackingLost || r.event == OdometryEvent::InitializationRejected) ++resets;
+    if (!r.has_pose) continue;
+    if (first_pose < 0) first_pose = i;
+    estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+    truth.push_back(sequence.truth(i));
+  }
+  EXPECT_EQ(first_pose, 0);  // no motion needed
+  EXPECT_EQ(resets, 0);
+
+  // Metric: a rigid (SE(3)) alignment is enough, and a free scale comes out as 1.
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation e = evaluateSegment(estimate, truth, rigid);
+  const SegmentEvaluation s = evaluateSegment(estimate, truth, EvaluationOptions{});
+  std::printf("[ odometry ] rgbd: %zu poses, path %.2f m, SE(3) ATE %.4f m (%.2f%%), Sim(3) scale %.4f\n",
+              estimate.size(), e.length_m, e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m, s.alignment.scale);
+  EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
+  EXPECT_NEAR(s.alignment.scale, 1.0, 0.01);
 }
 
 TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {

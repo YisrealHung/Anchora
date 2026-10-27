@@ -10,6 +10,8 @@ namespace myvo {
 struct ImageFrame {
   int64_t timestamp_ns = 0;
   cv::Mat image;
+  // Raw depth paired with the image (CV_16U, sensor units; empty when there is none).
+  cv::Mat depth;
 };
 
 // A stream of timestamped images (live sensor or recorded sequence).

@@ -43,6 +43,8 @@ struct DepthCalibration {
   // Depth standard deviation in meters: sigma(z) = noise_a + noise_b * z^2.
   double noise_a = 0.0;
   double noise_b = 0.0;
+  // Only when registered_to is a separate depth camera: X_color = T_color_depth * X_depth.
+  std::optional<Eigen::Matrix4d> T_color_depth;
   std::string source;
 };
 

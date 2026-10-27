@@ -19,17 +19,21 @@ namespace myvo::app {
 constexpr const char* kSourceUsage = R"(Sources:
   --camera N              webcam index (--width 640 --height 480 --fps 30)
   --euroc DIR             EuRoC dataset or myvo_record folder (--cam cam0)
-  --tum DIR               TUM RGB-D sequence (color images listed in rgb.txt)
+  --tum DIR               TUM RGB-D sequence (color from rgb.txt, depth from depth.txt)
 )";
 
 inline bool hasSource(const Args& args) { return args.has("camera") || args.has("euroc") || args.has("tum"); }
 
-inline std::unique_ptr<ImageSource> openSource(const Args& args) {
+// `with_depth` loads the depth stream where the source has one (TUM).
+inline std::unique_ptr<ImageSource> openSource(const Args& args, bool with_depth = false) {
   if (args.has("tum")) {
-    auto tum = std::make_unique<TumSource>(args.get("tum"));
-    std::cout << "TUM sequence " << args.get("tum") << ": " << tum->size() << " frames\n";
+    auto tum = std::make_unique<TumSource>(args.get("tum"), with_depth);
+    std::cout << "TUM sequence " << args.get("tum") << ": " << tum->size() << " frames";
+    if (with_depth) std::cout << ", " << tum->framesWithDepth() << " with depth";
+    std::cout << "\n";
     return tum;
   }
+  if (with_depth) throw std::runtime_error("depth input is only available for --tum sequences so far");
   if (args.has("euroc")) {
     auto euroc = std::make_unique<EurocSource>(args.get("euroc"), args.get("cam", "cam0"));
     std::cout << "sequence " << args.get("euroc") << ": " << euroc->size() << " frames\n";
@@ -46,17 +50,23 @@ inline std::unique_ptr<ImageSource> openSource(const Args& args) {
   return webcam;
 }
 
-// Resolves --rig for monocular use at the source's resolution and prints the usage report.
-// `readout_s` (optional) receives the camera's rolling shutter readout time.
-inline CameraModelPtr loadCamera(const Args& args, const ImageSource& source, double* readout_s = nullptr) {
+// Resolves --rig for `mode` at the source's resolution and prints the usage report.
+inline ResolvedCalibration loadCalibration(const Args& args, const ImageSource& source, Mode mode) {
   const Rig rig = loadRig(args.require("rig"));
   ResolveOptions options;
+  options.mode = mode;
   options.camera = args.get("camera-name", "color");
   options.runtime_width = source.width();
   options.runtime_height = source.height();
   options.allow_rescale = args.has("allow-rescale");
-  const ResolvedCalibration resolved = resolveCalibration(rig, options);
+  ResolvedCalibration resolved = resolveCalibration(rig, options);
   printUsageReport(std::cout, rig, options, resolved);
+  return resolved;
+}
+
+// Monocular camera model; `readout_s` (optional) receives the rolling shutter readout time.
+inline CameraModelPtr loadCamera(const Args& args, const ImageSource& source, double* readout_s = nullptr) {
+  const ResolvedCalibration resolved = loadCalibration(args, source, Mode::Mono);
   if (readout_s) *readout_s = resolved.readout_s;
   return resolved.camera;
 }

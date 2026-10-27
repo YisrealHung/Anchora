@@ -11,3 +11,13 @@ cameras:
     D: [0.2624, -0.9531, -0.0054, 0.0026, 1.1633]
     rolling_shutter: true
     source: tum_rgbd_website
+# Depth images of Freiburg 1 are pre-registered to the color camera by the OpenNI driver
+# and stored as 16-bit PNG with 5000 units per meter (TUM file format page).
+# The noise model approximates Nguyen et al. 2012 for Kinect v1:
+# sigma(z) = 0.0012 + 0.0019 (z - 0.4)^2  ~  0.0012 + 0.0016 z^2 over 0.5-4 m.
+depth:
+  registered_to: color
+  scale: 0.0002
+  range: [0.5, 4.0]
+  noise: { a: 0.0012, b: 0.0016 }
+  source: tum_rgbd_website

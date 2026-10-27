@@ -8,7 +8,7 @@ Status: phase 0–6 (project setup, camera models, calibration tooling, recordin
 front-end feature tracking, monocular initialization, PnP tracking with keyframes,
 sliding-window bundle adjustment with marginalization in a background thread,
 rotation-only handling and segment chaining after tracking loss, rotation-predicted
-KLT and optional rolling shutter correction).
+KLT and optional rolling shutter correction, RGB-D with metric scale).
 
 ## Layout
 
@@ -21,6 +21,7 @@ include/myvo/geometry      two-view geometry: DLT triangulation, Sampson / trans
 include/myvo/initialization  monocular initialization (E vs H by GRIC, pose hypotheses)
 include/myvo/odometry      PnP tracking, keyframes, continuous triangulation
 include/myvo/optimization  sliding-window BA (Ceres, DENSE_SCHUR) and Schur marginalization
+include/myvo/depth         depth units, own depth-to-color alignment, per-feature depth sampling
 include/myvo/evaluation    TUM trajectories, Umeyama alignment, ATE / RPE
 apps/                      myvo_calib, myvo_record, myvo_track, myvo_run, myvo_eval
 tests/                     GoogleTest unit tests
@@ -112,6 +113,22 @@ A monocular trajectory has no metric scale. After tracking is lost the odometry
 re-initializes and starts a new segment; if the loss lasted under a second, the new
 segment continues in the previous one's frame and scale (`--merge-segments` in
 myvo_eval evaluates such a trajectory with a single alignment).
+
+## RGB-D
+
+```powershell
+# Metric trajectory from color + depth (TUM sequences carry depth.txt)
+myvo_run --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --mode rgbd --trajectory traj.txt
+myvo_eval --estimate traj.txt --groundtruth <TUM sequence dir>/groundtruth.txt --se3
+
+# Depth calibration checks
+myvo_calib validate-rgbd --rig rig.yaml --board board.yaml --tum <sequence with a board>
+myvo_run --tum <TUM sequence dir> --rig rig.yaml --depth-check   # monocular, no board needed
+```
+
+The rig's `depth` section gives the scale, range and noise model; a depth camera that
+is not aligned to the color camera is aligned by MyVO from `cameras.<depth camera>` and
+`depth.T_color_depth`.
 
 ## Validation on public data
 

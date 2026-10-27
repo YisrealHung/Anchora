@@ -3,6 +3,7 @@
 
 #include "myvo/calibration/rig_io.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -124,9 +125,23 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
   if (rig.depth) {
     if (needsDepth(options.mode)) {
       if (rig.depth->registered_to != options.camera) {
-        throw CalibrationError("depth is registered to '" + rig.depth->registered_to + "' but mode " + mode +
-                               " uses camera '" + options.camera +
-                               "'; only depth aligned to the selected camera is supported");
+        // A separate depth camera: MyVO aligns the depth itself (docs/design/10_rgbd.md),
+        // which needs that camera's intrinsics and its pose relative to the color camera.
+        const auto depth_camera = rig.cameras.find(rig.depth->registered_to);
+        if (depth_camera == rig.cameras.end() || !rig.depth->T_color_depth) {
+          throw CalibrationError("depth is in camera '" + rig.depth->registered_to + "', not '" + options.camera +
+                                 "': aligning it needs cameras." + rig.depth->registered_to +
+                                 " and depth.T_color_depth in rig.yaml");
+        }
+        try {
+          result.depth_camera = depth_camera->second.makeModel();
+        } catch (const std::invalid_argument& e) {
+          throw CalibrationError("cameras." + rig.depth->registered_to + ": " + e.what());
+        }
+        report.used.push_back("cameras." + rig.depth->registered_to + ", depth.T_color_depth (depth aligned by MyVO)");
+        report.ignored.erase(std::remove(report.ignored.begin(), report.ignored.end(),
+                                         "cameras." + rig.depth->registered_to + " (not selected)"),
+                             report.ignored.end());
       }
       result.depth = rig.depth;
       std::ostringstream text;

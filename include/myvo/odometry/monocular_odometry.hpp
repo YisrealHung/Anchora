@@ -3,6 +3,7 @@
 // triangulation. See docs/design/06_tracking_and_keyframes.md.
 #pragma once
 
+#include "myvo/calibration/rig.hpp"
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/geometry/two_view.hpp"
 #include "myvo/initialization/monocular_initializer.hpp"
@@ -106,6 +107,11 @@ class MonocularOdometry {
   OdometryResult process(const TrackedFrame& frame);
   // Starts over in a fresh, unrelated frame (no segment chaining).
   void reset();
+  // Switches to RGB-D mode (docs/design/10_rgbd.md): features carry depth_m, the map is
+  // metric, initialization needs no motion and BA uses depth residuals. Call before the
+  // first frame.
+  void enableDepth(const DepthCalibration& depth);
+  bool rgbd() const { return rgbd_; }
 
   OdometryState state() const { return state_; }
   // Angular velocity from the last two posed frames, for the front end's next frame
@@ -133,6 +139,9 @@ class MonocularOdometry {
   static BaJobResult runBaJob(WindowOptimizer& optimizer, BaJob job);
 
   void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
+  void startFromDepth(const TrackedFrame& frame, OdometryResult* result);
+  // Places the newly initialized keyframes and map in the previous segment's frame.
+  void chain(double scale, OdometryResult* result);
   void restart(bool keep_continuity);
   void dropMap();
   // Starts a window optimization if keyframes were added since the last one.
@@ -172,6 +181,8 @@ class MonocularOdometry {
   // Constant angular velocity model.
   void updateMotion(const OdometryResult& result);
   MotionPrior motion_prior_;
+  bool rgbd_ = false;
+  int init_min_features_ = 100;
   bool has_previous_pose_ = false;
   Eigen::Matrix3d previous_R_wc_ = Eigen::Matrix3d::Identity();
   int64_t previous_pose_timestamp_ns_ = 0;
