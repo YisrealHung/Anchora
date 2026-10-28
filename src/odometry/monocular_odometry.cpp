@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -79,6 +80,9 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"provisional_trigger_ratio", [&](const YAML::Node& n) { c.provisional_trigger_ratio = n.as<double>(); }},
       {"chain_segments", [&](const YAML::Node& n) { c.chain_segments = n.as<bool>(); }},
       {"max_chain_gap_s", [&](const YAML::Node& n) { c.max_chain_gap_s = n.as<double>(); }},
+      {"reanchor_min_inliers", [&](const YAML::Node& n) { c.reanchor_min_inliers = n.as<int>(); }},
+      {"reanchor_min_depth_agreement",
+       [&](const YAML::Node& n) { c.reanchor_min_depth_agreement = n.as<double>(); }},
   };
   YAML::Node root;
   try {
@@ -115,6 +119,7 @@ const char* toString(OdometryEvent event) {
     case OdometryEvent::Initialized: return "initialized";
     case OdometryEvent::InitializationRejected: return "initialization rejected";
     case OdometryEvent::TrackingLost: return "tracking lost";
+    case OdometryEvent::Reanchored: return "re-anchored";
   }
   return "?";
 }
@@ -186,22 +191,32 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
   state_ = OdometryState::Probation;
 }
 
-void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult* result) {
+void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pose,
+                                      const std::unordered_set<int64_t>& exclude) {
   dropMap();
   // One frame is enough: the depth gives every point and the metric scale.
-  keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, Pose{}));
-  const Keyframe& kf = keyframes_.front();
+  keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, pose));
+  Keyframe& kf = keyframes_.front();
+  for (int64_t id : exclude) {
+    kf.observations.erase(id);
+    kf.depths.erase(id);
+  }
+  const Pose world_from_cam = inverse(pose);
   for (const auto& [id, depth] : kf.depths) {
     MapPoint point;
-    point.position = fromDepth(kf.observations.at(id), depth);
+    point.position = world_from_cam.apply(fromDepth(kf.observations.at(id), depth));
     point.first_keyframe = kf.index;
     point.observations = 1;
     map_[id] = point;
   }
-  chain(1.0, result);  // already metric
   // Depth fixes the scale, so one keyframe is enough for the gauge.
   fixed_keyframes_ = {kf.index};
   tracked_at_last_keyframe_ = static_cast<int>(map_.size());
+}
+
+void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult* result) {
+  seedFromDepth(frame, Pose{});
+  chain(1.0, result);  // already metric
   state_ = OdometryState::Probation;
 }
 
@@ -352,6 +367,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   std::vector<cv::Point2d> image;
   std::vector<int64_t> ids;
   std::vector<bool> provisional;
+  std::vector<double> sensor_depth;  // 0 = none
   std::unordered_set<int64_t> alive;
   for (const auto& f : frame.features) {
     alive.insert(f.id);
@@ -363,6 +379,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     image.emplace_back(f.normalized.x, f.normalized.y);
     ids.push_back(f.id);
     provisional.push_back(it->second.provisional);
+    sensor_depth.push_back(f.depth_m);
   }
   result.pnp_correspondences = static_cast<int>(ids.size());
 
@@ -438,6 +455,58 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       failed = true;
     }
   }
+  Pose pose;
+  if (ok) {
+    cv::Mat R;
+    cv::Rodrigues(rvec, R);
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) pose.R(r, c) = R.at<double>(r, c);
+      pose.t[r] = tvec.at<double>(r);
+    }
+  }
+
+  // RGB-D: fast motion (blur, rolling shutter) can push the inlier ratio under the limit
+  // while the pose is still right. The current frame's depths are an independent check of
+  // that pose; if they confirm it, start a fresh map there instead of a new segment.
+  if (failed && ok && rgbd_ && state_ == OdometryState::Tracking && config_.reanchor_min_inliers > 0 &&
+      result.pnp_inliers >= config_.reanchor_min_inliers) {
+    int with_depth = 0, agreeing = 0;
+    for (int i : inliers) {
+      const double measured = sensor_depth[static_cast<size_t>(i)];
+      if (measured <= 0.0 || provisional[static_cast<size_t>(i)]) continue;
+      ++with_depth;
+      const Eigen::Vector3d& X = map_.at(ids[static_cast<size_t>(i)]).position;
+      // Both the map point (from an earlier depth or a triangulation) and the measurement are
+      // noisy, and a pose that is right to a few centimetres shifts every depth by as much:
+      // this only has to reject wrong poses, not grade good ones.
+      const double sigma = config_.ba.depth_noise_a + config_.ba.depth_noise_b * measured * measured;
+      const double tolerance = 3.0 * std::sqrt(2.0) * sigma + 0.03 * measured;
+      if (std::abs((pose.R * X + pose.t).z() - measured) <= tolerance) ++agreeing;
+    }
+    int frame_depths = 0;
+    for (const auto& f : frame.features) frame_depths += (f.has_normalized && f.depth_m > 0.0f) ? 1 : 0;
+    result.depth_agreement = with_depth > 0 ? static_cast<double>(agreeing) / with_depth : 0.0;
+    if (with_depth >= config_.reanchor_min_inliers &&
+        result.depth_agreement >= config_.reanchor_min_depth_agreement && frame_depths >= init_min_features_) {
+      // Tracks that contradict the pose are probably wrong in this frame: keep them out
+      // of the new map (they get new points at the next keyframe if they recover).
+      std::vector<bool> is_inlier(ids.size(), false);
+      for (int i : inliers) is_inlier[static_cast<size_t>(i)] = true;
+      std::unordered_set<int64_t> outliers;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (!is_inlier[i]) outliers.insert(ids[i]);
+      }
+      seedFromDepth(frame, pose, outliers);
+      result.event = OdometryEvent::Reanchored;
+      result.has_pose = true;
+      result.cam_from_world = pose;
+      result.ms_pnp = since(pnp_start);
+      last_good_pose_ = pose;
+      last_good_timestamp_ns_ = frame.timestamp_ns;
+      return finish();
+    }
+  }
+
   result.ms_pnp = since(pnp_start);
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
@@ -448,13 +517,6 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     return finish();
   }
 
-  cv::Mat R;
-  cv::Rodrigues(rvec, R);
-  Pose pose;
-  for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) pose.R(r, c) = R.at<double>(r, c);
-    pose.t[r] = tvec.at<double>(r);
-  }
   result.has_pose = true;
   result.cam_from_world = pose;
 

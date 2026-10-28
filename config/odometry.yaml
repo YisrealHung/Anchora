@@ -27,3 +27,6 @@ provisional_trigger_points: 60
 provisional_trigger_ratio: 0.3
 chain_segments: true
 max_chain_gap_s: 1.0
+# RGB-D re-anchoring instead of a new segment (docs/design/10_rgbd.md); 0 disables
+reanchor_min_inliers: 15
+reanchor_min_depth_agreement: 0.6

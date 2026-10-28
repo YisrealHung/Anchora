@@ -252,20 +252,28 @@ TEST(MonocularOdometry, WithoutProvisionalPointsPureRotationLosesTracking) {
   EXPECT_GE(run(sequence, config, 270).lost, 1);
 }
 
-TEST(MonocularOdometry, RgbdIsMetricAndInitializesWithoutMotion) {
-  // Points within sensor range so that most features have depth.
-  std::mt19937 rng(41);
+// Points within sensor range so that most features have depth.
+std::vector<Eigen::Vector3d> rgbdScene(uint32_t seed) {
+  std::mt19937 rng(seed);
   std::uniform_real_distribution<double> x(-2.0, 4.0), y(-1.2, 1.2), z(1.5, 3.8);
   std::vector<Eigen::Vector3d> points;
   for (int i = 0; i < 2500; ++i) points.emplace_back(x(rng), y(rng), z(rng));
-  SyntheticSequence sequence(points, sideways, 41);
+  return points;
+}
 
-  OdometryConfig config = synchronous();
-  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+DepthCalibration kinectNoise() {
   DepthCalibration depth;
   depth.noise_a = 0.0012;
   depth.noise_b = 0.0016;
-  odometry.enableDepth(depth);
+  return depth;
+}
+
+TEST(MonocularOdometry, RgbdIsMetricAndInitializesWithoutMotion) {
+  SyntheticSequence sequence(rgbdScene(41), sideways, 41);
+
+  OdometryConfig config = synchronous();
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
 
   TrajectorySegment estimate, truth;
   int first_pose = -1, resets = 0;
@@ -289,6 +297,75 @@ TEST(MonocularOdometry, RgbdIsMetricAndInitializesWithoutMotion) {
               estimate.size(), e.length_m, e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m, s.alignment.scale);
   EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
   EXPECT_NEAR(s.alignment.scale, 1.0, 0.01);
+}
+
+struct RgbdRun {
+  std::vector<OdometryEvent> events;
+  int last_segment = 0;
+  TrajectorySegment estimate, truth;
+};
+
+// RGB-D run where frame `bad` has more than half of its observations moved to random
+// places (a blurred frame: the PnP inlier ratio drops under the limit, the pose is still
+// determined by the rest). depth_factor scales that frame's depths.
+RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor) {
+  constexpr int bad = 60;
+  SyntheticSequence sequence(rgbdScene(43), sideways, 43);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> u(-0.6f, 0.6f), v(-0.45f, 0.45f);
+  RgbdRun run;
+  for (int i = 0; i < 120; ++i) {
+    TrackedFrame f = sequence.frame(i, 0.3, true);
+    if (i == bad) {
+      for (size_t k = 0; k < f.features.size(); ++k) {
+        if (k % 20 < 11) f.features[k].normalized = cv::Point2f(u(rng), v(rng));
+        f.features[k].depth_m *= static_cast<float>(depth_factor);
+      }
+    }
+    const OdometryResult r = odometry.process(f);
+    if (r.event != OdometryEvent::None) run.events.push_back(r.event);
+    run.last_segment = r.segment;
+    if (r.has_pose) {
+      run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      run.truth.push_back(sequence.truth(i));
+    }
+  }
+  return run;
+}
+
+TEST(MonocularOdometry, RgbdReanchorsInsteadOfStartingANewSegment) {
+  const RgbdRun run = runWithBadFrame(synchronous(), 1.0);
+  ASSERT_EQ(run.events.size(), 2u);
+  EXPECT_EQ(run.events[0], OdometryEvent::Initialized);
+  EXPECT_EQ(run.events[1], OdometryEvent::Reanchored);
+  EXPECT_EQ(run.last_segment, 0);
+  EXPECT_EQ(run.estimate.size(), 120u);  // the bad frame has a pose too
+
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation e = evaluateSegment(run.estimate, run.truth, rigid);
+  std::printf("[ odometry ] rgbd re-anchor: %zu poses, SE(3) ATE %.4f m (%.2f%%)\n", run.estimate.size(),
+              e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m);
+  EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
+}
+
+TEST(MonocularOdometry, RgbdWithoutReanchoringTheBadFrameStartsANewSegment) {
+  // Control for the test above.
+  OdometryConfig config = synchronous();
+  config.reanchor_min_inliers = 0;
+  const RgbdRun run = runWithBadFrame(config, 1.0);
+  ASSERT_GE(run.events.size(), 2u);
+  EXPECT_EQ(run.events[1], OdometryEvent::TrackingLost);
+  EXPECT_GE(run.last_segment, 1);
+}
+
+TEST(MonocularOdometry, RgbdDoesNotReanchorOnDepthsThatContradictThePose) {
+  // Depths 30% off on the bad frame: the depth check must refuse the pose.
+  const RgbdRun run = runWithBadFrame(synchronous(), 1.3);
+  ASSERT_GE(run.events.size(), 2u);
+  EXPECT_EQ(run.events[1], OdometryEvent::TrackingLost);
 }
 
 TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {

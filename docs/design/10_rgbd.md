@@ -53,6 +53,19 @@ rig.yaml：`depth.registered_to: <camera>`、`cameras.<camera>`（深度相機�
 - **關鍵幀觀測**同時記錄深度量測。
 - **規範（gauge）**：尺度由深度決定，只需固定第一個關鍵幀（6 自由度）。
 - **段落銜接**：新段落本身就是公尺尺度，銜接時尺度係數 s = 1。
+- **重新錨定（不斷段）**：快速旋轉時動態模糊與 rolling shutter 會讓 PnP 內點比例跌破
+  `min_inlier_ratio`，但位姿本身通常只差 1–3°、幾公分（`docs/validation/2026-10-28_rgbd_reanchor.md`）。
+  追蹤中（不含試用期）PnP 判定失敗時，若同時滿足
+  1. 內點 ≥ `reanchor_min_inliers`（預設 15），
+  2. 有深度的非暫定內點 ≥ 同一個數字，而且其中 ≥ `reanchor_min_depth_agreement`（預設 0.6）的點
+     在此位姿下的預測深度與當前幀的量測相符：|Δz| ≤ 3√2 σ(z) + 0.03 z（√2：地圖點與量測都有雜訊；
+     3% z：容許幾公分的位姿誤差，這個檢查只負責擋下錯誤的位姿），
+  3. 當前幀有深度的特徵 ≥ `min_features`，
+
+  就清空視窗，以此位姿與當前幀的深度重建地圖（同初始化，但不從原點開始），**段落不變**、
+  不經過試用期，事件為 `re-anchored`。否則照舊斷段並以段落銜接重新初始化。
+  與段落銜接相比，新地圖的位置來自當前幀的 PnP 位姿，而不是假設「斷線期間沒有移動」。
+  代價：視窗與邊緣化先驗一併丟棄（和斷段相同）。`reanchor_min_inliers: 0` 關閉。
 
 ## 5. BA 深度因子
 
@@ -100,9 +113,11 @@ xyz 與 desk 的 Sim(3) 尺度 0.98–1.00；`--depth-check` 的深度比值與�
 
 rig.yaml `depth`：`registered_to`、`scale`、`range`、`noise {a, b}`，以及（未對齊時）`T_color_depth`。
 
+odometry.yaml：`reanchor_min_inliers`、`reanchor_min_depth_agreement`（見 §4 重新錨定）。
+
 ## 驗證
 
-- 單元測試：深度對齊（合成平面與遮擋、z-buffer）、深度取樣（範圍、邊緣一致性）、RGB-D 初始化與建點、
+- 單元測試：深度對齊（合成平面與遮擋、z-buffer）、深度取樣（範圍、邊緣一致性）、RGB-D 初始化與建點、重新錨定（一幀觀測過半錯誤時不斷段；關閉時斷段；深度矛盾時拒絕）、
   深度因子讓 BA 收斂到公尺尺度、合成 RGB-D 序列 SE(3) 對齊 ATE、標定板驗證在合成資料上偵測到錯誤的深度比例。
 - TUM fr1_xyz / desk / rpy：
   - RGB-D 模式：SE(3) 對齊（不允許調整尺度）的 ATE，以及 Sim(3) 對齊得到的尺度是否 ≈ 1；

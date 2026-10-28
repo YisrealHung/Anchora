@@ -219,7 +219,8 @@ int main(int argc, char** argv) {
 
     const bool headless = args.has("headless");
     const int max_frames = args.getInt("max-frames", 0);
-    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, initialized = 0, provisional = 0, upgraded = 0;
+    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, reanchored = 0, initialized = 0;
+    int provisional = 0, upgraded = 0;
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
     int written_segment = -1;
@@ -248,6 +249,7 @@ int main(int argc, char** argv) {
         if (result.event == OdometryEvent::Initialized) ++initialized;
         if (result.event == OdometryEvent::InitializationRejected) ++rejected;
         if (result.event == OdometryEvent::TrackingLost) ++lost;
+        if (result.event == OdometryEvent::Reanchored) ++reanchored;
         if (result.event != OdometryEvent::None) {
           std::cout << "[vo] frame " << frames - 1 << ": " << toString(result.event);
           if (result.event == OdometryEvent::Initialized) {
@@ -255,7 +257,9 @@ int main(int argc, char** argv) {
                       << result.map_points << " points"
                       << (result.chained ? ", continues the previous segment" : "") << ")";
           } else {
-            std::cout << " (" << result.pnp_inliers << "/" << result.pnp_correspondences << " PnP inliers)";
+            std::cout << " (" << result.pnp_inliers << "/" << result.pnp_correspondences << " PnP inliers";
+            if (result.depth_agreement >= 0.0) std::cout << ", depth agreement " << result.depth_agreement;
+            std::cout << ")";
           }
           std::cout << ", segment " << result.segment << "\n";
         }
@@ -346,7 +350,7 @@ int main(int argc, char** argv) {
     std::cout << std::fixed << std::setprecision(1) << "\nframes                 " << frames << "\n"
               << "frames with a pose     " << posed << " (" << 100.0 * posed / frames << "%)\n"
               << "initializations        " << initialized << " (rejected in probation " << rejected
-              << ", tracking lost " << lost << ")\n"
+              << ", tracking lost " << lost << ", re-anchored " << reanchored << ")\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";

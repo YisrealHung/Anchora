@@ -53,6 +53,13 @@ struct OdometryConfig {
   // (the motion in between is unknown and assumed small).
   bool chain_segments = true;
   double max_chain_gap_s = 1.0;
+  // RGB-D: a PnP pose that fails the inlier tests while tracking is still accepted if it
+  // has at least reanchor_min_inliers inliers and the current frame's depths agree with
+  // the predicted depths of at least reanchor_min_depth_agreement of the inliers that have
+  // one. The map is then rebuilt from this frame's depths at that pose, in the same segment
+  // (docs/design/10_rgbd.md). reanchor_min_inliers = 0 disables it.
+  int reanchor_min_inliers = 15;
+  double reanchor_min_depth_agreement = 0.6;
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.
@@ -66,6 +73,7 @@ enum class OdometryEvent {
   Initialized,
   InitializationRejected,  // the map failed its probation
   TrackingLost,
+  Reanchored,  // RGB-D: the map was rebuilt from this frame's depths, same segment
 };
 const char* toString(OdometryEvent event);
 
@@ -78,6 +86,9 @@ struct OdometryResult {
   int segment = 0;  // increments after every reset; poses of different segments are unrelated
   int pnp_correspondences = 0;
   int pnp_inliers = 0;
+  // RGB-D: fraction of the PnP inliers with a depth whose depth agrees with the pose
+  // (computed only when the inlier tests fail while tracking; -1 otherwise).
+  double depth_agreement = -1.0;
   bool keyframe_inserted = false;
   int new_points = 0;
   int map_points = 0;
@@ -144,6 +155,9 @@ class MonocularOdometry {
 
   void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
   void startFromDepth(const TrackedFrame& frame, OdometryResult* result);
+  // Replaces the window and map with one keyframe at `pose` whose points come from the
+  // frame's depths; tracks in `exclude` are left out of both.
+  void seedFromDepth(const TrackedFrame& frame, const Pose& pose, const std::unordered_set<int64_t>& exclude = {});
   // Places the newly initialized keyframes and map in the previous segment's frame.
   void chain(double scale, OdometryResult* result);
   void restart(bool keep_continuity);
