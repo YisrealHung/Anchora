@@ -45,7 +45,7 @@ class DepthSampler {
   DepthCalibration calibration_;
 };
 
-// Sets TrackedFeature::depth_m for every feature of the frame.
+// Sets TrackedFeature::depth_m for every feature of the frame, and the frame's depth_m.
 void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthSampler& sampler);
 
 }  // namespace myvo

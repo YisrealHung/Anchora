@@ -32,10 +32,11 @@ reanchor_min_inliers: 15
 reanchor_min_depth_agreement: 0.6
 # false: no probation after an RGB-D initialization (fewer segments, worse ATE on fr1_rpy)
 rgbd_probation: true
-# Map reuse by patch alignment (docs/design/11_local_map_reuse.md); step 1: rgbd only reports
+# Map reuse with keyframe ORB (docs/design/12_orb_keyframe_map.md); phase 1: rgbd only reports
 reuse_mode: off
-reuse_max_points: 5000
+reuse_max_points: 20000
+reuse_new_landmarks: 400
 reuse_radius_px: 15.0
-reuse_agree_px: 1.5
-reuse_min_zncc: 0.8
-reuse_merge_m: 0.02
+orb_features: 1000
+reuse_max_hamming: 50
+reuse_max_error_px: 8.0

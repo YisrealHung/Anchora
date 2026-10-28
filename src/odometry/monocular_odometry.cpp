@@ -2,7 +2,6 @@
 #include "myvo/odometry/monocular_odometry.hpp"
 
 #include "myvo/calibration/importers.hpp"
-#include "myvo/frontend/patch_alignment.hpp"
 #include "myvo/geometry/rotation.hpp"
 
 #include <opencv2/calib3d.hpp>
@@ -50,36 +49,6 @@ Eigen::Vector3d fromDepth(const Eigen::Vector2d& normalized, double depth) {
   return Eigen::Vector3d(normalized.x(), normalized.y(), 1.0) * depth;
 }
 
-// How the neighbourhood of an inactive point maps from the keyframe of its patch into the
-// camera `cur_from_world`, as pixel offsets: the patch is taken as a plane facing that
-// keyframe at the point's depth there. False when the view is degenerate.
-bool patchWarp(const Pose& cur_from_world, const InactivePoint& point, double focal_px,
-               Eigen::Matrix2d* ref_from_cur) {
-  const Pose cur_from_ref = compose(cur_from_world, inverse(point.reference_pose));
-  const double z = point.in_last_camera.z();
-  if (z <= 1e-6) return false;
-  const Eigen::Vector2d n_ref = point.in_last_camera.head<2>() / z;
-  const auto toCur = [&](const Eigen::Vector2d& m, Eigen::Vector2d* out) {
-    const Eigen::Vector3d X = cur_from_ref.apply(Eigen::Vector3d(m.x(), m.y(), 1.0) * z);
-    if (X.z() <= 1e-6) return false;
-    *out = X.head<2>() / X.z();
-    return true;
-  };
-  const double step = 2.0 / focal_px;  // 2 px
-  Eigen::Vector2d c0, cx, cy;
-  if (!toCur(n_ref, &c0) || !toCur(n_ref + Eigen::Vector2d(step, 0.0), &cx) ||
-      !toCur(n_ref + Eigen::Vector2d(0.0, step), &cy)) {
-    return false;
-  }
-  // Inverted by hand: Eigen 5.0.1's determinant() / inverse() of this Matrix2d overflowed the
-  // stack here with MSVC 14.50 (Release).
-  const Eigen::Vector2d a = (cx - c0) / step, b = (cy - c0) / step;  // columns of cur_from_ref
-  const double det = a.x() * b.y() - b.x() * a.y();
-  if (std::abs(det) < 1e-3) return false;
-  *ref_from_cur << b.y() / det, -b.x() / det, -a.y() / det, a.x() / det;
-  return true;
-}
-
 }  // namespace
 
 OdometryConfig loadOdometryConfig(const std::string& path) {
@@ -122,9 +91,10 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
        }},
       {"reuse_max_points", [&](const YAML::Node& n) { c.reuse_max_points = n.as<int>(); }},
       {"reuse_radius_px", [&](const YAML::Node& n) { c.reuse_radius_px = n.as<double>(); }},
-      {"reuse_agree_px", [&](const YAML::Node& n) { c.reuse_agree_px = n.as<double>(); }},
-      {"reuse_min_zncc", [&](const YAML::Node& n) { c.reuse_min_zncc = n.as<double>(); }},
-      {"reuse_merge_m", [&](const YAML::Node& n) { c.reuse_merge_m = n.as<double>(); }},
+      {"reuse_max_hamming", [&](const YAML::Node& n) { c.reuse_max_hamming = n.as<int>(); }},
+      {"reuse_max_error_px", [&](const YAML::Node& n) { c.reuse_max_error_px = n.as<double>(); }},
+      {"orb_features", [&](const YAML::Node& n) { c.orb.features = n.as<int>(); }},
+      {"reuse_new_landmarks", [&](const YAML::Node& n) { c.reuse_new_landmarks = n.as<int>(); }},
   };
   YAML::Node root;
   try {
@@ -179,6 +149,7 @@ void MonocularOdometry::enableDepth(const DepthCalibration& depth) {
   config_.ba.use_depth = true;
   config_.ba.depth_noise_a = depth.noise_a;
   config_.ba.depth_noise_b = depth.noise_b;
+  depth_sampler_ = std::make_unique<DepthSampler>(depth);
   optimizer_.setConfig(config_.ba);
 }
 
@@ -197,9 +168,7 @@ MonocularOdometry::~MonocularOdometry() {
 void MonocularOdometry::dropMap() {
   // A running optimization refers to the map being dropped: wait for it and discard it.
   if (ba_job_.valid()) ba_job_.get();
-  for (const auto& [id, point] : map_) deactivate(id, point);
   map_.clear();
-  appearance_.clear();
   for (const auto& kf : keyframes_) retireKeyframe(kf);
   keyframes_.clear();
   frames_since_keyframe_ = 0;
@@ -274,7 +243,7 @@ void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult
   chain(1.0, result);  // already metric
   // Inactive points are only comparable within one frame of reference.
   if (!result->chained) inactive_.clear();
-  captureSeed(frame);
+  if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), result);
   if (config_.rgbd_probation) {
     state_ = OdometryState::Probation;
     return;
@@ -571,7 +540,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
         if (!is_inlier[i]) outliers.insert(ids[i]);
       }
       seedFromDepth(frame, pose, outliers);
-      captureSeed(frame);
+      if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), &result);
       result.event = OdometryEvent::Reanchored;
       result.has_pose = true;
       result.cam_from_world = pose;
@@ -611,7 +580,6 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       result.outlier_ids.push_back(ids[i]);
       if (++point.outlier_streak >= config_.max_outlier_streak) {
         map_.erase(ids[i]);
-        appearance_.erase(ids[i]);
       }
     }
   }
@@ -674,13 +642,7 @@ void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
     const bool keep = alive.count(it->first) ||
                       (!it->second.provisional && seen != newest_observation.end() &&
                        seen->second > it->second.marginalized_until);
-    if (keep) {
-      ++it;
-      continue;
-    }
-    deactivate(it->first, it->second);
-    appearance_.erase(it->first);
-    it = map_.erase(it);
+    it = keep ? std::next(it) : map_.erase(it);
   }
 }
 
@@ -710,17 +672,8 @@ bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame& frame, const Po
 void MonocularOdometry::insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result) {
   keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, pose));
   result->keyframe_inserted = true;
-  std::unordered_map<int64_t, ReferencePatch> patches;
-  if (reuseEnabled()) {
-    const auto reuse_start = std::chrono::steady_clock::now();
-    const cv::Mat half = halfResolution(frame.gray);
-    capturePatches(frame, half, keyframes_.back(), &patches);
-    searchInactive(frame, half, keyframes_.back(), result);
-    result->ms_reuse =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reuse_start).count();
-  }
+  if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), result);
   triangulateNewPoints(keyframes_.back(), result);
-  rememberAppearance(keyframes_.back(), &patches);
 
   if (config_.ba.enable_ba) {
     maybeStartBa(result);
@@ -827,208 +780,214 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
   }
 }
 
-void MonocularOdometry::capturePatches(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf,
-                                       std::unordered_map<int64_t, ReferencePatch>* patches) const {
-  for (const auto& f : frame.features) {
-    if (!kf.observations.count(f.id)) continue;
-    ReferencePatch patch;
-    if (extractPatch(frame.gray, half, f.pixel, &patch)) (*patches)[f.id] = patch;
+MonocularOdometry::KeyframeOrb MonocularOdometry::detectKeyframeOrb(const TrackedFrame& frame) const {
+  KeyframeOrb orb;
+  orb.keypoints = detectOrb(frame.gray, config_.orb);
+  for (const OrbKeypoint& k : orb.keypoints) {
+    Eigen::Vector3d bearing;
+    const bool ok = camera_->unproject(Eigen::Vector2d(k.pixel.x, k.pixel.y), &bearing) && bearing.z() > 1e-9;
+    orb.valid.push_back(ok);
+    orb.normalized.push_back(ok ? Eigen::Vector2d(bearing.head<2>() / bearing.z()) : Eigen::Vector2d::Zero());
+    orb.depth.push_back(depth_sampler_ && !frame.depth_m.empty() ? depth_sampler_->sample(frame.depth_m, k.pixel)
+                                                                  : 0.0);
   }
+  return orb;
 }
 
-void MonocularOdometry::rememberAppearance(const Keyframe& kf,
-                                           std::unordered_map<int64_t, ReferencePatch>* patches) {
-  for (auto& [id, patch] : *patches) {
-    const auto it = map_.find(id);
-    if (it == map_.end() || it->second.provisional) continue;
-    appearance_[id] = Appearance{patch, kf.index, kf.timestamp_ns, kf.cam_from_world};
-  }
-}
+void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result) {
+  const auto start = std::chrono::steady_clock::now();
+  const KeyframeOrb orb = detectKeyframeOrb(frame);
+  std::vector<bool> matched(orb.keypoints.size(), false);
+  std::vector<Eigen::Vector2d> projected;
+  searchInactive(kf, orb, &matched, &projected, result);
 
-void MonocularOdometry::captureSeed(const TrackedFrame& frame) {
-  if (!reuseEnabled() || keyframes_.empty()) return;
-  std::unordered_map<int64_t, ReferencePatch> patches;
-  capturePatches(frame, halfResolution(frame.gray), keyframes_.back(), &patches);
-  rememberAppearance(keyframes_.back(), &patches);
-}
-
-void MonocularOdometry::deactivate(int64_t id, const MapPoint& point) {
-  // Only points whose position was estimated from several measurements (they went through
-  // a marginalization) and whose appearance is known are worth finding again.
-  if (!reuseEnabled() || point.provisional || point.information.trace() <= 0.0) return;
-  const auto appearance = appearance_.find(id);
-  if (appearance == appearance_.end()) return;
-  const Appearance& a = appearance->second;
-  InactivePoint p;
-  p.position = point.position;
-  p.information = point.information;
-  p.patch = a.patch;
-  p.reference_pose = a.cam_from_world;
-  p.last_keyframe = a.keyframe;
-  p.last_timestamp_ns = a.timestamp_ns;
-  p.in_last_camera = a.cam_from_world.apply(point.position);
-  p.normal = (point.position - a.cam_from_world.centerInA()).normalized();
-  ++reuse_counts_.deactivated;
-
-  // The same physical point is tracked again and again (a track ends, the corner is
-  // detected anew): without merging, the inactive map collects copies that compete for the
-  // same tracks. The newer copy replaces the closest one.
-  auto duplicate = inactive_.end();
-  double closest = config_.reuse_merge_m;
-  for (auto it = inactive_.begin(); it != inactive_.end(); ++it) {
-    const double distance = (it->second.position - p.position).norm();
-    if (distance < closest) {
-      closest = distance;
-      duplicate = it;
+  // New landmarks from the keypoints with depth that matched none and do not sit on a
+  // visible landmark (that one was there but its descriptor did not match this time).
+  const double near = 3.0 / focal_px_;
+  const auto cellOf = [near](double v) { return static_cast<int64_t>(std::floor(v / near)); };
+  const auto key = [](int64_t cx, int64_t cy) { return cx * 1000003 + cy; };
+  std::unordered_set<int64_t> occupied;
+  for (const auto& n : projected) {
+    for (int64_t dx = -1; dx <= 1; ++dx) {
+      for (int64_t dy = -1; dy <= 1; ++dy) occupied.insert(key(cellOf(n.x()) + dx, cellOf(n.y()) + dy));
     }
   }
-  if (duplicate != inactive_.end()) {
-    p.visible = duplicate->second.visible;
-    p.found = duplicate->second.found;
-    inactive_.erase(duplicate);
-    ++reuse_counts_.merged;
+  const Pose world_from_cam = inverse(kf.cam_from_world);
+  const Eigen::Vector3d center = kf.cam_from_world.centerInA();
+  int created = 0;
+  for (size_t k = 0; k < orb.keypoints.size() && created < config_.reuse_new_landmarks; ++k) {
+    if (matched[k] || !orb.valid[k] || orb.depth[k] <= 0.0) continue;
+    const Eigen::Vector2d& n = orb.normalized[k];
+    if (occupied.count(key(cellOf(n.x()), cellOf(n.y())))) continue;
+    const double z = orb.depth[k];
+    InactivePoint p;
+    p.in_last_camera = fromDepth(n, z);
+    p.position = world_from_cam.apply(p.in_last_camera);
+    // Information of a depth measurement: 1 px across the line of sight, sigma(z) along it,
+    // in pixel units like the window optimization (camera axes, then rotated to the world).
+    const double lateral = z / focal_px_;
+    const double sigma_z = config_.ba.depth_noise_a + config_.ba.depth_noise_b * z * z;
+    const Eigen::Vector3d inverse_variance(1.0 / (lateral * lateral), 1.0 / (lateral * lateral),
+                                           1.0 / (sigma_z * sigma_z));
+    p.information = world_from_cam.R * inverse_variance.asDiagonal() * kf.cam_from_world.R;
+    p.descriptor = orb.keypoints[k].descriptor;
+    p.octave = orb.keypoints[k].octave;
+    p.distance = (p.position - center).norm();
+    p.normal = (p.position - center) / p.distance;
+    p.created_keyframe = kf.index;
+    p.last_keyframe = kf.index;
+    p.last_timestamp_ns = kf.timestamp_ns;
+    inactive_[next_landmark_id_++] = p;
+    ++created;
   }
-  inactive_[id] = p;
+  reuse_counts_.created += created;
 
-  // Over capacity (with some slack, so this does not run for every point): keep the points
-  // that were found most often when visible, then the most recent ones.
-  const auto limit = static_cast<size_t>(std::max(config_.reuse_max_points, 0));
-  if (inactive_.size() <= limit + limit / 10) return;
-  std::vector<std::pair<double, int64_t>> score;  // (keep priority, id), lowest first
-  for (const auto& [key, q] : inactive_) {
-    const double found_ratio = (q.found + 1.0) / (q.visible + 2.0);
-    score.emplace_back(found_ratio + 1e-9 * static_cast<double>(q.last_keyframe), key);
+  // A new landmark that is rarely found where it should be seen is not a repeatable feature
+  // (Mur-Artal et al. 2015, recent map point culling). The test applies only while it is
+  // new: an established landmark is kept through the keyframes that cannot see it well
+  // (blur, a fast turn), which is when it matters that it is still there afterwards.
+  constexpr int64_t kProbationKeyframes = 5;
+  for (auto it = inactive_.begin(); it != inactive_.end();) {
+    const InactivePoint& q = it->second;
+    const bool cull =
+        kf.index - q.created_keyframe <= kProbationKeyframes && q.visible >= 3 && q.found < 0.25 * q.visible;
+    if (cull) ++reuse_counts_.culled;
+    it = cull ? inactive_.erase(it) : std::next(it);
   }
-  std::sort(score.begin(), score.end());
-  for (size_t k = 0; k + limit < score.size(); ++k) inactive_.erase(score[k].second);
+
+  // Over capacity (with some slack, so this does not run every keyframe): keep the
+  // landmarks found most often when visible, then the most recent ones.
+  const auto limit = static_cast<size_t>(std::max(config_.reuse_max_points, 0));
+  if (inactive_.size() > limit + limit / 10) {
+    std::vector<std::pair<double, int64_t>> score;  // (keep priority, id), lowest first
+    for (const auto& [id, q] : inactive_) {
+      score.emplace_back((q.found + 1.0) / (q.visible + 2.0) + 1e-9 * static_cast<double>(q.last_keyframe), id);
+    }
+    std::sort(score.begin(), score.end());
+    for (size_t k = 0; k + limit < score.size(); ++k) inactive_.erase(score[k].second);
+  }
+  result->ms_reuse = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-void MonocularOdometry::searchInactive(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf,
-                                       OdometryResult* result) {
+void MonocularOdometry::searchInactive(const Keyframe& kf, const KeyframeOrb& orb, std::vector<bool>* matched,
+                                       std::vector<Eigen::Vector2d>* projected, OdometryResult* result) {
   result->reuse_ran = true;
   result->reuse_inactive = static_cast<int>(inactive_.size());
-  if (inactive_.empty() || kf.observations.empty()) return;
+  if (inactive_.empty() || orb.keypoints.empty() || kf.observations.empty()) return;
 
-  // Tracks without a map point, in a grid of cells one search radius wide.
-  struct Candidate {
-    int64_t id = 0;
-    Eigen::Vector2d observed;
-    cv::Point2f pixel;
-    // Best alignment that agrees with the track (highest ZNCC), else the closest one.
-    int64_t best = -1;  // inactive point id
-    bool agrees = false;
-    double agree_px = 1e9;
-    double zncc = -1.0;
-    Eigen::Vector2d projected;
-  };
+  // Keypoints in a grid of cells one level-0 search radius wide.
   const double cell = config_.reuse_radius_px / focal_px_;
   const auto cellOf = [cell](double v) { return static_cast<int64_t>(std::floor(v / cell)); };
   const auto key = [](int64_t cx, int64_t cy) { return cx * 1000003 + cy; };
-  std::vector<Candidate> candidates;
   std::unordered_map<int64_t, std::vector<size_t>> grid;
-  Eigen::Vector2d lo(1e9, 1e9), hi(-1e9, -1e9);
-  for (const auto& f : frame.features) {
-    const auto observed = kf.observations.find(f.id);
-    if (observed == kf.observations.end()) continue;
-    lo = lo.cwiseMin(observed->second);
-    hi = hi.cwiseMax(observed->second);
-    if (map_.count(f.id)) continue;
-    grid[key(cellOf(observed->second.x()), cellOf(observed->second.y()))].push_back(candidates.size());
-    Candidate candidate;
-    candidate.id = f.id;
-    candidate.observed = observed->second;
-    candidate.pixel = f.pixel;
-    candidates.push_back(candidate);
+  for (size_t k = 0; k < orb.keypoints.size(); ++k) {
+    if (!orb.valid[k]) continue;
+    grid[key(cellOf(orb.normalized[k].x()), cellOf(orb.normalized[k].y()))].push_back(k);
+    ++result->reuse_new_tracks;
   }
-  result->reuse_new_tracks = static_cast<int>(candidates.size());
+  Eigen::Vector2d lo(1e9, 1e9), hi(-1e9, -1e9);
+  for (const auto& entry : kf.observations) {
+    lo = lo.cwiseMin(entry.second);
+    hi = hi.cwiseMax(entry.second);
+  }
 
-  // Project every inactive point; align its patch at the tracks around the projection.
+  // Each visible landmark looks for the closest descriptor among the keypoints near its
+  // projection, on about the pyramid level it should appear on from here.
+  struct Candidate {
+    int64_t id = 0;
+    size_t keypoint = 0;
+    int best = 1 << 30;
+    int second = 1 << 30;
+    Eigen::Vector2d projected;
+  };
+  std::vector<Candidate> candidates;
   const Pose& pose = kf.cam_from_world;
   const Eigen::Vector3d center = pose.centerInA();
   const double min_view_cos = std::cos(60.0 * M_PI / 180.0);
-  for (auto& [id, point] : inactive_) {
+  const double log_scale = std::log(static_cast<double>(config_.orb.scale_factor));
+  for (auto& entry : inactive_) {
+    InactivePoint& point = entry.second;
     const Eigen::Vector3d p = pose.apply(point.position);
     if (p.z() <= 0.05) continue;
     const Eigen::Vector2d n = p.head<2>() / p.z();
     if ((n.array() < lo.array()).any() || (n.array() > hi.array()).any()) continue;
-    if ((point.position - center).normalized().dot(point.normal) < min_view_cos) continue;
+    const Eigen::Vector3d view = point.position - center;
+    if (view.normalized().dot(point.normal) < min_view_cos) continue;
     ++point.visible;
     ++result->reuse_visible;
+    projected->push_back(n);
 
-    // The warp is computed when the first track is near the projection.
-    bool warp_known = false, warp_ok = false;
-    Eigen::Matrix2d ref_from_cur;
-
+    // Nearer than when it was described: it appears larger, on a coarser level.
+    const int level = std::clamp(
+        point.octave + static_cast<int>(std::lround(std::log(point.distance / view.norm()) / log_scale)), 0,
+        config_.orb.levels - 1);
+    const double radius = config_.reuse_radius_px * std::pow(config_.orb.scale_factor, level);
+    const int64_t span = static_cast<int64_t>(std::ceil(radius / config_.reuse_radius_px));
+    Candidate c;
+    c.id = entry.first;
+    c.projected = n;
     const int64_t cx = cellOf(n.x()), cy = cellOf(n.y());
-    for (int64_t dx = -1; dx <= 1; ++dx) {
-      for (int64_t dy = -1; dy <= 1; ++dy) {
+    for (int64_t dx = -span; dx <= span; ++dx) {
+      for (int64_t dy = -span; dy <= span; ++dy) {
         const auto bucket = grid.find(key(cx + dx, cy + dy));
         if (bucket == grid.end()) continue;
-        for (size_t c : bucket->second) {
-          Candidate& candidate = candidates[c];
-          if ((candidate.observed - n).norm() * focal_px_ > config_.reuse_radius_px) continue;
-          if (!warp_known) {
-            warp_ok = patchWarp(pose, point, focal_px_, &ref_from_cur);
-            warp_known = true;
+        for (size_t k : bucket->second) {
+          if (std::abs(orb.keypoints[k].octave - level) > 1) continue;
+          if ((orb.normalized[k] - n).norm() * focal_px_ > radius) continue;
+          const int distance = hammingDistance(orb.keypoints[k].descriptor, point.descriptor);
+          if (distance < c.best) {
+            c.second = c.best;
+            c.best = distance;
+            c.keypoint = k;
+          } else if (distance < c.second) {
+            c.second = distance;
           }
-          if (!warp_ok) continue;
-          // Start where the projection says the point is, i.e. offset from the track by the drift.
-          const Eigen::Vector2d offset = (n - candidate.observed) * focal_px_;
-          const cv::Point2f start =
-              candidate.pixel + cv::Point2f(static_cast<float>(offset.x()), static_cast<float>(offset.y()));
-          const PatchAlignment aligned = alignPatch(frame.gray, half, point.patch, ref_from_cur, start);
-          if (!aligned.converged) continue;
-          const double agree = cv::norm(aligned.position - candidate.pixel);
-          const bool agrees = agree <= config_.reuse_agree_px;
-          const bool better = agrees ? (!candidate.agrees || aligned.zncc > candidate.zncc)
-                                     : (!candidate.agrees && agree < candidate.agree_px);
-          if (!better) continue;
-          candidate.best = id;
-          candidate.agrees = agrees;
-          candidate.agree_px = agree;
-          candidate.zncc = aligned.zncc;
-          candidate.projected = n;
         }
       }
     }
+    if (c.best <= config_.reuse_max_hamming) candidates.push_back(c);
   }
 
-  // One track per inactive point: the one it correlates with best.
-  std::unordered_map<int64_t, size_t> claimed;  // inactive id -> candidate
+  // Ratio test, then one landmark per keypoint (the closest descriptor).
+  std::unordered_map<size_t, size_t> claimed;  // keypoint -> candidate
   for (size_t c = 0; c < candidates.size(); ++c) {
-    const Candidate& candidate = candidates[c];
-    if (!candidate.agrees || candidate.zncc < config_.reuse_min_zncc) continue;
-    const auto it = claimed.find(candidate.best);
-    if (it == claimed.end() || candidates[it->second].zncc < candidate.zncc) claimed[candidate.best] = c;
+    if (candidates[c].best >= 0.8 * candidates[c].second) continue;
+    const auto it = claimed.find(candidates[c].keypoint);
+    if (it == claimed.end() || candidates[it->second].best > candidates[c].best) {
+      claimed[candidates[c].keypoint] = c;
+    }
   }
 
-  // Report every track that an alignment converged on. Step 1 only reports; an accepted
-  // match stands in for the merge of the later steps by retiring the inactive point (the
-  // track gets a new point as before).
-  std::vector<int64_t> retired;
-  for (size_t c = 0; c < candidates.size(); ++c) {
+  // Report the matches that passed the descriptor tests; an accepted landmark takes the
+  // keypoint's appearance and counts as found (phase 1: nothing else uses it).
+  for (const auto& [k, c] : claimed) {
     const Candidate& candidate = candidates[c];
-    if (candidate.best < 0) continue;
-    InactivePoint& point = inactive_.at(candidate.best);
+    InactivePoint& point = inactive_.at(candidate.id);
     ReuseMatch match;
     match.keyframe_gap = kf.index - point.last_keyframe;
     match.last_timestamp_ns = point.last_timestamp_ns;
     match.in_last_camera = point.in_last_camera;
-    match.observed = candidate.observed;
-    match.error_px = (candidate.projected - candidate.observed).norm() * focal_px_;
-    match.agree_px = candidate.agree_px;
-    match.zncc = candidate.zncc;
-    const auto depth = kf.depths.find(candidate.id);
-    if (depth != kf.depths.end()) {
-      match.depth_m = depth->second;
-      match.depth_check = depthAgrees(pose.apply(point.position).z(), depth->second) ? 1 : 0;
+    match.observed = orb.normalized[k];
+    match.error_px = (candidate.projected - match.observed).norm() * focal_px_;
+    match.hamming = candidate.best;
+    match.octave = orb.keypoints[k].octave;
+    if (orb.depth[k] > 0.0) {
+      match.depth_m = orb.depth[k];
+      match.depth_check = depthAgrees(pose.apply(point.position).z(), orb.depth[k]) ? 1 : 0;
     }
-    const auto claim = claimed.find(candidate.best);
-    match.accepted = claim != claimed.end() && claim->second == c && match.depth_check != 0;
-    if (match.accepted) retired.push_back(candidate.best);
+    match.accepted = match.error_px <= config_.reuse_max_error_px && match.depth_check != 0;
     result->reuse_matches.push_back(match);
+    if (!match.accepted) continue;
+    (*matched)[k] = true;
+    ++point.found;
+    point.descriptor = orb.keypoints[k].descriptor;
+    point.octave = orb.keypoints[k].octave;
+    point.distance = (point.position - center).norm();
+    point.normal = (point.position - center) / point.distance;
+    point.last_keyframe = kf.index;
+    point.last_timestamp_ns = kf.timestamp_ns;
+    point.in_last_camera = pose.apply(point.position);
   }
-  for (int64_t id : retired) inactive_.erase(id);
 
   // Controls: up to 20 tracked points whose host keyframe is still in the window.
   int controls = 0;

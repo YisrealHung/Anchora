@@ -77,6 +77,7 @@ double DepthSampler::sample(const cv::Mat& depth_m, const cv::Point2f& pixel) co
 
 void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthSampler& sampler) {
   for (auto& f : frame->features) f.depth_m = static_cast<float>(sampler.sample(depth_m, f.pixel));
+  frame->depth_m = depth_m;
 }
 
 }  // namespace myvo

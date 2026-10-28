@@ -12,14 +12,16 @@
 
 namespace myvo {
 
-// Image around a point in a keyframe, centered on it, for finding the point again by patch
-// alignment (docs/design/11_local_map_reuse.md): pyramid levels 0 and 1 (half resolution).
-struct ReferencePatch {
-  static constexpr int kSize0 = 31;
-  static constexpr int kSize1 = 17;
-  std::array<uint8_t, kSize0 * kSize0> level0{};
-  std::array<uint8_t, kSize1 * kSize1> level1{};
-};
+// 256-bit ORB descriptor of a map point's appearance in a keyframe, for finding the point
+// again (docs/design/12_orb_keyframe_map.md).
+using Descriptor = std::array<uint8_t, 32>;
+inline int hammingDistance(const Descriptor& a, const Descriptor& b) {
+  int distance = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    for (unsigned x = static_cast<unsigned>(a[i] ^ b[i]); x != 0; x &= x - 1) ++distance;
+  }
+  return distance;
+}
 
 struct MapPoint {
   Eigen::Vector3d position;  // world frame
@@ -53,9 +55,11 @@ struct Keyframe {
 struct InactivePoint {
   Eigen::Vector3d position;  // world frame
   Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
-  ReferencePatch patch;      // in the last keyframe that observed it
-  Pose reference_pose;       // that keyframe's cam_from_world
+  Descriptor descriptor{};   // ORB, in the last keyframe that described it
+  int octave = 0;            // pyramid level of that ORB keypoint
+  double distance = 0.0;     // camera distance then (predicts the level at other distances)
   Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();  // unit viewing direction at the last keyframe
+  int64_t created_keyframe = 0;
   int64_t last_keyframe = 0;
   int64_t last_timestamp_ns = 0;
   Eigen::Vector3d in_last_camera = Eigen::Vector3d::Zero();  // position in that keyframe's camera

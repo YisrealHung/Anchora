@@ -1,4 +1,5 @@
 // Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+#include "myvo/camera/pinhole_distortion.hpp"
 #include "myvo/evaluation/trajectory.hpp"
 #include "myvo/odometry/monocular_odometry.hpp"
 
@@ -384,12 +385,11 @@ TEST(MonocularOdometry, RgbdWithoutProbationTracksRightAfterInitialization) {
   EXPECT_EQ(with_probation.events[1], OdometryEvent::InitializationRejected);
 }
 
-// A textured wall at z = 3 m, rendered for each pose, and points on it seen by a front end
-// that gives a point a new track id whenever it comes back into view (as KLT would) and,
-// with churn_frames > 0, also every churn_frames frames (tracks breaking, corners found anew).
+// A textured wall at z = 3 m, rendered (image and depth) for each pose, and points on it seen
+// by a front end that gives a point a new track id whenever it comes back into view.
 class TexturedWall {
  public:
-  explicit TexturedWall(uint32_t seed, int churn_frames = 0) : churn_frames_(churn_frames) {
+  explicit TexturedWall(uint32_t seed) {
     setTexture(seed);
     std::mt19937 points(seed);
     std::uniform_real_distribution<double> x(kX0 + 0.1, kX0 + kSize / kScale - 0.1),
@@ -425,8 +425,16 @@ class TexturedWall {
     }
     TrackedFrame f;
     f.timestamp_ns = pose.timestamp_ns;
-    ++frame_;
     cv::warpPerspective(texture_, f.gray, Hcv, cv::Size(640, 480), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+    // Depth of the wall along each pixel's ray (exact; the sampler only checks ranges).
+    f.depth_m = cv::Mat(480, 640, CV_32F);
+    for (int v = 0; v < 480; ++v) {
+      for (int u = 0; u < 640; ++u) {
+        const Eigen::Vector3d ray = pose.R * Eigen::Vector3d((u - 320.0) / kFocal, (v - 240.0) / kFocal, 1.0);
+        const double depth = ray.z() > 1e-6 ? (kZ - pose.p.z()) / ray.z() : 0.0;
+        f.depth_m.at<float>(v, u) = static_cast<float>(depth > 0.0 ? depth : 0.0);
+      }
+    }
     std::normal_distribution<double> noise(0.0, 0.3 / kFocal);
     for (size_t i = 0; i < points_.size(); ++i) {
       const Eigen::Vector3d X = R * points_[i] + t;
@@ -437,7 +445,6 @@ class TexturedWall {
       if (!visible) continue;
       TrackedFeature t_f;
       t_f.id = static_cast<int64_t>(i) + 1'000'000LL * visits_[i];
-      if (churn_frames_ > 0) t_f.id += 100'000'000LL * ((frame_ + static_cast<int>(i) % churn_frames_) / churn_frames_);
       t_f.normalized = cv::Point2f(static_cast<float>(nx), static_cast<float>(ny));
       t_f.pixel = cv::Point2f(static_cast<float>(nx * kFocal + 320), static_cast<float>(ny * kFocal + 240));
       t_f.has_normalized = true;
@@ -457,8 +464,6 @@ class TexturedWall {
   std::vector<int> visits_;
   std::vector<bool> seen_;
   std::mt19937 rng_{5};
-  int churn_frames_ = 0;
-  int frame_ = 0;
 };
 
 // Sideways 2 m to the right over 4 s and back over 4 s, with a slight roll on the way back.
@@ -474,92 +479,102 @@ StampedPose outAndBack(int i) {
 }
 
 struct ReuseRun {
-  int keyframes = 0, matches = 0, accepted = 0, correct = 0, lost = 0;
-  size_t max_inactive = 0, final_inactive = 0;
+  int keyframes = 0, accepted = 0, correct = 0, lost = 0;
+  // Accepted for landmarks last seen more than 2 s earlier: found again after leaving the
+  // window, not just kept from the previous keyframe.
+  int accepted_late = 0, correct_late = 0;
+  // Accepted after the texture swap for landmarks last seen before it.
+  int stale = 0;
+  size_t max_inactive = 0;
   MonocularOdometry::ReuseCounts counts;
 };
 
-ReuseRun runOutAndBack(OdometryConfig config, int churn_frames = 0, int swap_texture_at = -1) {
+ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& path, int frames,
+                 int swap_texture_at = -1) {
   config.reuse_mode = "rgbd";
-  TexturedWall wall(51, churn_frames);
+  TexturedWall wall(51);
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
   std::map<int64_t, StampedPose> truth;  // by timestamp
+  int64_t swap_ns = -1;
   ReuseRun run;
-  for (int i = 0; i < 240; ++i) {
-    const StampedPose pose = outAndBack(i);
+  for (int i = 0; i < frames; ++i) {
+    const StampedPose pose = path(i);
     truth[pose.timestamp_ns] = pose;
-    if (i == swap_texture_at) wall.setTexture(52);
+    if (i == swap_texture_at) {
+      wall.setTexture(52);
+      swap_ns = pose.timestamp_ns;
+    }
     const OdometryResult r = odometry.process(wall.frame(pose));
     if (r.event == OdometryEvent::TrackingLost || r.event == OdometryEvent::InitializationRejected) ++run.lost;
     run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
     if (!r.reuse_ran) continue;
     ++run.keyframes;
     for (const ReuseMatch& m : r.reuse_matches) {
-      if (m.control) continue;
-      ++run.matches;
-      if (!m.accepted) continue;
+      if (m.control || !m.accepted) continue;
       ++run.accepted;
-      // Correct if the true motion since the point's last keyframe puts it on the track.
+      // Correct if the true motion since the landmark's last keyframe puts it on the keypoint.
       const StampedPose& then = truth.at(m.last_timestamp_ns);
       const StampedPose& now = truth.at(r.timestamp_ns);
       const Eigen::Vector3d world = then.R * m.in_last_camera + then.p;
       const Eigen::Vector3d X = now.R.transpose() * (world - now.p);
-      if ((X.head<2>() / X.z() - m.observed).norm() * kFocal < 2.0) ++run.correct;
+      const bool correct = (X.head<2>() / X.z() - m.observed).norm() * kFocal < 2.0;
+      run.correct += correct ? 1 : 0;
+      if ((r.timestamp_ns - m.last_timestamp_ns) * 1e-9 > 2.0) {
+        ++run.accepted_late;
+        run.correct_late += correct ? 1 : 0;
+      }
+      if (swap_ns >= 0 && r.timestamp_ns > swap_ns && m.last_timestamp_ns < swap_ns) ++run.stale;
     }
   }
-  run.final_inactive = odometry.inactiveMap().size();
   run.counts = odometry.reuseCounts();
   return run;
 }
 
-TEST(MonocularOdometry, MapReuseFindsPointsAgainOnTheWayBack) {
-  const ReuseRun run = runOutAndBack(synchronous());
-  std::printf("[ odometry ] map reuse out and back: %d keyframes, %d matches, %d accepted, %d correct, "
-              "inactive map up to %zu\n",
-              run.keyframes, run.matches, run.accepted, run.correct, run.max_inactive);
+TEST(MonocularOdometry, MapReuseFindsLandmarksAgainOnTheWayBack) {
+  const ReuseRun run = runWall(synchronous(), outAndBack, 240);
+  std::printf("[ odometry ] ORB landmarks out and back: %d keyframes, %d created, %d culled, %d accepted "
+              "(%d correct), %d after more than 2 s (%d correct)\n",
+              run.keyframes, run.counts.created, run.counts.culled, run.accepted, run.correct, run.accepted_late,
+              run.correct_late);
   EXPECT_EQ(run.lost, 0);
-  EXPECT_GT(run.keyframes, 20);
-  EXPECT_GT(run.accepted, 100);  // the way back sees the first half of the wall again
+  EXPECT_GT(run.accepted_late, 100);  // the way back sees the first half of the wall again
   EXPECT_GE(run.correct, 0.98 * run.accepted);
+  EXPECT_GE(run.correct_late, 0.98 * run.accepted_late);
 }
 
-TEST(MonocularOdometry, MapReuseDoesNotFindPointsWhoseAppearanceChanged) {
-  // The wall gets another texture at the turn: the geometry predicts the old points exactly,
-  // but their patches no longer match the image.
-  // Points still in view at the swap get the new texture at the next keyframe; those are
-  // found correctly. The others must not be found.
-  const ReuseRun run = runOutAndBack(synchronous(), 0, 120);
-  std::printf("[ odometry ] map reuse after a texture swap: %d matches, %d accepted, %d correct\n", run.matches,
-              run.accepted, run.correct);
-  EXPECT_LE(run.accepted - run.correct, 1);
-  EXPECT_LT(run.accepted, 20);  // vs about 180 without the swap
+TEST(MonocularOdometry, MapReuseDoesNotFindLandmarksWhoseAppearanceChanged) {
+  // The wall gets another texture at the turn: the geometry predicts the old landmarks
+  // exactly, but their descriptors no longer match the image.
+  const ReuseRun run = runWall(synchronous(), outAndBack, 240, 120);
+  std::printf("[ odometry ] ORB landmarks after a texture swap: %d accepted, %d of them for landmarks from "
+              "before the swap\n",
+              run.accepted, run.stale);
+  EXPECT_LE(run.stale, 2);
 }
 
-TEST(MonocularOdometry, MapReuseKeepsTheInactiveMapWithinItsLimit) {
+TEST(MonocularOdometry, MapReuseDoesNotDuplicateLandmarksOfAStaticView) {
+  // The same view for 6 s: later keyframes find the landmarks instead of adding copies.
+  const auto still = [](int i) {
+    StampedPose p = outAndBack(0);
+    p.timestamp_ns = stamp(i);
+    return p;
+  };
+  const ReuseRun run = runWall(synchronous(), still, 180);
+  std::printf("[ odometry ] ORB landmarks of a static view: %d keyframes, %d created, %d culled\n", run.keyframes,
+              run.counts.created, run.counts.culled);
+  EXPECT_GE(run.keyframes, 5);
+  EXPECT_LT(run.counts.created, 2 * OdometryConfig{}.reuse_new_landmarks);
+}
+
+TEST(MonocularOdometry, MapReuseKeepsTheLandmarksWithinTheLimit) {
   OdometryConfig config = synchronous();
   config.reuse_max_points = 100;
-  const ReuseRun run = runOutAndBack(config);
+  const ReuseRun run = runWall(config, outAndBack, 240);
   EXPECT_LE(run.max_inactive, 110u);  // the limit plus the 10% slack before eviction
   EXPECT_GT(run.max_inactive, 90u);
-}
-
-TEST(MonocularOdometry, MapReuseMergesCopiesOfThePointsThatAreTrackedAgain) {
-  // Tracks break every 30 frames and the same corners come back under new ids.
-  const ReuseRun merged = runOutAndBack(synchronous(), 30);
-  OdometryConfig no_merge = synchronous();
-  no_merge.reuse_merge_m = 0.0;
-  const ReuseRun copies = runOutAndBack(no_merge, 30);
-  std::printf("[ odometry ] map reuse with track churn: inactive map %zu points with merging (%d of %d replaced a "
-              "copy), %zu without; accepted %d vs %d\n",
-              merged.final_inactive, merged.counts.merged, merged.counts.deactivated, copies.final_inactive,
-              merged.accepted, copies.accepted);
-  EXPECT_EQ(copies.counts.merged, 0);
-  // Points that are found again leave the inactive map before they can be copied, so only
-  // part of the deactivations are copies.
-  EXPECT_GT(merged.counts.merged, merged.counts.deactivated / 5);
-  EXPECT_LT(merged.final_inactive, copies.final_inactive * 2 / 3);
-  EXPECT_GE(merged.correct, 0.95 * merged.accepted);
 }
 
 // Online and refined (recomposed from the final keyframe poses) trajectories of an RGB-D run.

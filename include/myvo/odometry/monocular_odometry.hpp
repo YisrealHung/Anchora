@@ -4,7 +4,10 @@
 #pragma once
 
 #include "myvo/calibration/rig.hpp"
+#include "myvo/camera/camera_model.hpp"
+#include "myvo/depth/depth_image.hpp"
 #include "myvo/frontend/feature_tracker.hpp"
+#include "myvo/frontend/orb_features.hpp"
 #include "myvo/geometry/two_view.hpp"
 #include "myvo/initialization/monocular_initializer.hpp"
 #include "myvo/odometry/map.hpp"
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <future>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -66,19 +70,17 @@ struct OdometryConfig {
   // Halves the segments on fr1_rpy but loses about 0.7 cm of whole-run ATE, hence on by
   // default (docs/validation/2026-10-28_rgbd_reanchor.md §5).
   bool rgbd_probation = true;
-  // Map reuse (docs/design/11_local_map_reuse.md). Step 1: map points whose tracks ended
-  // are kept in an inactive map and searched for at every keyframe, but only reported
-  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only).
+  // Map reuse (docs/design/12_orb_keyframe_map.md). Phase 1: every keyframe's ORB keypoints
+  // with depth become landmarks of an ORB map; at later keyframes the landmarks are searched
+  // for among the keyframe's keypoints, but the matches are only reported
+  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera).
   std::string reuse_mode = "off";
-  int reuse_max_points = 5000;
-  double reuse_radius_px = 15.0;  // search radius around the projection
-  // A track is the inactive point when the point's patch, aligned in the image, lands this
-  // close to the track (two independent localizations agree) and correlates this well.
-  double reuse_agree_px = 1.5;
-  double reuse_min_zncc = 0.8;
-  // A point becoming inactive replaces an inactive point this close: the same physical
-  // point tracked again.
-  double reuse_merge_m = 0.02;
+  int reuse_max_points = 20000;
+  int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
+  OrbConfig orb;
+  double reuse_radius_px = 15.0;     // search radius around the projection, at pyramid level 0
+  int reuse_max_hamming = 50;
+  double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.
@@ -104,10 +106,10 @@ struct ReuseMatch {
   Eigen::Vector2d observed;          // normalized coordinates of the new track
   double depth_m = 0.0;              // sensor depth of the new track (0 = none)
   double error_px = 0.0;             // projection with the current pose to the track (drift)
-  double agree_px = -1.0;            // aligned patch to the track (-1: alignment failed)
-  double zncc = 0.0;                 // of the aligned patch
+  int hamming = 0;                   // descriptor distance
+  int octave = 0;                    // pyramid level of the keypoint
   int depth_check = -1;              // -1 no depth, 0 disagrees, 1 agrees
-  bool accepted = false;             // agree_px, zncc and depth passed
+  bool accepted = false;             // descriptor, error_px and depth passed
   // Not a match: a tracked point against its host keyframe, a known correspondence that
   // calibrates offline checks of the matches (e.g. against ground truth).
   bool control = false;
@@ -154,9 +156,9 @@ struct OdometryResult {
   bool reuse_ran = false;
   int reuse_inactive = 0;    // inactive map size before the search
   int reuse_visible = 0;     // inactive points projecting into the keyframe
-  int reuse_new_tracks = 0;  // tracks without a map point
+  int reuse_new_tracks = 0;  // ORB keypoints not on a tracked map point (the candidates)
   std::vector<ReuseMatch> reuse_matches;
-  double ms_reuse = 0.0;     // patches + search (part of ms_keyframe)
+  double ms_reuse = 0.0;     // ORB detection + search (part of ms_keyframe)
 };
 
 class MonocularOdometry {
@@ -175,6 +177,9 @@ class MonocularOdometry {
   // first frame.
   void enableDepth(const DepthCalibration& depth);
   bool rgbd() const { return rgbd_; }
+  // The camera of the tracked images: map reuse turns keyframe ORB keypoints into normalized
+  // coordinates with it.
+  void setCamera(CameraModelPtr camera) { camera_ = std::move(camera); }
 
   OdometryState state() const { return state_; }
   // Angular velocity from the last two posed frames, for the front end's next frame
@@ -185,8 +190,8 @@ class MonocularOdometry {
   const std::unordered_map<int64_t, InactivePoint>& inactiveMap() const { return inactive_; }
   // Map reuse totals since construction.
   struct ReuseCounts {
-    int deactivated = 0;  // points that entered the inactive map
-    int merged = 0;       // ... of which replaced a copy of themselves
+    int created = 0;  // landmarks
+    int culled = 0;   // ... removed for being found in less than a quarter of the keyframes that saw them
   };
   ReuseCounts reuseCounts() const { return reuse_counts_; }
 
@@ -244,27 +249,26 @@ class MonocularOdometry {
   bool depthAgrees(double predicted, double measured) const;
 
   // --- Map reuse (docs/design/11_local_map_reuse.md).
-  bool reuseEnabled() const { return rgbd_ && config_.reuse_mode == "rgbd"; }
-  // Patches of the keyframe's features (half: halfResolution(frame.gray)).
-  void capturePatches(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf,
-                      std::unordered_map<int64_t, ReferencePatch>* patches) const;
-  // Matches tracks without a map point to inactive points by patch alignment (step 1:
-  // report only).
-  void searchInactive(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf, OdometryResult* result);
-  // Keeps the patches of the keyframe's map points as their newest appearance.
-  void rememberAppearance(const Keyframe& kf, std::unordered_map<int64_t, ReferencePatch>* patches);
-  // capturePatches + rememberAppearance for the single keyframe of a map seeded from depth.
-  void captureSeed(const TrackedFrame& frame);
-  // Moves a point that is leaving the map to the inactive map, if it qualifies.
-  void deactivate(int64_t id, const MapPoint& point);
-  // Appearance of a map point at the newest keyframe that captured it.
-  struct Appearance {
-    ReferencePatch patch;
-    int64_t keyframe = 0;
-    int64_t timestamp_ns = 0;
-    Pose cam_from_world;
+  bool reuseEnabled() const { return rgbd_ && camera_ && config_.reuse_mode == "rgbd"; }
+  // ORB keypoints of a keyframe image, with normalized coordinates and sensor depth.
+  struct KeyframeOrb {
+    std::vector<OrbKeypoint> keypoints;
+    std::vector<Eigen::Vector2d> normalized;
+    std::vector<bool> valid;     // the camera model could unproject it
+    std::vector<double> depth;   // m, 0 = none
   };
-  std::unordered_map<int64_t, Appearance> appearance_;
+  KeyframeOrb detectKeyframeOrb(const TrackedFrame& frame) const;
+  // At a keyframe: search the landmarks among its ORB keypoints, add landmarks for the
+  // keypoints that matched none, cull the landmarks that are rarely found.
+  void updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result);
+  // Matches landmarks to the keyframe's ORB keypoints by projection and descriptor; an
+  // accepted landmark is refreshed (phase 1: reported only, not used for the pose).
+  // matched[k]: keypoint k was taken; projected: where the visible landmarks fall.
+  void searchInactive(const Keyframe& kf, const KeyframeOrb& orb, std::vector<bool>* matched,
+                      std::vector<Eigen::Vector2d>* projected, OdometryResult* result);
+  CameraModelPtr camera_;
+  int64_t next_landmark_id_ = int64_t{1} << 40;  // apart from track ids
+  std::unique_ptr<DepthSampler> depth_sampler_;  // RGB-D: depth at keyframe ORB keypoints
   std::unordered_map<int64_t, InactivePoint> inactive_;
   ReuseCounts reuse_counts_;
   // Keeps a keyframe's pose as it leaves the window (or the map is dropped).

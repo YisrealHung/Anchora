@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config")) : OdometryConfig{},
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
     if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
+    odometry.setCamera(camera);
 
     std::ofstream trajectory, csv, reuse_log;
     // Frame poses relative to their reference keyframes, written as a refined trajectory at the end.
@@ -233,7 +234,7 @@ int main(int argc, char** argv) {
       reuse_log.open(args.get("reuse-log"), std::ios::binary);
       if (!reuse_log) throw std::runtime_error("cannot write " + args.get("reuse-log"));
       reuse_log << "timestamp_ns,last_timestamp_ns,keyframe_gap,last_x,last_y,last_z,obs_x,obs_y,depth_m,error_px,"
-                   "agree_px,zncc,depth_check,accepted,control\n";
+                   "hamming,octave,depth_check,accepted,control\n";
     }
     // Map reuse totals over the keyframes that searched.
     int reuse_keyframes = 0, reuse_matches = 0, reuse_accepted = 0;
@@ -300,7 +301,7 @@ int main(int argc, char** argv) {
               reuse_log << result.timestamp_ns << "," << m.last_timestamp_ns << "," << m.keyframe_gap << ","
                         << m.in_last_camera.x() << "," << m.in_last_camera.y() << "," << m.in_last_camera.z() << ","
                         << m.observed.x() << "," << m.observed.y() << "," << m.depth_m << "," << m.error_px << ","
-                        << m.agree_px << "," << m.zncc << "," << m.depth_check << "," << m.accepted << ","
+                        << m.hamming << "," << m.octave << "," << m.depth_check << "," << m.accepted << ","
                         << m.control << "\n";
             }
           }
@@ -412,8 +413,8 @@ int main(int argc, char** argv) {
                 << "time mean / max " << std::accumulate(ms_reuse.begin(), ms_reuse.end(), 0.0) / k << " / "
                 << ms_reuse.back() << " ms\n";
       const auto counts = odometry.reuseCounts();
-      std::cout << "inactive map           " << counts.deactivated << " points entered, " << counts.merged
-                << " replaced a copy of themselves\n";
+      std::cout << "ORB landmarks          " << counts.created << " created, " << counts.culled
+                << " culled as rarely found\n";
     }
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
     if (args.has("refined-trajectory")) {

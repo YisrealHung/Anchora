@@ -53,7 +53,7 @@ target_link_libraries(myvo_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp)
 # myvo_vision: everything that needs OpenCV (sensor IO, calibration boards).
 # ---------------------------------------------------------------------------
 if(MYVO_BUILD_TOOLS)
-  find_package(OpenCV 4.7 REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui calib3d objdetect video)
+  find_package(OpenCV 4.7 REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui calib3d features2d objdetect video)
   # Built without SuiteSparse / CXSparse / LAPACK (see vcpkg.json); DENSE_SCHUR only.
   find_package(Ceres CONFIG REQUIRED)
   # License guard: refuse a Ceres build that links SuiteSparse (LGPL/GPL components).
@@ -86,7 +86,7 @@ if(MYVO_BUILD_TOOLS)
     src/frontend/grid_detector.cpp
     src/frontend/outlier_rejection.cpp
     src/frontend/feature_tracker.cpp
-    src/frontend/patch_alignment.cpp
+    src/frontend/orb_features.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
     src/optimization/window_optimizer.cpp
@@ -109,6 +109,10 @@ if(MYVO_BUILD_TOOLS)
 
   add_executable(myvo_eval apps/myvo_eval.cpp)
   target_link_libraries(myvo_eval PRIVATE myvo_vision)
+
+  # Feature repeatability study (docs/validation/2026-10-28_feature_repeatability.md).
+  add_executable(myvo_features apps/myvo_features.cpp)
+  target_link_libraries(myvo_features PRIVATE myvo_vision)
 endif()
 
 if(MYVO_BUILD_TESTS)

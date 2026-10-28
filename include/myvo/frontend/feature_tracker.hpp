@@ -55,6 +55,9 @@ struct TrackedFrame {
   // The 8-bit image the features were tracked in (shares the tracker's buffer, read-only),
   // for descriptors at keyframes.
   cv::Mat gray;
+  // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
+  // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.
+  cv::Mat depth_m;
 };
 
 // Predicted camera rotation for the next frame (docs/design/09_fast_rotation.md).
