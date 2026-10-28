@@ -83,6 +83,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"reanchor_min_inliers", [&](const YAML::Node& n) { c.reanchor_min_inliers = n.as<int>(); }},
       {"reanchor_min_depth_agreement",
        [&](const YAML::Node& n) { c.reanchor_min_depth_agreement = n.as<double>(); }},
+      {"rgbd_probation", [&](const YAML::Node& n) { c.rgbd_probation = n.as<bool>(); }},
   };
   YAML::Node root;
   try {
@@ -217,7 +218,14 @@ void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pos
 void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult* result) {
   seedFromDepth(frame, Pose{});
   chain(1.0, result);  // already metric
-  state_ = OdometryState::Probation;
+  if (config_.rgbd_probation) {
+    state_ = OdometryState::Probation;
+    return;
+  }
+  state_ = OdometryState::Tracking;
+  has_last_good_ = true;
+  last_good_pose_ = keyframes_.front().cam_from_world;
+  last_good_timestamp_ns_ = frame.timestamp_ns;
 }
 
 void MonocularOdometry::chain(double scale, OdometryResult* result) {

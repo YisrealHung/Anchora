@@ -66,6 +66,10 @@ rig.yaml：`depth.registered_to: <camera>`、`cameras.<camera>`（深度相機�
   不經過試用期，事件為 `re-anchored`。否則照舊斷段並以段落銜接重新初始化。
   與段落銜接相比，新地圖的位置來自當前幀的 PnP 位姿，而不是假設「斷線期間沒有移動」。
   代價：視窗與邊緣化先驗一併丟棄（和斷段相同）。`reanchor_min_inliers: 0` 關閉。
+- **試用期**（`rgbd_probation`，預設 true）：試用期是用來擋下錯誤的兩視圖地圖，深度建立的地圖沒有
+  這種歧義；設為 false 時，初始化後直接進入追蹤（可重新錨定、每幀更新段落銜接用的最後位姿）。
+  fr1_rpy 實測段數減半，但整條軌跡 ATE 變差約 0.7 cm，因此預設保留試用期
+  （`docs/validation/2026-10-28_rgbd_reanchor.md` §5）。
 
 ## 5. BA 深度因子
 
@@ -113,7 +117,7 @@ xyz 與 desk 的 Sim(3) 尺度 0.98–1.00；`--depth-check` 的深度比值與�
 
 rig.yaml `depth`：`registered_to`、`scale`、`range`、`noise {a, b}`，以及（未對齊時）`T_color_depth`。
 
-odometry.yaml：`reanchor_min_inliers`、`reanchor_min_depth_agreement`（見 §4 重新錨定）。
+odometry.yaml：`reanchor_min_inliers`、`reanchor_min_depth_agreement`、`rgbd_probation`（見 §4）。
 
 ## 驗證
 

@@ -60,6 +60,11 @@ struct OdometryConfig {
   // (docs/design/10_rgbd.md). reanchor_min_inliers = 0 disables it.
   int reanchor_min_inliers = 15;
   double reanchor_min_depth_agreement = 0.6;
+  // RGB-D: false skips the probation (a map built from depth has no two-view ambiguity), so
+  // tracking (re-anchoring, the last good pose for chaining) starts right at initialization.
+  // Halves the segments on fr1_rpy but loses about 0.7 cm of whole-run ATE, hence on by
+  // default (docs/validation/2026-10-28_rgbd_reanchor.md §5).
+  bool rgbd_probation = true;
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.

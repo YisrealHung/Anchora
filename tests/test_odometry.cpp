@@ -308,8 +308,7 @@ struct RgbdRun {
 // RGB-D run where frame `bad` has more than half of its observations moved to random
 // places (a blurred frame: the PnP inlier ratio drops under the limit, the pose is still
 // determined by the rest). depth_factor scales that frame's depths.
-RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor) {
-  constexpr int bad = 60;
+RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int bad = 60) {
   SyntheticSequence sequence(rgbdScene(43), sideways, 43);
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
@@ -366,6 +365,21 @@ TEST(MonocularOdometry, RgbdDoesNotReanchorOnDepthsThatContradictThePose) {
   const RgbdRun run = runWithBadFrame(synchronous(), 1.3);
   ASSERT_GE(run.events.size(), 2u);
   EXPECT_EQ(run.events[1], OdometryEvent::TrackingLost);
+}
+
+TEST(MonocularOdometry, RgbdWithoutProbationTracksRightAfterInitialization) {
+  // Without the probation, a bad frame 3 frames after the start is re-anchored.
+  OdometryConfig config = synchronous();
+  config.rgbd_probation = false;
+  const RgbdRun run = runWithBadFrame(config, 1.0, 3);
+  ASSERT_EQ(run.events.size(), 2u);
+  EXPECT_EQ(run.events[1], OdometryEvent::Reanchored);
+  EXPECT_EQ(run.last_segment, 0);
+
+  // With the probation (default), the same frame rejects the map.
+  const RgbdRun with_probation = runWithBadFrame(synchronous(), 1.0, 3);
+  ASSERT_GE(with_probation.events.size(), 2u);
+  EXPECT_EQ(with_probation.events[1], OdometryEvent::InitializationRejected);
 }
 
 TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {
