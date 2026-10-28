@@ -487,11 +487,12 @@ struct ReuseRun {
   int stale = 0;
   size_t max_inactive = 0;
   MonocularOdometry::ReuseCounts counts;
+  TrajectorySegment estimate, truth;
 };
 
 ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& path, int frames,
                  int swap_texture_at = -1) {
-  config.reuse_mode = "rgbd";
+  if (config.reuse_mode == "off") config.reuse_mode = "rgbd";
   TexturedWall wall(51);
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
@@ -509,6 +510,10 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
     }
     const OdometryResult r = odometry.process(wall.frame(pose));
     if (r.event == OdometryEvent::TrackingLost || r.event == OdometryEvent::InitializationRejected) ++run.lost;
+    if (r.has_pose) {
+      run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      run.truth.push_back(pose);
+    }
     run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
     if (!r.reuse_ran) continue;
     ++run.keyframes;
@@ -517,16 +522,16 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
       ++run.accepted;
       // Correct if the true motion since the landmark's last keyframe puts it on the keypoint.
       const StampedPose& then = truth.at(m.last_timestamp_ns);
-      const StampedPose& now = truth.at(r.timestamp_ns);
+      const StampedPose& now = truth.at(m.timestamp_ns);
       const Eigen::Vector3d world = then.R * m.in_last_camera + then.p;
       const Eigen::Vector3d X = now.R.transpose() * (world - now.p);
       const bool correct = (X.head<2>() / X.z() - m.observed).norm() * kFocal < 2.0;
       run.correct += correct ? 1 : 0;
-      if ((r.timestamp_ns - m.last_timestamp_ns) * 1e-9 > 2.0) {
+      if ((m.timestamp_ns - m.last_timestamp_ns) * 1e-9 > 2.0) {
         ++run.accepted_late;
         run.correct_late += correct ? 1 : 0;
       }
-      if (swap_ns >= 0 && r.timestamp_ns > swap_ns && m.last_timestamp_ns < swap_ns) ++run.stale;
+      if (swap_ns >= 0 && m.timestamp_ns > swap_ns && m.last_timestamp_ns < swap_ns) ++run.stale;
     }
   }
   run.counts = odometry.reuseCounts();
@@ -567,6 +572,24 @@ TEST(MonocularOdometry, MapReuseDoesNotDuplicateLandmarksOfAStaticView) {
               run.counts.created, run.counts.culled);
   EXPECT_GE(run.keyframes, 5);
   EXPECT_LT(run.counts.created, 2 * OdometryConfig{}.reuse_new_landmarks);
+}
+
+TEST(MonocularOdometry, MapReuseAnchorsTheWindowWithoutHurtingIt) {
+  // Anchor mode on the way back: the found landmarks join the window optimization. The
+  // synthetic run hardly drifts, so this checks that anchoring is used and does no harm.
+  OdometryConfig anchor = synchronous();
+  anchor.reuse_mode = "anchor";
+  const ReuseRun anchored = runWall(anchor, outAndBack, 240);
+  const ReuseRun reported = runWall(synchronous(), outAndBack, 240);
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation a = evaluateSegment(anchored.estimate, anchored.truth, rigid);
+  const SegmentEvaluation r = evaluateSegment(reported.estimate, reported.truth, rigid);
+  std::printf("[ odometry ] ORB landmark anchors: %d observations anchored, SE(3) ATE %.5f m (report only %.5f m)\n",
+              anchored.counts.anchored, a.ate_rmse_m, r.ate_rmse_m);
+  EXPECT_EQ(anchored.lost, 0);
+  EXPECT_GT(anchored.counts.anchored, 50);
+  EXPECT_LT(a.ate_rmse_m, 1.2 * r.ate_rmse_m + 1e-4);
 }
 
 TEST(MonocularOdometry, MapReuseKeepsTheLandmarksWithinTheLimit) {

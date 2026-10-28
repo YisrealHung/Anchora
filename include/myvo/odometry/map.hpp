@@ -47,6 +47,19 @@ struct Keyframe {
   Pose cam_from_world;
   std::unordered_map<int64_t, Eigen::Vector2d> observations;  // track id -> normalized coordinates
   std::unordered_map<int64_t, double> depths;                 // track id -> sensor depth (m), RGB-D only
+  // ORB landmarks from outside the window found in this keyframe, which anchor it to the
+  // older map (docs/design/12_orb_keyframe_map.md §3.1 A).
+  std::unordered_map<int64_t, Eigen::Vector2d> landmark_observations;  // landmark id -> normalized
+  std::unordered_map<int64_t, double> landmark_depths;                 // landmark id -> sensor depth (m)
+};
+
+// An ORB landmark as the window optimization sees it: a point with a Gaussian prior at the
+// position the older map gives it (information already scaled by the prior weight), or
+// held fixed there.
+struct LandmarkAnchor {
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
+  bool fixed = false;
 };
 
 // A map point whose track ended after its position had been estimated: kept outside the

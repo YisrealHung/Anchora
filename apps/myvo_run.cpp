@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
             if (!m.control) ++reuse_matches;
             if (!m.control && m.accepted) ++reuse_accepted;
             if (reuse_log) {
-              reuse_log << result.timestamp_ns << "," << m.last_timestamp_ns << "," << m.keyframe_gap << ","
+              reuse_log << m.timestamp_ns << "," << m.last_timestamp_ns << "," << m.keyframe_gap << ","
                         << m.in_last_camera.x() << "," << m.in_last_camera.y() << "," << m.in_last_camera.z() << ","
                         << m.observed.x() << "," << m.observed.y() << "," << m.depth_m << "," << m.error_px << ","
                         << m.hamming << "," << m.octave << "," << m.depth_check << "," << m.accepted << ","
@@ -407,14 +407,17 @@ int main(int argc, char** argv) {
     if (reuse_keyframes > 0) {
       std::sort(ms_reuse.begin(), ms_reuse.end());
       const double k = reuse_keyframes;
-      std::cout << "map reuse (report only) " << reuse_keyframes << " keyframes: inactive " << reuse_inactive / k
-                << ", visible " << reuse_visible / k << ", new tracks " << reuse_new_tracks / k
+      std::cout << "map reuse (report only) " << reuse_keyframes << " keyframes: landmarks " << reuse_inactive / k
+                << ", visible " << reuse_visible / k << ", ORB keypoints " << reuse_new_tracks / k
                 << " per keyframe; matches " << reuse_matches << " (accepted " << reuse_accepted << "), "
-                << "time mean / max " << std::accumulate(ms_reuse.begin(), ms_reuse.end(), 0.0) / k << " / "
+                << "worker time mean / max " << std::accumulate(ms_reuse.begin(), ms_reuse.end(), 0.0) / k << " / "
                 << ms_reuse.back() << " ms\n";
+      odometry.finishOptimization();  // the counts belong to a running landmark update until then
       const auto counts = odometry.reuseCounts();
       std::cout << "ORB landmarks          " << counts.created << " created, " << counts.culled
-                << " culled as rarely found\n";
+                << " culled as rarely found, " << counts.skipped
+                << " keyframes skipped (busy), " << counts.anchored
+                << " landmark observations anchoring the window\n";
     }
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
     if (args.has("refined-trajectory")) {

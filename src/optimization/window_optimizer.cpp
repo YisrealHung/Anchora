@@ -64,6 +64,32 @@ struct DepthError {
   double sigma_;
 };
 
+// Gaussian prior on a point: r = U (X - X0) with U^T U the information.
+struct PositionPrior {
+  PositionPrior(const Eigen::Vector3d& position, const Eigen::Matrix3d& sqrt_information)
+      : position_(position), sqrt_information_(sqrt_information) {}
+
+  template <typename T>
+  bool operator()(const T* point, T* residual) const {
+    T d[3];
+    for (int i = 0; i < 3; ++i) d[i] = point[i] - T(position_[i]);
+    for (int r = 0; r < 3; ++r) {
+      residual[r] = T(sqrt_information_(r, 0)) * d[0] + T(sqrt_information_(r, 1)) * d[1] +
+                    T(sqrt_information_(r, 2)) * d[2];
+    }
+    return true;
+  }
+
+  static ceres::CostFunction* create(const Eigen::Vector3d& position, const Eigen::Matrix3d& information) {
+    // Upper factor of the information: information = L L^T, U = L^T.
+    const Eigen::Matrix3d U = information.llt().matrixL().transpose();
+    return new ceres::AutoDiffCostFunction<PositionPrior, 3, 3>(new PositionPrior(position, U));
+  }
+
+  Eigen::Vector3d position_;
+  Eigen::Matrix3d sqrt_information_;
+};
+
 // Linear prior r = J (x - x0) + r0 over a list of 6-dimensional pose blocks.
 class PriorCost : public ceres::CostFunction {
  public:
@@ -123,7 +149,8 @@ Pose vectorToPose(const Vector6d& v) {
 WindowOptimizer::WindowOptimizer(const BaConfig& config, double focal_px) : config_(config), focal_px_(focal_px) {}
 
 BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
-                                  const std::unordered_set<int64_t>& fixed) {
+                                  const std::unordered_set<int64_t>& fixed,
+                                  const std::unordered_map<int64_t, LandmarkAnchor>* anchors) {
   const auto start = std::chrono::steady_clock::now();
   BaStats stats;
   stats.keyframes = static_cast<int>(keyframes.size());
@@ -162,6 +189,37 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
         ++stats.residuals;
       }
     }
+  }
+
+  // ORB landmarks from the older map: observed like points, held near their old position by
+  // their prior (docs/design/12_orb_keyframe_map.md §3.1 A). They are not written back.
+  std::unordered_map<int64_t, Eigen::Vector3d> landmarks;
+  if (anchors) {
+    for (const auto& kf : keyframes) {
+      for (const auto& [id, observed] : kf.landmark_observations) {
+        const auto anchor = anchors->find(id);
+        if (anchor == anchors->end()) continue;
+        const auto it = landmarks.emplace(id, anchor->second.position).first;
+        problem.AddResidualBlock(ReprojectionError::create(observed, focal_px_), new ceres::HuberLoss(config_.huber_px),
+                                 poses[kf.index].data(), it->second.data());
+        ++stats.landmark_residuals;
+        const auto depth = config_.use_depth ? kf.landmark_depths.find(id) : kf.landmark_depths.end();
+        if (depth != kf.landmark_depths.end()) {
+          problem.AddResidualBlock(DepthError::create(depth->second, depthSigma(depth->second)),
+                                   new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
+          ++stats.landmark_residuals;
+        }
+      }
+    }
+    for (auto& [id, position] : landmarks) {
+      const LandmarkAnchor& anchor = anchors->at(id);
+      if (anchor.fixed) {
+        problem.SetParameterBlockConstant(position.data());
+      } else {
+        problem.AddResidualBlock(PositionPrior::create(anchor.position, anchor.information), nullptr, position.data());
+      }
+    }
+    stats.residuals += stats.landmark_residuals;
   }
   if (stats.residuals == 0) return stats;
 

@@ -182,6 +182,47 @@ TEST(WindowOptimizer, PointsStayVariableAfterTheirHostLeaves) {
   EXPECT_LT((w.map.at(id).position - truth).norm(), 1e-6);
 }
 
+// Keyframe 1 shares no tracked points with the fixed keyframe 0: only landmarks from the
+// older map (anchors) say where it is.
+double anchoredKeyframeError(double prior_weight, bool fixed) {
+  std::mt19937 rng(8);
+  std::uniform_real_distribution<double> u(-1.0, 1.0), depth(1.5, 3.5);
+  std::deque<Keyframe> keyframes(2);
+  keyframes[0].index = 0;
+  keyframes[1].index = 1;
+  Pose truth;
+  truth.R = Eigen::AngleAxisd(0.1, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  truth.t = Eigen::Vector3d(-0.3, 0.02, 0.05);
+  std::unordered_map<int64_t, LandmarkAnchor> anchors;
+  for (int64_t id = 0; id < 60; ++id) {
+    const double z = depth(rng);
+    const Eigen::Vector3d X(u(rng) * 0.5 * z, u(rng) * 0.4 * z, z);
+    LandmarkAnchor a;
+    a.position = X;
+    a.information = prior_weight * Eigen::Matrix3d::Identity() * 1e4;  // about 1 cm
+    a.fixed = fixed;
+    anchors[id] = a;
+    const Eigen::Vector3d p = truth.apply(X);
+    keyframes[1].landmark_observations[id] = p.head<2>() / p.z();
+    keyframes[1].landmark_depths[id] = p.z();
+  }
+  keyframes[1].cam_from_world = truth;
+  keyframes[1].cam_from_world.t += Eigen::Vector3d(0.05, -0.03, 0.04);  // drifted by about 7 cm
+  BaConfig config;
+  config.use_depth = true;
+  config.max_iterations = 50;
+  WindowOptimizer optimizer(config, kFocal);
+  std::unordered_map<int64_t, MapPoint> map;
+  const BaStats stats = optimizer.optimize(keyframes, map, {0}, &anchors);
+  EXPECT_EQ(stats.landmark_residuals, 120);
+  return (keyframes[1].cam_from_world.t - truth.t).norm();
+}
+
+TEST(WindowOptimizer, LandmarkAnchorsPullADriftedKeyframeBack) {
+  EXPECT_LT(anchoredKeyframeError(1.0, false), 1e-3);
+  EXPECT_LT(anchoredKeyframeError(0.0, true), 1e-6);  // frozen landmarks: exact
+}
+
 TEST(WindowOptimizer, RemovesGrossOutliers) {
   Window w = makeWindow(0.0, 6);
   w.keyframes[3].observations.begin()->second += Eigen::Vector2d(0.05, 0.0);  // 25 px off

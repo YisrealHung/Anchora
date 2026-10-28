@@ -73,8 +73,15 @@ struct OdometryConfig {
   // Map reuse (docs/design/12_orb_keyframe_map.md). Phase 1: every keyframe's ORB keypoints
   // with depth become landmarks of an ORB map; at later keyframes the landmarks are searched
   // for among the keyframe's keypoints, but the matches are only reported
-  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera).
+  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera) |
+  // anchor: as rgbd, and the landmarks from outside the window that a keyframe finds anchor
+  // it in the window optimization (§3.1 A).
   std::string reuse_mode = "off";
+  // anchor: weight of a landmark's position prior (its creation-time information times
+  // this); negative holds the landmark fixed (the "frozen" control of design note 11 §4).
+  double reuse_prior_weight = 0.3;
+  // anchor: only landmarks created at least this many keyframes earlier, i.e. outside the window.
+  int reuse_anchor_min_age = 10;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
   OrbConfig orb;
@@ -100,6 +107,7 @@ const char* toString(OdometryEvent event);
 
 // A new track matched to an inactive map point at a keyframe (map reuse).
 struct ReuseMatch {
+  int64_t timestamp_ns = 0;          // the keyframe it was found in
   int64_t keyframe_gap = 0;          // keyframes since the point was last observed
   int64_t last_timestamp_ns = 0;     // that keyframe's time
   Eigen::Vector3d in_last_camera;    // the point in that keyframe's camera
@@ -192,8 +200,15 @@ class MonocularOdometry {
   struct ReuseCounts {
     int created = 0;  // landmarks
     int culled = 0;   // ... removed for being found in less than a quarter of the keyframes that saw them
+    int skipped = 0;  // keyframes without a landmark update (the previous one was still running)
+    int anchored = 0;  // landmark observations handed to window keyframes (anchor mode)
   };
-  ReuseCounts reuseCounts() const { return reuse_counts_; }
+  ReuseCounts reuseCounts() const {
+    ReuseCounts counts = reuse_counts_;
+    counts.skipped = landmark_updates_skipped_;
+    counts.anchored = landmarks_anchored_;
+    return counts;
+  }
 
   // Trajectory after the fact (docs/validation/2026-10-28_refined_output.md): a frame's pose
   // recomposed from its pose relative to its reference keyframe (OdometryResult::
@@ -213,6 +228,7 @@ class MonocularOdometry {
     std::unordered_set<int64_t> fixed_keyframes;  // initialization keyframes, for marginalization
     int max_keyframes = 0;
     bool marginalize = true;
+    std::unordered_map<int64_t, LandmarkAnchor> anchors;
   };
   struct BaJobResult {
     std::deque<Keyframe> keyframes;
@@ -249,7 +265,7 @@ class MonocularOdometry {
   bool depthAgrees(double predicted, double measured) const;
 
   // --- Map reuse (docs/design/11_local_map_reuse.md).
-  bool reuseEnabled() const { return rgbd_ && camera_ && config_.reuse_mode == "rgbd"; }
+  bool reuseEnabled() const { return rgbd_ && camera_ && config_.reuse_mode != "off"; }
   // ORB keypoints of a keyframe image, with normalized coordinates and sensor depth.
   struct KeyframeOrb {
     std::vector<OrbKeypoint> keypoints;
@@ -257,15 +273,53 @@ class MonocularOdometry {
     std::vector<bool> valid;     // the camera model could unproject it
     std::vector<double> depth;   // m, 0 = none
   };
-  KeyframeOrb detectKeyframeOrb(const TrackedFrame& frame) const;
-  // At a keyframe: search the landmarks among its ORB keypoints, add landmarks for the
-  // keypoints that matched none, cull the landmarks that are rarely found.
+  KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m) const;
+  // What a landmark update needs from a keyframe; it runs on a worker thread.
+  struct LandmarkJob {
+    cv::Mat gray, depth_m;
+    Pose cam_from_world;
+    int64_t keyframe = 0;
+    int64_t timestamp_ns = 0;
+    Eigen::Vector2d lo{1e9, 1e9}, hi{-1e9, -1e9};  // extent of the keyframe's features (normalized)
+  };
+  // A landmark from outside the window found in a keyframe (anchor mode).
+  struct FoundLandmark {
+    int64_t keyframe = 0;
+    int64_t id = 0;
+    LandmarkAnchor anchor;
+    Eigen::Vector2d observed;
+    double depth = 0.0;  // 0 = none
+  };
+  struct LandmarkResult {
+    int inactive = 0, visible = 0, candidates = 0;
+    std::vector<ReuseMatch> matches;
+    std::vector<FoundLandmark> found;
+    double ms = 0.0;
+  };
+  // At a keyframe: start the landmark update (synchronously with synchronous_ba) and add
+  // the control correspondences to `result`.
   void updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result);
+  // Search the landmarks among the keyframe's ORB keypoints, add landmarks for the keypoints
+  // that matched none, cull the landmarks that are rarely found.
+  LandmarkResult runLandmarkJob(const LandmarkJob& job);
+  // Collects a finished update into `result` (may be null); returns true if one was collected.
+  bool pollLandmarks(OdometryResult* result, bool wait);
+  // Reports a finished update; in anchor mode also hands its found landmarks to their
+  // keyframes (if still in the window) and to anchors_.
+  void reportLandmarks(LandmarkResult done, OdometryResult* result);
+  // Landmarks referenced by window keyframes, for the window optimization (this thread).
+  std::unordered_map<int64_t, LandmarkAnchor> anchors_;
   // Matches landmarks to the keyframe's ORB keypoints by projection and descriptor; an
-  // accepted landmark is refreshed (phase 1: reported only, not used for the pose).
+  // accepted landmark is refreshed (reported only, not used for the pose yet).
   // matched[k]: keypoint k was taken; projected: where the visible landmarks fall.
-  void searchInactive(const Keyframe& kf, const KeyframeOrb& orb, std::vector<bool>* matched,
-                      std::vector<Eigen::Vector2d>* projected, OdometryResult* result);
+  void searchInactive(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* matched,
+                      std::vector<Eigen::Vector2d>* projected, LandmarkResult* out);
+  // Known-correct correspondences (tracked points against their host keyframe) that
+  // calibrate offline checks of the matches.
+  void addControls(const Keyframe& kf, OdometryResult* result) const;
+  std::future<LandmarkResult> landmark_job_;  // owns inactive_ and the landmark counts while running
+  int landmark_updates_skipped_ = 0;
+  int landmarks_anchored_ = 0;
   CameraModelPtr camera_;
   int64_t next_landmark_id_ = int64_t{1} << 40;  // apart from track ids
   std::unique_ptr<DepthSampler> depth_sampler_;  // RGB-D: depth at keyframe ORB keypoints

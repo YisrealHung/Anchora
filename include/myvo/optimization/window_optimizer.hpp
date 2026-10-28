@@ -47,6 +47,7 @@ struct BaStats {
   double initial_cost = 0.0;
   double final_cost = 0.0;
   int removed_observations = 0;
+  int landmark_residuals = 0;  // of `residuals`, from landmark observations
   double ms = 0.0;
 };
 
@@ -61,8 +62,11 @@ class WindowOptimizer {
   // Jointly refines the window's keyframe poses and points. Keyframes in `fixed` stay
   // constant (gauge before the first marginalization). Observations whose error after
   // the optimization exceeds outlier_px are removed from their keyframe.
+  // `anchors`: ORB landmarks observed in the keyframes' landmark_observations; each is a
+  // variable with its prior (or fixed), not written back.
   BaStats optimize(std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
-                   const std::unordered_set<int64_t>& fixed);
+                   const std::unordered_set<int64_t>& fixed,
+                   const std::unordered_map<int64_t, LandmarkAnchor>* anchors = nullptr);
 
   // Folds the oldest keyframe (and the points it hosts) into the prior. Call before
   // removing keyframes.front(). The used observations of the hosted points are retired
