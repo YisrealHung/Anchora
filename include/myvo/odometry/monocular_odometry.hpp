@@ -44,6 +44,9 @@ struct OdometryConfig {
   double max_reprojection_px = 2.0;
   double min_triangulation_parallax_deg = 1.0;
   BaConfig ba;
+  // Background work (window optimization, landmark updates) runs below normal priority, so
+  // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).
+  bool background_low_priority = true;
   // Run the window optimization on the calling thread (tests, comparisons; bit-for-bit
   // reproducible together with ba.num_threads = 1).
   bool synchronous_ba = false;
@@ -84,7 +87,9 @@ struct OdometryConfig {
   int reuse_anchor_min_age = 10;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
-  OrbConfig orb;
+  // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
+  // latency (docs/validation/2026-10-28_orb_map_phase2.md §5).
+  OrbConfig orb = OrbConfig{500};
   double reuse_radius_px = 15.0;     // search radius around the projection, at pyramid level 0
   int reuse_max_hamming = 50;
   double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)

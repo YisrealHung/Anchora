@@ -2,6 +2,7 @@
 #include "myvo/odometry/monocular_odometry.hpp"
 
 #include "myvo/calibration/importers.hpp"
+#include "myvo/common/thread_priority.hpp"
 #include "myvo/geometry/rotation.hpp"
 
 #include <opencv2/calib3d.hpp>
@@ -76,6 +77,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
       {"ba_num_threads", [&](const YAML::Node& n) { c.ba.num_threads = n.as<int>(); }},
       {"synchronous_ba", [&](const YAML::Node& n) { c.synchronous_ba = n.as<bool>(); }},
+      {"background_low_priority", [&](const YAML::Node& n) { c.background_low_priority = n.as<bool>(); }},
       {"provisional_trigger_points", [&](const YAML::Node& n) { c.provisional_trigger_points = n.as<int>(); }},
       {"provisional_trigger_ratio", [&](const YAML::Node& n) { c.provisional_trigger_ratio = n.as<double>(); }},
       {"chain_segments", [&](const YAML::Node& n) { c.chain_segments = n.as<bool>(); }},
@@ -372,8 +374,10 @@ void MonocularOdometry::maybeStartBa(OdometryResult* result) {
   }
   // The worker only touches the copies in the job and optimizer_, which the tracking
   // thread leaves alone until the future has been collected.
-  ba_job_ = std::async(std::launch::async,
-                       [this, job = std::move(job)]() mutable { return runBaJob(optimizer_, std::move(job)); });
+  ba_job_ = std::async(std::launch::async, [this, job = std::move(job)]() mutable {
+    const ScopedLowPriority low(config_.background_low_priority);
+    return runBaJob(optimizer_, std::move(job));
+  });
 }
 
 OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
@@ -839,7 +843,10 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
     return;
   }
   // The worker owns inactive_, next_landmark_id_ and the landmark counts until collected.
-  landmark_job_ = std::async(std::launch::async, [this, job = std::move(job)]() { return runLandmarkJob(job); });
+  landmark_job_ = std::async(std::launch::async, [this, job = std::move(job)]() {
+    const ScopedLowPriority low(config_.background_low_priority);
+    return runLandmarkJob(job);
+  });
 }
 
 bool MonocularOdometry::pollLandmarks(OdometryResult* result, bool wait) {

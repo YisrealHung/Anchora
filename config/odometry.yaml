@@ -23,6 +23,8 @@ ba_num_threads: 2
 enable_marginalization: true
 # Threading and robustness (docs/design/08_async_ba_and_robustness.md)
 synchronous_ba: false
+# Background work (window optimization, landmark updates) yields the cores to tracking
+background_low_priority: true
 provisional_trigger_points: 60
 provisional_trigger_ratio: 0.3
 chain_segments: true
@@ -37,7 +39,7 @@ reuse_mode: off
 reuse_max_points: 20000
 reuse_new_landmarks: 400
 reuse_radius_px: 15.0
-orb_features: 1000
+orb_features: 500
 reuse_max_hamming: 50
 reuse_max_error_px: 8.0
 # anchor mode: prior weight of the old landmark positions (negative: fixed), minimum age in keyframes

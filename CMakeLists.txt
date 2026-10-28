@@ -43,6 +43,7 @@ add_library(myvo_core
   src/geometry/two_view.cpp
   src/geometry/rotation.cpp
   src/common/time.cpp
+  src/common/thread_priority.cpp
   src/evaluation/trajectory.cpp
 )
 target_include_directories(myvo_core PUBLIC
