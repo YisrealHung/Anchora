@@ -348,6 +348,9 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
       b.segment<6>(ps->second) += w * J_p.transpose() * r;
       H_pl.emplace_back(ps->second, w * J_p.transpose() * J_l);
     }
+    // Kept with the point: how well its position was known (given the poses), for when it
+    // is found again after leaving the window (docs/design/11_local_map_reuse.md).
+    map.at(id).information = H_ll;
     const Eigen::Matrix3d H_ll_inv =
         (H_ll + 1e-9 * std::max(1.0, H_ll.trace()) * Eigen::Matrix3d::Identity()).inverse();
     for (const auto& [si, A] : H_pl) {

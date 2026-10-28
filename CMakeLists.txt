@@ -86,6 +86,7 @@ if(MYVO_BUILD_TOOLS)
     src/frontend/grid_detector.cpp
     src/frontend/outlier_rejection.cpp
     src/frontend/feature_tracker.cpp
+    src/frontend/patch_alignment.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
     src/optimization/window_optimizer.cpp

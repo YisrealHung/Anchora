@@ -4,11 +4,13 @@
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <random>
 #include <string>
 
@@ -380,6 +382,238 @@ TEST(MonocularOdometry, RgbdWithoutProbationTracksRightAfterInitialization) {
   const RgbdRun with_probation = runWithBadFrame(synchronous(), 1.0, 3);
   ASSERT_GE(with_probation.events.size(), 2u);
   EXPECT_EQ(with_probation.events[1], OdometryEvent::InitializationRejected);
+}
+
+// A textured wall at z = 3 m, rendered for each pose, and points on it seen by a front end
+// that gives a point a new track id whenever it comes back into view (as KLT would) and,
+// with churn_frames > 0, also every churn_frames frames (tracks breaking, corners found anew).
+class TexturedWall {
+ public:
+  explicit TexturedWall(uint32_t seed, int churn_frames = 0) : churn_frames_(churn_frames) {
+    setTexture(seed);
+    std::mt19937 points(seed);
+    std::uniform_real_distribution<double> x(kX0 + 0.1, kX0 + kSize / kScale - 0.1),
+        y(kY0 + 0.1, kY0 + kSize / kScale - 0.1);
+    for (int i = 0; i < 3000; ++i) points_.emplace_back(x(points), y(points), kZ);
+    visits_.assign(points_.size(), 0);
+    seen_.assign(points_.size(), false);
+  }
+
+  // Same geometry, different appearance.
+  void setTexture(uint32_t seed) {
+    cv::Mat noise(kSize, kSize, CV_8U);
+    cv::RNG rng(seed);
+    rng.fill(noise, cv::RNG::UNIFORM, 0, 256);
+    cv::GaussianBlur(noise, texture_, cv::Size(0, 0), 2.0);
+    cv::normalize(texture_, texture_, 0, 255, cv::NORM_MINMAX);
+  }
+
+  TrackedFrame frame(const StampedPose& pose) {
+    const Eigen::Matrix3d R = pose.R.transpose();  // cam_from_world
+    const Eigen::Vector3d t = -R * pose.p;
+    // Texture pixel (u, v) <-> wall point A (u, v, 1); image = K (R A + t e3^T).
+    Eigen::Matrix3d A;
+    A << 1.0 / kScale, 0.0, kX0, 0.0, 1.0 / kScale, kY0, 0.0, 0.0, kZ;
+    Eigen::Matrix3d K;
+    K << kFocal, 0.0, 320.0, 0.0, kFocal, 240.0, 0.0, 0.0, 1.0;
+    Eigen::Matrix3d M = R * A;
+    M.col(2) += t;
+    const Eigen::Matrix3d H = K * M;
+    cv::Mat Hcv(3, 3, CV_64F);
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) Hcv.at<double>(r, c) = H(r, c);
+    }
+    TrackedFrame f;
+    f.timestamp_ns = pose.timestamp_ns;
+    ++frame_;
+    cv::warpPerspective(texture_, f.gray, Hcv, cv::Size(640, 480), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+    std::normal_distribution<double> noise(0.0, 0.3 / kFocal);
+    for (size_t i = 0; i < points_.size(); ++i) {
+      const Eigen::Vector3d X = R * points_[i] + t;
+      const double nx = X.x() / X.z() + noise(rng_), ny = X.y() / X.z() + noise(rng_);
+      const bool visible = X.z() > 0.5 && std::abs(nx) < 0.6 && std::abs(ny) < 0.44;
+      if (visible && !seen_[i]) ++visits_[i];
+      seen_[i] = visible;
+      if (!visible) continue;
+      TrackedFeature t_f;
+      t_f.id = static_cast<int64_t>(i) + 1'000'000LL * visits_[i];
+      if (churn_frames_ > 0) t_f.id += 100'000'000LL * ((frame_ + static_cast<int>(i) % churn_frames_) / churn_frames_);
+      t_f.normalized = cv::Point2f(static_cast<float>(nx), static_cast<float>(ny));
+      t_f.pixel = cv::Point2f(static_cast<float>(nx * kFocal + 320), static_cast<float>(ny * kFocal + 240));
+      t_f.has_normalized = true;
+      std::normal_distribution<double> depth_noise(0.0, 0.0012 + 0.0016 * X.z() * X.z());
+      t_f.depth_m = static_cast<float>(X.z() + depth_noise(rng_));
+      f.features.push_back(t_f);
+    }
+    return f;
+  }
+
+ private:
+  static constexpr int kSize = 2048;
+  static constexpr double kScale = 256.0;  // texture pixels per meter
+  static constexpr double kX0 = -3.0, kY0 = -3.0, kZ = 3.0;
+  cv::Mat texture_;
+  std::vector<Eigen::Vector3d> points_;
+  std::vector<int> visits_;
+  std::vector<bool> seen_;
+  std::mt19937 rng_{5};
+  int churn_frames_ = 0;
+  int frame_ = 0;
+};
+
+// Sideways 2 m to the right over 4 s and back over 4 s, with a slight roll on the way back.
+StampedPose outAndBack(int i) {
+  StampedPose p;
+  p.timestamp_ns = stamp(i);
+  const double s = i / kFps;
+  const double x = s < 4.0 ? 0.5 * s : std::max(0.0, 2.0 - 0.5 * (s - 4.0));
+  p.p = Eigen::Vector3d(x, 0.03 * std::sin(1.1 * s), 0.0);
+  const double roll = s < 4.0 ? 0.0 : 0.15 * std::sin(0.8 * (s - 4.0));
+  p.R = Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  return p;
+}
+
+struct ReuseRun {
+  int keyframes = 0, matches = 0, accepted = 0, correct = 0, lost = 0;
+  size_t max_inactive = 0, final_inactive = 0;
+  MonocularOdometry::ReuseCounts counts;
+};
+
+ReuseRun runOutAndBack(OdometryConfig config, int churn_frames = 0, int swap_texture_at = -1) {
+  config.reuse_mode = "rgbd";
+  TexturedWall wall(51, churn_frames);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  std::map<int64_t, StampedPose> truth;  // by timestamp
+  ReuseRun run;
+  for (int i = 0; i < 240; ++i) {
+    const StampedPose pose = outAndBack(i);
+    truth[pose.timestamp_ns] = pose;
+    if (i == swap_texture_at) wall.setTexture(52);
+    const OdometryResult r = odometry.process(wall.frame(pose));
+    if (r.event == OdometryEvent::TrackingLost || r.event == OdometryEvent::InitializationRejected) ++run.lost;
+    run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
+    if (!r.reuse_ran) continue;
+    ++run.keyframes;
+    for (const ReuseMatch& m : r.reuse_matches) {
+      if (m.control) continue;
+      ++run.matches;
+      if (!m.accepted) continue;
+      ++run.accepted;
+      // Correct if the true motion since the point's last keyframe puts it on the track.
+      const StampedPose& then = truth.at(m.last_timestamp_ns);
+      const StampedPose& now = truth.at(r.timestamp_ns);
+      const Eigen::Vector3d world = then.R * m.in_last_camera + then.p;
+      const Eigen::Vector3d X = now.R.transpose() * (world - now.p);
+      if ((X.head<2>() / X.z() - m.observed).norm() * kFocal < 2.0) ++run.correct;
+    }
+  }
+  run.final_inactive = odometry.inactiveMap().size();
+  run.counts = odometry.reuseCounts();
+  return run;
+}
+
+TEST(MonocularOdometry, MapReuseFindsPointsAgainOnTheWayBack) {
+  const ReuseRun run = runOutAndBack(synchronous());
+  std::printf("[ odometry ] map reuse out and back: %d keyframes, %d matches, %d accepted, %d correct, "
+              "inactive map up to %zu\n",
+              run.keyframes, run.matches, run.accepted, run.correct, run.max_inactive);
+  EXPECT_EQ(run.lost, 0);
+  EXPECT_GT(run.keyframes, 20);
+  EXPECT_GT(run.accepted, 100);  // the way back sees the first half of the wall again
+  EXPECT_GE(run.correct, 0.98 * run.accepted);
+}
+
+TEST(MonocularOdometry, MapReuseDoesNotFindPointsWhoseAppearanceChanged) {
+  // The wall gets another texture at the turn: the geometry predicts the old points exactly,
+  // but their patches no longer match the image.
+  // Points still in view at the swap get the new texture at the next keyframe; those are
+  // found correctly. The others must not be found.
+  const ReuseRun run = runOutAndBack(synchronous(), 0, 120);
+  std::printf("[ odometry ] map reuse after a texture swap: %d matches, %d accepted, %d correct\n", run.matches,
+              run.accepted, run.correct);
+  EXPECT_LE(run.accepted - run.correct, 1);
+  EXPECT_LT(run.accepted, 20);  // vs about 180 without the swap
+}
+
+TEST(MonocularOdometry, MapReuseKeepsTheInactiveMapWithinItsLimit) {
+  OdometryConfig config = synchronous();
+  config.reuse_max_points = 100;
+  const ReuseRun run = runOutAndBack(config);
+  EXPECT_LE(run.max_inactive, 110u);  // the limit plus the 10% slack before eviction
+  EXPECT_GT(run.max_inactive, 90u);
+}
+
+TEST(MonocularOdometry, MapReuseMergesCopiesOfThePointsThatAreTrackedAgain) {
+  // Tracks break every 30 frames and the same corners come back under new ids.
+  const ReuseRun merged = runOutAndBack(synchronous(), 30);
+  OdometryConfig no_merge = synchronous();
+  no_merge.reuse_merge_m = 0.0;
+  const ReuseRun copies = runOutAndBack(no_merge, 30);
+  std::printf("[ odometry ] map reuse with track churn: inactive map %zu points with merging (%d of %d replaced a "
+              "copy), %zu without; accepted %d vs %d\n",
+              merged.final_inactive, merged.counts.merged, merged.counts.deactivated, copies.final_inactive,
+              merged.accepted, copies.accepted);
+  EXPECT_EQ(copies.counts.merged, 0);
+  // Points that are found again leave the inactive map before they can be copied, so only
+  // part of the deactivations are copies.
+  EXPECT_GT(merged.counts.merged, merged.counts.deactivated / 5);
+  EXPECT_LT(merged.final_inactive, copies.final_inactive * 2 / 3);
+  EXPECT_GE(merged.correct, 0.95 * merged.accepted);
+}
+
+// Online and refined (recomposed from the final keyframe poses) trajectories of an RGB-D run.
+struct OnlineAndRefined {
+  TrajectorySegment online, refined, truth;
+};
+
+OnlineAndRefined runOnlineAndRefined(const OdometryConfig& config) {
+  SyntheticSequence sequence(rgbdScene(47), sideways, 47);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  struct Relative {
+    int64_t t, keyframe;
+    Pose pose;
+    int i;
+  };
+  std::vector<Relative> relative;
+  OnlineAndRefined out;
+  for (int i = 0; i < 200; ++i) {
+    const OdometryResult r = odometry.process(sequence.frame(i, 0.3, true));
+    if (!r.has_pose) continue;
+    out.online.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+    relative.push_back({r.timestamp_ns, r.reference_keyframe, r.cam_from_reference, i});
+  }
+  odometry.finishOptimization();
+  for (const Relative& r : relative) {
+    Pose pose;
+    EXPECT_TRUE(odometry.refinedPose(r.keyframe, r.pose, &pose));
+    out.refined.push_back(worldFromCam(r.t, pose));
+    out.truth.push_back(sequence.truth(r.i));
+  }
+  return out;
+}
+
+TEST(MonocularOdometry, RefinedTrajectoryFollowsTheKeyframes) {
+  // Without optimization the keyframes never move: the refined trajectory is the online one.
+  OdometryConfig no_ba = synchronous();
+  no_ba.ba.enable_ba = false;
+  const OnlineAndRefined fixed = runOnlineAndRefined(no_ba);
+  ASSERT_EQ(fixed.online.size(), fixed.refined.size());
+  double largest = 0.0;
+  for (size_t k = 0; k < fixed.online.size(); ++k) {
+    largest = std::max(largest, (fixed.online[k].p - fixed.refined[k].p).norm());
+  }
+  EXPECT_LT(largest, 1e-9);
+
+  // With the window optimization the refined trajectory is at least as accurate.
+  const OnlineAndRefined optimized = runOnlineAndRefined(synchronous());
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation online = evaluateSegment(optimized.online, optimized.truth, rigid);
+  const SegmentEvaluation refined = evaluateSegment(optimized.refined, optimized.truth, rigid);
+  std::printf("[ odometry ] rgbd SE(3) ATE online %.5f m, refined %.5f m\n", online.ate_rmse_m, refined.ate_rmse_m);
+  EXPECT_LE(refined.ate_rmse_m, 1.05 * online.ate_rmse_m);
 }
 
 TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {

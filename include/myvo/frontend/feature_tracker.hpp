@@ -52,6 +52,9 @@ struct TrackedFrame {
   // Where rejected tracks ended up in this frame, for visualization.
   std::vector<cv::Point2f> rejected;
   TrackerStats stats;
+  // The 8-bit image the features were tracked in (shares the tracker's buffer, read-only),
+  // for descriptors at keyframes.
+  cv::Mat gray;
 };
 
 // Predicted camera rotation for the next frame (docs/design/09_fast_rotation.md).

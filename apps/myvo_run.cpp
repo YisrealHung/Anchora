@@ -40,7 +40,10 @@ Parameters:
   --config frontend.yaml  --init-config initializer.yaml  --odometry-config odometry.yaml
 Output:
   --trajectory FILE       camera poses (TUM format; '# segment N' separates segments)
+  --refined-trajectory FILE  the same poses after the fact: each recomposed from its reference
+                          keyframe's final (most refined) pose, as offline systems report them
   --csv FILE              per-frame statistics
+  --reuse-log FILE        map reuse matches at keyframes (reuse_mode in odometry.yaml)
   --headless              no window; print a summary at the end
   --max-frames N          stop after N frames
 Keys: Q quit, SPACE pause, R reset.
@@ -167,7 +170,9 @@ int main(int argc, char** argv) {
       return args.has("help") ? 0 : 1;
     }
     args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name", "allow-rescale",
-                    "config", "init-config", "odometry-config", "trajectory", "csv", "headless", "max-frames",
+                    "config", "init-config", "odometry-config", "trajectory", "refined-trajectory", "csv", "reuse-log",
+                    "headless",
+                    "max-frames",
                     "readout-s", "no-motion-prior", "mode", "depth-check", "help"});
 
     const Mode mode = parseMode(args.get("mode", "mono"));
@@ -202,7 +207,15 @@ int main(int argc, char** argv) {
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
     if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
 
-    std::ofstream trajectory, csv;
+    std::ofstream trajectory, csv, reuse_log;
+    // Frame poses relative to their reference keyframes, written as a refined trajectory at the end.
+    struct RelativePose {
+      int64_t timestamp_ns;
+      int segment;
+      int64_t keyframe;
+      Pose cam_from_keyframe;
+    };
+    std::vector<RelativePose> relative_poses;
     if (args.has("trajectory")) {
       trajectory.open(args.get("trajectory"), std::ios::binary);
       if (!trajectory) throw std::runtime_error("cannot write " + args.get("trajectory"));
@@ -216,6 +229,16 @@ int main(int argc, char** argv) {
              "keyframe,new_points,ms_frontend,ms_depth,ms_odometry,ms_merge,ms_pnp,ms_keyframe,ba_ran,"
              "ms_preprocess,ms_track,ms_ransac,ms_detect\n";
     }
+    if (args.has("reuse-log")) {
+      reuse_log.open(args.get("reuse-log"), std::ios::binary);
+      if (!reuse_log) throw std::runtime_error("cannot write " + args.get("reuse-log"));
+      reuse_log << "timestamp_ns,last_timestamp_ns,keyframe_gap,last_x,last_y,last_z,obs_x,obs_y,depth_m,error_px,"
+                   "agree_px,zncc,depth_check,accepted,control\n";
+    }
+    // Map reuse totals over the keyframes that searched.
+    int reuse_keyframes = 0, reuse_matches = 0, reuse_accepted = 0;
+    double reuse_inactive = 0.0, reuse_visible = 0.0, reuse_new_tracks = 0.0;
+    std::vector<double> ms_reuse;
 
     const bool headless = args.has("headless");
     const int max_frames = args.getInt("max-frames", 0);
@@ -264,11 +287,37 @@ int main(int argc, char** argv) {
           std::cout << ", segment " << result.segment << "\n";
         }
         if (result.keyframe_inserted) ++keyframes;
+        if (result.reuse_ran) {
+          ++reuse_keyframes;
+          reuse_inactive += result.reuse_inactive;
+          reuse_visible += result.reuse_visible;
+          reuse_new_tracks += result.reuse_new_tracks;
+          ms_reuse.push_back(result.ms_reuse);
+          for (const ReuseMatch& m : result.reuse_matches) {
+            if (!m.control) ++reuse_matches;
+            if (!m.control && m.accepted) ++reuse_accepted;
+            if (reuse_log) {
+              reuse_log << result.timestamp_ns << "," << m.last_timestamp_ns << "," << m.keyframe_gap << ","
+                        << m.in_last_camera.x() << "," << m.in_last_camera.y() << "," << m.in_last_camera.z() << ","
+                        << m.observed.x() << "," << m.observed.y() << "," << m.depth_m << "," << m.error_px << ","
+                        << m.agree_px << "," << m.zncc << "," << m.depth_check << "," << m.accepted << ","
+                        << m.control << "\n";
+            }
+          }
+        }
         provisional += result.provisional_points;
         upgraded += result.upgraded_points;
         // A chained segment continues in the same frame, so the drawn path continues too.
         if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();
 
+        if (result.has_pose && args.has("refined-trajectory")) {
+          if (result.reference_pose_emitted) {
+            relative_poses.push_back(
+                {result.reference_timestamp_ns, result.segment, result.reference_frame_keyframe, Pose{}});
+          }
+          relative_poses.push_back({result.timestamp_ns, result.segment, result.reference_keyframe,
+                                    result.cam_from_reference});
+        }
         if (result.has_pose) {
           ++posed;
           if (trajectory) {
@@ -354,7 +403,37 @@ int main(int argc, char** argv) {
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";
+    if (reuse_keyframes > 0) {
+      std::sort(ms_reuse.begin(), ms_reuse.end());
+      const double k = reuse_keyframes;
+      std::cout << "map reuse (report only) " << reuse_keyframes << " keyframes: inactive " << reuse_inactive / k
+                << ", visible " << reuse_visible / k << ", new tracks " << reuse_new_tracks / k
+                << " per keyframe; matches " << reuse_matches << " (accepted " << reuse_accepted << "), "
+                << "time mean / max " << std::accumulate(ms_reuse.begin(), ms_reuse.end(), 0.0) / k << " / "
+                << ms_reuse.back() << " ms\n";
+      const auto counts = odometry.reuseCounts();
+      std::cout << "inactive map           " << counts.deactivated << " points entered, " << counts.merged
+                << " replaced a copy of themselves\n";
+    }
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
+    if (args.has("refined-trajectory")) {
+      std::ofstream refined(args.get("refined-trajectory"), std::ios::binary);
+      if (!refined) throw std::runtime_error("cannot write " + args.get("refined-trajectory"));
+      refined << "# MyVO " << toString(mode)
+              << " refined trajectory: timestamp tx ty tz qx qy qz qw (world_from_cam)\n";
+      odometry.finishOptimization();
+      int segment = -1;
+      for (const RelativePose& r : relative_poses) {
+        Pose cam_from_world;
+        if (!odometry.refinedPose(r.keyframe, r.cam_from_keyframe, &cam_from_world)) continue;
+        if (r.segment != segment) {
+          refined << "# segment " << r.segment << "\n";
+          segment = r.segment;
+        }
+        writeTumPose(refined, worldFromCam(r.timestamp_ns, cam_from_world));
+      }
+      std::cout << "refined trajectory written to " << args.get("refined-trajectory") << "\n";
+    }
     if (depth_check) check.print();
     return 0;
   } catch (const std::exception& e) {

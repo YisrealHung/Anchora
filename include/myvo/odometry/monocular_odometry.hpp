@@ -40,7 +40,8 @@ struct OdometryConfig {
   double max_reprojection_px = 2.0;
   double min_triangulation_parallax_deg = 1.0;
   BaConfig ba;
-  // Run the window optimization on the calling thread (deterministic; tests, comparisons).
+  // Run the window optimization on the calling thread (tests, comparisons; bit-for-bit
+  // reproducible together with ba.num_threads = 1).
   bool synchronous_ba = false;
   // Below this many tracked map points, tracks that cannot be triangulated get a
   // provisional point (rotation-only motion); see docs/design/08_async_ba_and_robustness.md.
@@ -65,6 +66,19 @@ struct OdometryConfig {
   // Halves the segments on fr1_rpy but loses about 0.7 cm of whole-run ATE, hence on by
   // default (docs/validation/2026-10-28_rgbd_reanchor.md §5).
   bool rgbd_probation = true;
+  // Map reuse (docs/design/11_local_map_reuse.md). Step 1: map points whose tracks ended
+  // are kept in an inactive map and searched for at every keyframe, but only reported
+  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only).
+  std::string reuse_mode = "off";
+  int reuse_max_points = 5000;
+  double reuse_radius_px = 15.0;  // search radius around the projection
+  // A track is the inactive point when the point's patch, aligned in the image, lands this
+  // close to the track (two independent localizations agree) and correlates this well.
+  double reuse_agree_px = 1.5;
+  double reuse_min_zncc = 0.8;
+  // A point becoming inactive replaces an inactive point this close: the same physical
+  // point tracked again.
+  double reuse_merge_m = 0.02;
 };
 
 // Reads the keys present in a YAML file over the defaults; unknown keys are an error.
@@ -81,6 +95,23 @@ enum class OdometryEvent {
   Reanchored,  // RGB-D: the map was rebuilt from this frame's depths, same segment
 };
 const char* toString(OdometryEvent event);
+
+// A new track matched to an inactive map point at a keyframe (map reuse).
+struct ReuseMatch {
+  int64_t keyframe_gap = 0;          // keyframes since the point was last observed
+  int64_t last_timestamp_ns = 0;     // that keyframe's time
+  Eigen::Vector3d in_last_camera;    // the point in that keyframe's camera
+  Eigen::Vector2d observed;          // normalized coordinates of the new track
+  double depth_m = 0.0;              // sensor depth of the new track (0 = none)
+  double error_px = 0.0;             // projection with the current pose to the track (drift)
+  double agree_px = -1.0;            // aligned patch to the track (-1: alignment failed)
+  double zncc = 0.0;                 // of the aligned patch
+  int depth_check = -1;              // -1 no depth, 0 disagrees, 1 agrees
+  bool accepted = false;             // agree_px, zncc and depth passed
+  // Not a match: a tracked point against its host keyframe, a known correspondence that
+  // calibrates offline checks of the matches (e.g. against ground truth).
+  bool control = false;
+};
 
 struct OdometryResult {
   int64_t timestamp_ns = 0;
@@ -107,13 +138,25 @@ struct OdometryResult {
   InitializerStatus init;            // valid while initializing
   // When initialization succeeds, the reference frame gets a pose too.
   bool reference_pose_emitted = false;
+  int64_t reference_frame_keyframe = -1;  // the keyframe that the reference frame became
   int64_t reference_timestamp_ns = 0;
   Pose reference_cam_from_world;
+  // With a pose: the pose relative to the newest keyframe, which keeps being refined after
+  // this frame (MonocularOdometry::refinedPose).
+  int64_t reference_keyframe = -1;
+  Pose cam_from_reference;
   double ms = 0.0;
   // Breakdown of ms (the rest is bookkeeping).
   double ms_merge = 0.0;     // merging a finished background optimization
   double ms_pnp = 0.0;       // correspondences + PnP + inlier classification
   double ms_keyframe = 0.0;  // keyframe insertion: new points, BA job snapshot (or sync BA)
+  // Map reuse at this keyframe (reuse_mode on).
+  bool reuse_ran = false;
+  int reuse_inactive = 0;    // inactive map size before the search
+  int reuse_visible = 0;     // inactive points projecting into the keyframe
+  int reuse_new_tracks = 0;  // tracks without a map point
+  std::vector<ReuseMatch> reuse_matches;
+  double ms_reuse = 0.0;     // patches + search (part of ms_keyframe)
 };
 
 class MonocularOdometry {
@@ -139,6 +182,22 @@ class MonocularOdometry {
   MotionPrior motionPrior() const { return motion_prior_; }
   const std::unordered_map<int64_t, MapPoint>& map() const { return map_; }
   const std::deque<Keyframe>& keyframes() const { return keyframes_; }
+  const std::unordered_map<int64_t, InactivePoint>& inactiveMap() const { return inactive_; }
+  // Map reuse totals since construction.
+  struct ReuseCounts {
+    int deactivated = 0;  // points that entered the inactive map
+    int merged = 0;       // ... of which replaced a copy of themselves
+  };
+  ReuseCounts reuseCounts() const { return reuse_counts_; }
+
+  // Trajectory after the fact (docs/validation/2026-10-28_refined_output.md): a frame's pose
+  // recomposed from its pose relative to its reference keyframe (OdometryResult::
+  // reference_keyframe, cam_from_reference) and that keyframe's latest pose, i.e. the pose
+  // it had when it left the window, after every optimization it took part in. Call
+  // finishOptimization() first so that a running optimization is merged.
+  void finishOptimization();
+  bool keyframePose(int64_t index, Pose* cam_from_world) const;
+  bool refinedPose(int64_t reference_keyframe, const Pose& cam_from_reference, Pose* cam_from_world) const;
 
  private:
   // A window optimization job: copies of the window, run on the worker thread.
@@ -154,6 +213,7 @@ class MonocularOdometry {
     std::deque<Keyframe> keyframes;
     std::unordered_map<int64_t, MapPoint> map;
     std::vector<int64_t> removed_keyframes;  // marginalized or dropped, oldest first
+    std::vector<Pose> removed_poses;          // their optimized poses
     BaStats stats;
   };
   static BaJobResult runBaJob(WindowOptimizer& optimizer, BaJob job);
@@ -179,6 +239,37 @@ class MonocularOdometry {
   void pruneMap(const std::unordered_set<int64_t>& alive);
   // New points, upgrades of provisional points, and provisional points when the map runs low.
   void triangulateNewPoints(const Keyframe& current, OdometryResult* result);
+
+  // RGB-D: does a predicted depth match the sensor's, within noise and a few cm of pose error?
+  bool depthAgrees(double predicted, double measured) const;
+
+  // --- Map reuse (docs/design/11_local_map_reuse.md).
+  bool reuseEnabled() const { return rgbd_ && config_.reuse_mode == "rgbd"; }
+  // Patches of the keyframe's features (half: halfResolution(frame.gray)).
+  void capturePatches(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf,
+                      std::unordered_map<int64_t, ReferencePatch>* patches) const;
+  // Matches tracks without a map point to inactive points by patch alignment (step 1:
+  // report only).
+  void searchInactive(const TrackedFrame& frame, const cv::Mat& half, const Keyframe& kf, OdometryResult* result);
+  // Keeps the patches of the keyframe's map points as their newest appearance.
+  void rememberAppearance(const Keyframe& kf, std::unordered_map<int64_t, ReferencePatch>* patches);
+  // capturePatches + rememberAppearance for the single keyframe of a map seeded from depth.
+  void captureSeed(const TrackedFrame& frame);
+  // Moves a point that is leaving the map to the inactive map, if it qualifies.
+  void deactivate(int64_t id, const MapPoint& point);
+  // Appearance of a map point at the newest keyframe that captured it.
+  struct Appearance {
+    ReferencePatch patch;
+    int64_t keyframe = 0;
+    int64_t timestamp_ns = 0;
+    Pose cam_from_world;
+  };
+  std::unordered_map<int64_t, Appearance> appearance_;
+  std::unordered_map<int64_t, InactivePoint> inactive_;
+  ReuseCounts reuse_counts_;
+  // Keeps a keyframe's pose as it leaves the window (or the map is dropped).
+  void retireKeyframe(const Keyframe& kf);
+  std::unordered_map<int64_t, Pose> retired_keyframes_;
 
   OdometryConfig config_;
   double focal_px_;

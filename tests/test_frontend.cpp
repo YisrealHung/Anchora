@@ -1,5 +1,6 @@
 // Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
 #include "myvo/camera/pinhole_distortion.hpp"
+#include "myvo/frontend/patch_alignment.hpp"
 #include "myvo/frontend/feature_tracker.hpp"
 #include "myvo/frontend/grid_detector.hpp"
 #include "myvo/frontend/outlier_rejection.hpp"
@@ -296,6 +297,41 @@ TEST(EpipolarInliers, TooFewPointsKeepsEverything) {
   std::vector<uchar> inliers;
   EXPECT_FALSE(epipolarInliers({{0, 0}, {1, 1}}, {{0, 0}, {1, 1}}, EpipolarModel::Essential, 0.01, 0.99, &inliers));
   EXPECT_EQ(inliers, (std::vector<uchar>{1, 1}));
+}
+
+TEST(PatchAlignment, FindsThePatchThroughShiftRollAndScale) {
+  const cv::Mat image = texture(640, 480, 17);
+  const cv::Point2f point(300.4f, 220.7f);
+  ReferencePatch patch;
+  ASSERT_TRUE(extractPatch(image, halfResolution(image), point, &patch));
+
+  // The current image: the reference turned by `angle` and scaled about `point`, then shifted.
+  const auto check = [&](double angle, double scale, const cv::Point2f& shift, const cv::Point2f& start_error) {
+    cv::Mat M = cv::getRotationMatrix2D(point, angle, scale);
+    M.at<double>(0, 2) += shift.x;
+    M.at<double>(1, 2) += shift.y;
+    cv::Mat current;
+    cv::warpAffine(image, current, M, image.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+    Eigen::Matrix2d cur_from_ref;
+    cur_from_ref << M.at<double>(0, 0), M.at<double>(0, 1), M.at<double>(1, 0), M.at<double>(1, 1);
+    const cv::Point2f truth = point + shift;
+    const PatchAlignment a =
+        alignPatch(current, halfResolution(current), patch, cur_from_ref.inverse(), truth + start_error);
+    EXPECT_TRUE(a.converged) << angle << " deg, scale " << scale;
+    EXPECT_LT(cv::norm(a.position - truth), 0.15) << angle << " deg, scale " << scale;
+    EXPECT_GT(a.zncc, 0.9) << angle << " deg, scale " << scale;
+  };
+  check(0.0, 1.0, {3.3f, -2.7f}, {4.0f, 3.0f});
+  check(25.0, 1.2, {-1.6f, 0.8f}, {-5.0f, 4.0f});   // roll and approach
+  check(-40.0, 0.8, {2.2f, 1.1f}, {6.0f, -2.0f});   // roll the other way, moving back
+
+  // Another image: whatever the alignment settles on does not correlate.
+  const cv::Mat other = texture(640, 480, 99);
+  const PatchAlignment a = alignPatch(other, halfResolution(other), patch, Eigen::Matrix2d::Identity(), point);
+  if (a.converged) EXPECT_LT(a.zncc, 0.8);
+
+  // Too close to the border for the patch.
+  EXPECT_FALSE(extractPatch(image, halfResolution(image), cv::Point2f(10.0f, 240.0f), &patch));
 }
 
 }  // namespace

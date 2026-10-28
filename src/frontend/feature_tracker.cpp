@@ -231,6 +231,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   stats.ms_detect = millisecondsSince(detect_start);
 
   out.features = kept;
+  out.gray = gray;
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);
   previous_timestamp_ns_ = frame.timestamp_ns;
