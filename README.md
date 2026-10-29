@@ -1,149 +1,266 @@
 # MyVO
 
-A CPU real-time visual odometry library under the Apache-2.0 license, written from
-published papers only (no GPL code). Development plan, architecture and phases: see
-the development report and `docs/design/`.
+以 Apache-2.0 授權、只依公開論文自行實作（不使用任何 GPL 程式碼）的 CPU 即時視覺里程計，支援單目與 RGB-D。
+目標是「低延遲、可商用」：在一般筆電上每幀 20 ms 以內，同時盡量接近 ORB-SLAM3 的精度。
 
-Status: phase 0–6 (project setup, camera models, calibration tooling, recording,
-front-end feature tracking, monocular initialization, PnP tracking with keyframes,
-sliding-window bundle adjustment with marginalization in a background thread,
-rotation-only handling and segment chaining after tracking loss, rotation-predicted
-KLT and optional rolling shutter correction, RGB-D with metric scale).
-`myvo_run --csv` writes per-frame stage timings (front end parts, depth, PnP, keyframe,
-BA merge); RGB-D runs at p95 16–18 ms per frame on TUM fr1 (i5-8300H).
+- 設計說明（寫在程式之前）：`docs/design/01–12`
+- 驗證紀錄（每項改動的量測與取捨）：`docs/validation/`
+- 單元測試：114 個（GoogleTest），`scripts/build.ps1` 會一併執行
 
-## Layout
+## 目前的成績（TUM RGB-D freiburg1，i5-8300H 筆電）
+
+RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs/validation/2026-10-27_vs_orbslam3.md`
+（同一台機器、WSL2、官方設定）；MyVO 為 2026-10-28/29 各 2–7 次的中位數。ATE 為 SE(3) 對齊（公尺尺度）。
+
+| 序列 | 指標 | MyVO | ORB-SLAM3 |
+| --- | --- | --- | --- |
+| fr1_xyz | ATE | 1.4–1.5 cm（1 段） | 1.0–1.1 cm（1 段） |
+| fr1_desk | 每段 ATE / 整條 ATE | 2.5 / 4.7 cm（1–2 段） | 1.7 cm（1 段） |
+| fr1_rpy | 每段 ATE / 整條 ATE | 3.1 / 5.3 cm（2 段） | 2.1–2.2 cm（1 段） |
+| 全部 | 每幀 p95 | 17–21 ms | 25–78 ms |
+| | 授權 | Apache-2.0 | GPLv3 |
+
+- 2026-10-27 時，MyVO 在 xyz 的 ATE 是 2.4–2.7 cm（約 ORB-SLAM3 的 2.5 倍），desk、rpy 會斷成 2–7 段。
+  主要的改善來自關鍵幀 ORB 地圖（舊地標錨定視窗 BA）與追丟後的重新定位，見下方「開發歷程」。
+- 單目模式尚未納入這些改進（xyz 4.1–5.4 cm，ORB-SLAM3 0.9 cm）。
+- 筆電在不同時段的耗時差異可達數 ms（溫度、電源），比較時都在同一時段交錯執行。
+
+## 架構
+
+### 執行緒與資料流
 
 ```
-include/myvo/camera        camera models (pinhole + Brown-Conrady / rational, Kannala-Brandt)
-include/myvo/calibration   rig.yaml, importers, mode resolution, sanity checks, board tools
-include/myvo/io            webcam, EuRoC reader, recorder
-include/myvo/frontend      grid Shi-Tomasi detection, pyramidal KLT tracker, epipolar RANSAC
-include/myvo/geometry      two-view geometry: DLT triangulation, Sampson / transfer errors, GRIC
-include/myvo/initialization  monocular initialization (E vs H by GRIC, pose hypotheses)
-include/myvo/odometry      PnP tracking, keyframes, continuous triangulation
-include/myvo/optimization  sliding-window BA (Ceres, DENSE_SCHUR) and Schur marginalization
-include/myvo/depth         depth units, own depth-to-color alignment, per-feature depth sampling
-include/myvo/evaluation    TUM trajectories, Umeyama alignment, ATE / RPE
-apps/                      myvo_calib, myvo_record, myvo_track, myvo_run, myvo_eval
-tests/                     GoogleTest unit tests
-docs/design/               clean-room design notes (written before the code)
-scripts/                   dependency setup, build, license gate
+                    每一幀（主執行緒，追蹤）
+ 影像 ─► 前端 KLT 追蹤 ─► 特徵深度取樣（RGB-D）─► PnP 求位姿 ─► 是否插入關鍵幀？
+          │ 網格 Shi-Tomasi 角點、金字塔 KLT、            │ 否：輸出位姿
+          │ 旋轉預測、前後向檢查、對極 RANSAC             │ 是：建立新地圖點，啟動兩個背景工作 ▼
+          │
+          ├────────── 背景工作 1：視窗 BA（低優先）─────────────────────────────┐
+          │   最近 10 個關鍵幀與地圖點、Ceres DENSE_SCHUR、Huber、深度殘差、     │
+          │   Schur 邊緣化先驗；加上「舊 ORB 地標」的觀測與位置先驗（錨點）       │ 下一幀開始時
+          │                                                                      │ 合併結果
+          └────────── 背景工作 2：ORB 地標地圖更新（低優先，RGB-D）─────────────┤
+              ORB 偵測（500 個、8 層、網格分布）→ 依投影與預測尺度搜尋舊地標 →   │
+              找到的舊地標交給 BA 當錨點；沒配到的關鍵點以深度建立新地標；       │
+              新地標若很少被找到就淘汰                                           ┘
+
+ 追丟 ─► RGB-D：先用 ORB 與所有地標比對 + PnP 重新定位（最多試 5 幀），成功就留在同一段
+        └► 失敗：開新段，以「段落銜接」放在最後的好位姿（間隔 ≤ 1 秒時）
 ```
 
-`myvo_core` (camera + calibration) depends only on Eigen and yaml-cpp, so it builds on
-targets without OpenCV. `myvo_vision` adds OpenCV for sensors and calibration boards.
+### 各模組
 
-## Build on Windows
+| 模組 | 內容 | 設計說明 |
+| --- | --- | --- |
+| `camera` | 針孔 + Brown-Conrady / rational、Kannala-Brandt 魚眼 | 01 |
+| `calibration` | `rig.yaml`、匯入（ROS、OpenCV）、模式判斷、合理性檢查、ChArUco 標定、深度校正檢查 | 02、10 |
+| `io` | 網路攝影機、EuRoC、TUM（彩色 + 深度）、錄影 | 03 |
+| `frontend` | 網格 Shi-Tomasi、金字塔 KLT（旋轉預測、rolling shutter 補償）、對極 RANSAC、按需偵測；關鍵幀 ORB（網格分布） | 04、09、12 |
+| `initialization` | 單目兩視圖初始化（以 GRIC 選本質矩陣或單應矩陣、多重假設） | 05 |
+| `odometry` | PnP 追蹤、試用期、關鍵幀、連續三角化、暫定點（純旋轉）、段落銜接、RGB-D 重新錨定、ORB 地標地圖、重新定位、事後修正軌跡 | 06、08、10、12 |
+| `optimization` | 滑動視窗 BA（Ceres）、逐點 Schur 邊緣化、深度殘差、地標錨點 | 07、12 |
+| `depth` | 深度單位、自有深度對齊、特徵深度取樣（邊緣一致性檢查） | 10 |
+| `evaluation` | TUM 軌跡、Umeyama 對齊、ATE / RPE、段落處理 | — |
+| `common` | 時間戳、背景執行緒優先順序 | — |
 
-Requirements: Visual Studio 2022 with the C++ workload (it ships CMake and Ninja), Git, Python 3.
+`myvo_core`（相機與校正）只依賴 Eigen 與 yaml-cpp，可在沒有 OpenCV 的平台上建置；`myvo_vision` 加入 OpenCV
+（core、imgproc、calib3d、features2d、video 等，Apache-2.0）與 Ceres（不含 SuiteSparse）。
+
+### 演算法要點
+
+**每一幀（主執行緒）**
+
+1. 前端：上一幀的特徵以金字塔 KLT 追蹤（以上一個角速度預測起點），前後向誤差 > 1 px 或對極 RANSAC 外點者
+   剔除；追蹤數量不足或每 5 幀，在空的網格補偵測 Shi-Tomasi 角點（最多 200 個）。
+2. RGB-D：每個特徵取深度（3×3 鄰域一致才採用）。
+3. PnP：已三角化的地圖點優先，SQPnP + RANSAC，再 Levenberg-Marquardt；暫定點只在三角化點不足時參與。
+4. 判斷：內點數與內點比例；新地圖先經過試用期（平均內點比例）。RGB-D 內點比例略低但深度吻合時，
+   在同一段以深度重建地圖（重新錨定），不開新段。
+5. 關鍵幀：間隔、追蹤比例下降或基線足夠時插入；新點由三角化（單目）或深度（RGB-D）建立。
+
+**背景（關鍵幀觸發）**
+
+- 視窗 BA：10 個關鍵幀，重投影（與深度）殘差、Huber 核；最舊的關鍵幀以逐點 Schur 補邊緣化成位姿先驗。
+- ORB 地標地圖（RGB-D）：地標直接由關鍵幀的 ORB 關鍵點與深度建立，與 KLT 地圖點分開。每個關鍵幀依投影與
+  預測尺度搜尋舊地標（漢明 ≤ 50、比例 0.8）；建立超過 10 個關鍵幀、已在視窗外的地標被找到時，以位置先驗
+  （α = 0.3 × 建立時的資訊矩陣）加入 BA，把視窗拉回舊地圖，抑制漂移。
+- 兩個背景工作都以較低的執行緒優先順序執行，讓追蹤優先使用 CPU。
+
+**追丟後**
+
+- RGB-D：目前幀的 ORB 與所有地標只用描述子比對，PnP RANSAC，再以深度確認；成功就在原地圖、同一段繼續。
+  失敗時接下來最多再試 5 幀（追丟常伴隨幾幀模糊），都失敗才開新段。
+- 單目：重新初始化，間隔 ≤ 1 秒時以段落銜接延續先前的座標與尺度。
+
+## 開發歷程摘要（2026-10-27 ～ 10-29）
+
+| 項目 | 結果 | 紀錄 |
+| --- | --- | --- |
+| 與 ORB-SLAM3 比較 | MyVO 約快 2 倍，但精度差 1.3–4 倍、斷段多；差距不是迴環造成（18 次都沒觸發） | `2026-10-27_vs_orbslam3.md` |
+| RGB-D 重新錨定 | desk 整條 ATE 13.6–35 → 3.0–12.7 cm，rpy 段數 6 → 3–5 | `2026-10-28_rgbd_reanchor.md` |
+| RGB-D 跳過試用期 | 段數減半但 ATE 變差，**不採用**（保留為選項） | 同上 §5 |
+| 特徵數 200 → 400 | ATE 約 −5%，p95 +5 ms，不採用 | `2026-10-28_refined_output.md` §4 |
+| 事後修正的軌跡輸出 | 只差 0–12%：差距在估計本身，不在輸出方式 | `2026-10-28_refined_output.md` |
+| BA 視窗加長一倍 | xyz ATE 約 −15% | `2026-10-28_map_reuse_step1.md` §6.2 |
+| 以描述子 / 影像塊辨認 KLT 新軌跡 | 每個關鍵幀只找回 0.5–3 點，**放棄** | 同上 |
+| 特徵可重複性 | 間隔 10 秒以上：MyVO 角點 24%、ORB 1000 個 89% 能認回（xyz） | `2026-10-28_feature_repeatability.md` |
+| ORB 地標地圖（只統計） | 離開視窗 1.5 秒以上找回的點：xyz 29、rpy 5.2、desk 2.7 / 關鍵幀 | `2026-10-28_orb_map_phase1.md` |
+| 地標錨定視窗 BA | xyz ATE 2.28 → 1.37–1.54 cm；rpy、desk 每段 ATE 約 −17% | `2026-10-28_orb_map_phase2.md` |
+| 降低延遲 | 背景低優先 + 地圖 ORB 500：rpy p95 回到關閉時的水準 | 同上 §5 |
+| 重新定位 | rpy 段數 4 → 2、desk 2 → 1；desk 整條 ATE 13.1 → 3.3–4.7 cm | `2026-10-29_relocalization.md` |
+
+所有比較都是「關閉 / 開啟交錯執行、同一時段、多次取中位數」；只跑 1–3 次時的結論，有兩次在多跑幾次後被推翻。
+
+## 授權與依據
+
+- 所有演算法依公開論文自行實作；設計說明列出參考文獻。ORB-SLAM3（GPLv3）只在獨立的環境中當作外部評測對象，
+  MyVO 不連結、不包含、不改寫它的任何程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
+- ORB 使用 OpenCV `features2d` 的實作（Apache-2.0）；特徵分布、投影搜尋、地標管理、重新定位皆自行實作。
+- `scripts/check_licenses.py` 檢查相依套件不得為 GPL / LGPL / AGPL，並檢查原始碼中疑似複製的文字；
+  `setup_deps.ps1` 每次安裝後都會執行。新增相依套件時也要在 `THIRD_PARTY_NOTICES.md` 加上一列。
+
+## 建置（Windows）
+
+需求：Visual Studio 2022（含 C++ 工作負載，內附 CMake 與 Ninja）、Git、Python 3。
 
 ```powershell
-.\scripts\setup_deps.ps1      # clones vcpkg to D:\vcpkg, builds dependencies, checks licenses
-.\scripts\build.ps1           # configure + build + run unit tests
+.\scripts\setup_deps.ps1      # 將 vcpkg clone 到 D:\vcpkg、建置相依套件、檢查授權
+.\scripts\build.ps1           # 設定 + 建置 + 執行單元測試
 ```
 
-Binaries end up in `build/windows-msvc/`.
+執行檔在 `build/windows-msvc/`。
 
-## Calibrating a webcam
+## 目錄
+
+```
+include/myvo/camera          相機模型
+include/myvo/calibration     rig.yaml、匯入、模式判斷、檢查、標定板工具、深度校正檢查
+include/myvo/io              網路攝影機、EuRoC、TUM、錄影
+include/myvo/frontend        網格角點、KLT 追蹤、對極 RANSAC、關鍵幀 ORB
+include/myvo/geometry        兩視圖幾何、旋轉工具
+include/myvo/initialization  單目初始化
+include/myvo/odometry        追蹤、關鍵幀、地圖、ORB 地標、重新定位
+include/myvo/optimization    滑動視窗 BA 與邊緣化
+include/myvo/depth           深度處理與對齊
+include/myvo/evaluation      軌跡讀寫、對齊、ATE / RPE
+include/myvo/common          時間、執行緒優先順序
+apps/                        myvo_calib、myvo_record、myvo_track、myvo_run、myvo_eval、myvo_features
+config/                      前端、初始化、里程計參數與相機設定範例
+tests/                       單元測試
+docs/design/                 設計說明
+docs/validation/             驗證紀錄
+scripts/                     相依套件、建置、授權檢查、評估腳本
+```
+
+## 使用方式
+
+### 校正網路攝影機
 
 ```powershell
-# 1. Board: writes config/board_charuco.yaml if missing and renders a printable PNG
+# 1. 標定板：若 config/board_charuco.yaml 不存在就建立，並輸出可列印的 PNG
 myvo_calib board --board config/board_charuco.yaml -o board.png
 
-# 2a. Calibrate with MyVO (live; SPACE/auto capture, C to finish)
+# 2a. 以 MyVO 標定（即時；SPACE / 自動擷取，C 結束）
 myvo_calib calibrate --board config/board_charuco.yaml --camera 0 -o rig.yaml --ros-out ost.yaml
 
-# 2b. ...or import an existing ROS camera_calibration result
+# 2b. 或匯入既有的 ROS camera_calibration 結果
 myvo_calib import ost.yaml -o rig.yaml
 
-# 3. Check the result on new views
+# 3. 在新的視角上驗證
 myvo_calib validate --rig rig.yaml --board config/board_charuco.yaml --camera 0
 
-# 4. See what a mode will use
+# 4. 查看某個模式會使用的設定
 myvo_calib report --rig rig.yaml --mode mono --width 640 --height 480
 ```
 
-Keep autofocus off and use the same resolution for calibration and runtime.
+標定與執行時請關閉自動對焦，並使用相同的解析度。
 
-## Recording
+### 錄影
 
 ```powershell
-myvo_record --camera 0 -o recordings/desk_01    # R to start/stop, Q to quit
+myvo_record --camera 0 -o recordings/desk_01    # R 開始 / 停止，Q 離開
 ```
 
-Recordings use the EuRoC folder layout, so they replay with the same reader as the
-public datasets.
+錄影使用 EuRoC 的資料夾格式，可用與公開資料集相同的讀取器重播。
 
-## Feature tracking
+### 特徵追蹤與單目初始化
 
 ```powershell
-# Live, with calibration (essential-matrix RANSAC). Q quit, SPACE pause, G grid.
+# 即時（有校正時用本質矩陣 RANSAC）。Q 離開、SPACE 暫停、G 顯示網格
 myvo_track --camera 0 --rig rig.yaml
 
-# Recorded sequence or EuRoC dataset, no window, summary + per-frame CSV
+# 錄影或 EuRoC 資料集，不開視窗，輸出摘要與每幀 CSV
 myvo_track --euroc recordings/desk_01 --rig rig.yaml --headless --csv track_stats.csv
-```
 
-Parameters live in `config/frontend.yaml` (`--config`). Without `--rig` the tool still
-runs, using the fundamental matrix in pixels for outlier rejection.
-
-## Monocular initialization
-
-```powershell
-# Move the camera sideways (rotation alone cannot create depth). R restarts.
+# 單目初始化：側向移動相機（純旋轉無法產生深度），R 重來；輸出地圖點與兩個相機中心的 PLY
 myvo_track --camera 0 --rig rig.yaml --init --ply initial_map.ply
 ```
 
-Each attempt prints the chosen model (essential / homography), GRIC scores, parallax and
-the failure reason if any. The PLY file (landmarks plus both camera centers) opens in
-MeshLab or CloudCompare.
-
-## Visual odometry
+### 視覺里程計
 
 ```powershell
-# Live: left the image (green = landmarks used by the pose), right a top view of the path.
+# 即時：左側影像（綠色 = 參與位姿的地圖點），右側路徑俯視圖
 myvo_run --camera 0 --rig rig.yaml --trajectory trajectory.txt
 
-# Dataset, then accuracy against ground truth (each segment aligned with Sim(3))
-myvo_run --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --headless --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <TUM sequence dir>/groundtruth.txt
+# 單目資料集，與真值比較（每段以 Sim(3) 對齊）
+myvo_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --trajectory traj.txt
+myvo_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt
+
+# RGB-D（公尺尺度；預設啟用 ORB 地標地圖與重新定位）
+myvo_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
+myvo_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt --se3 --merge-segments
 ```
 
-Parameters: `config/frontend.yaml`, `config/initializer.yaml`, `config/odometry.yaml`.
-A monocular trajectory has no metric scale. After tracking is lost the odometry
-re-initializes and starts a new segment; if the loss lasted under a second, the new
-segment continues in the previous one's frame and scale (`--merge-segments` in
-myvo_eval evaluates such a trajectory with a single alignment).
+常用的輸出選項：
 
-## RGB-D
+| 選項 | 內容 |
+| --- | --- |
+| `--trajectory FILE` | 每幀當下的位姿（TUM 格式，`# segment N` 分段） |
+| `--refined-trajectory FILE` | 同樣的幀，改以參考關鍵幀的最終位姿重新組合（與離線系統的輸出方式相同） |
+| `--csv FILE` | 每幀分項耗時（前端各步驟、深度、PnP、關鍵幀、BA 合併） |
+| `--reuse-log FILE` | 關鍵幀的地標配對（含已知正確的對照組），用於離線檢查 |
+
+參數檔：`config/frontend.yaml`、`config/initializer.yaml`、`config/odometry.yaml`（`--config`、`--init-config`、
+`--odometry-config`）。`odometry.yaml` 中與地圖相關的主要參數：
+
+| 參數 | 預設 | 說明 |
+| --- | --- | --- |
+| `reuse_mode` | `anchor` | `off` / `rgbd`（只統計）/ `anchor`（地標錨定視窗 BA），只在 RGB-D 作用 |
+| `reuse_prior_weight` | 0.3 | 地標位置先驗的權重；負值表示固定不動 |
+| `orb_features` | 500 | 每個關鍵幀的 ORB 數量 |
+| `relocalize` / `relocalize_max_frames` | true / 5 | 追丟後重新定位、最多嘗試的幀數 |
+| `background_low_priority` | true | 背景 BA 與地標更新以較低優先順序執行 |
+| `synchronous_ba` + `ba_num_threads: 1` | false / 2 | 兩者一起設定時結果可逐位元重現（測試、比較用） |
+
+單目軌跡沒有公尺尺度。追丟後會重新初始化並開新段；間隔在 1 秒內時，新段延續前一段的座標與尺度
+（`myvo_eval --merge-segments` 以單一對齊評估整條軌跡）。
+
+### RGB-D 深度校正
 
 ```powershell
-# Metric trajectory from color + depth (TUM sequences carry depth.txt)
-myvo_run --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --mode rgbd --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <TUM sequence dir>/groundtruth.txt --se3
-
-# Depth calibration checks
-myvo_calib validate-rgbd --rig rig.yaml --board board.yaml --tum <sequence with a board>
-myvo_run --tum <TUM sequence dir> --rig rig.yaml --depth-check   # monocular, no board needed
+myvo_calib validate-rgbd --rig rig.yaml --board board.yaml --tum <含標定板的序列>
+myvo_run --tum <TUM 序列資料夾> --rig rig.yaml --depth-check   # 單目，不需要標定板
 ```
 
-The rig's `depth` section gives the scale, range and noise model; a depth camera that
-is not aligned to the color camera is aligned by MyVO from `cameras.<depth camera>` and
-`depth.T_color_depth`.
+rig 的 `depth` 區段提供深度比例、範圍與雜訊模型；深度相機未對齊彩色相機時，MyVO 依 `cameras.<深度相機>` 與
+`depth.T_color_depth` 自行對齊。
 
-## Validation on public data
+### 評測工具
 
 ```powershell
-myvo_track --tum <TUM sequence dir> --rig config/rig_tum_fr1.yaml --headless --init --init-repeat --init-log init.csv
-python scripts/eval_init_tum.py init.csv <TUM sequence dir>/groundtruth.txt
+# 單目初始化在 TUM 上的統計
+myvo_track --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --init --init-repeat --init-log init.csv
+python scripts/eval_init_tum.py init.csv <TUM 序列資料夾>/groundtruth.txt
+
+# 特徵在 N 秒後能否只靠描述子認回並解出位姿（MyVO 角點 vs ORB）
+myvo_features --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --groundtruth <TUM 序列資料夾>/groundtruth.txt --methods grid,orb
 ```
 
-Results and the parameter study are in `docs/validation/`. Datasets are kept outside the
-repository and are not redistributed.
+資料集放在專案之外，不再散布。
 
-## License gate
+## 尚未完成
 
-`scripts/check_licenses.py` fails on any GPL / LGPL / AGPL dependency and on source
-text that suggests copied code. `setup_deps.ps1` runs it after every install. Adding
-a dependency also means adding a row to `THIRD_PARTY_NOTICES.md`.
+- 單目模式尚未使用 ORB 地圖與重新定位（與 ORB-SLAM3 的差距約 3–5 倍）。
+- rpy 每次仍有一次無法以重新定位接回（2 段）；desk 的整條 ATE 仍受斷段影響。
+- 依空間的地圖保留與迴環閉合（長序列才需要），以及 IMU。
+- 深度對齊與標定板深度檢查尚未在實體感測器上驗證。
