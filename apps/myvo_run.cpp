@@ -243,7 +243,8 @@ int main(int argc, char** argv) {
 
     const bool headless = args.has("headless");
     const int max_frames = args.getInt("max-frames", 0);
-    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, reanchored = 0, initialized = 0;
+    int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, reanchored = 0, relocalized = 0;
+    int initialized = 0;
     int provisional = 0, upgraded = 0;
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
@@ -274,6 +275,7 @@ int main(int argc, char** argv) {
         if (result.event == OdometryEvent::InitializationRejected) ++rejected;
         if (result.event == OdometryEvent::TrackingLost) ++lost;
         if (result.event == OdometryEvent::Reanchored) ++reanchored;
+        if (result.event == OdometryEvent::Relocalized) ++relocalized;
         if (result.event != OdometryEvent::None) {
           std::cout << "[vo] frame " << frames - 1 << ": " << toString(result.event);
           if (result.event == OdometryEvent::Initialized) {
@@ -400,7 +402,7 @@ int main(int argc, char** argv) {
     std::cout << std::fixed << std::setprecision(1) << "\nframes                 " << frames << "\n"
               << "frames with a pose     " << posed << " (" << 100.0 * posed / frames << "%)\n"
               << "initializations        " << initialized << " (rejected in probation " << rejected
-              << ", tracking lost " << lost << ", re-anchored " << reanchored << ")\n"
+              << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";

@@ -85,6 +85,15 @@ struct OdometryConfig {
   double reuse_prior_weight = 0.3;
   // anchor: only landmarks created at least this many keyframes earlier, i.e. outside the window.
   int reuse_anchor_min_age = 10;
+  // RGB-D with map reuse: after a loss, the next initialization first tries to find the
+  // camera among the landmarks (descriptor matching + PnP, at least relocalize_min_inliers
+  // inliers); if it succeeds, the map restarts there in the same segment
+  // (docs/design/12_orb_keyframe_map.md §4).
+  bool relocalize = true;
+  int relocalize_min_inliers = 30;
+  // Frames to keep trying (without a pose) before starting a new segment: a loss usually
+  // comes with motion blur, which often lasts a few frames.
+  int relocalize_max_frames = 5;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
   // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
@@ -107,6 +116,7 @@ enum class OdometryEvent {
   InitializationRejected,  // the map failed its probation
   TrackingLost,
   Reanchored,  // RGB-D: the map was rebuilt from this frame's depths, same segment
+  Relocalized,  // RGB-D: after a loss, found again among the landmarks; same segment
 };
 const char* toString(OdometryEvent event);
 
@@ -246,6 +256,9 @@ class MonocularOdometry {
 
   void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
   void startFromDepth(const TrackedFrame& frame, OdometryResult* result);
+  // The camera among the landmarks (after a loss); false when it cannot be found reliably.
+  bool relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
+                  OdometryResult* result);
   // Replaces the window and map with one keyframe at `pose` whose points come from the
   // frame's depths; tracks in `exclude` are left out of both.
   void seedFromDepth(const TrackedFrame& frame, const Pose& pose, const std::unordered_set<int64_t>& exclude = {});
@@ -346,6 +359,9 @@ class MonocularOdometry {
   double probation_ratio_sum_ = 0.0;
   int tracked_at_last_keyframe_ = 0;
   int segment_ = 0;
+  // A loss whose new segment waits for the relocalization attempt.
+  bool segment_pending_ = false;
+  int relocalize_attempts_ = 0;
   WindowOptimizer optimizer_;  // owned by the BA job while one is running
   std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
   std::future<BaJobResult> ba_job_;

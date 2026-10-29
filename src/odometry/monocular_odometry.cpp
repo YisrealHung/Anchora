@@ -6,11 +6,13 @@
 #include "myvo/geometry/rotation.hpp"
 
 #include <opencv2/calib3d.hpp>
+#include <opencv2/features2d.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -101,6 +103,9 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"reuse_new_landmarks", [&](const YAML::Node& n) { c.reuse_new_landmarks = n.as<int>(); }},
       {"reuse_prior_weight", [&](const YAML::Node& n) { c.reuse_prior_weight = n.as<double>(); }},
       {"reuse_anchor_min_age", [&](const YAML::Node& n) { c.reuse_anchor_min_age = n.as<int>(); }},
+      {"relocalize", [&](const YAML::Node& n) { c.relocalize = n.as<bool>(); }},
+      {"relocalize_min_inliers", [&](const YAML::Node& n) { c.relocalize_min_inliers = n.as<int>(); }},
+      {"relocalize_max_frames", [&](const YAML::Node& n) { c.relocalize_max_frames = n.as<int>(); }},
   };
   YAML::Node root;
   try {
@@ -138,6 +143,7 @@ const char* toString(OdometryEvent event) {
     case OdometryEvent::InitializationRejected: return "initialization rejected";
     case OdometryEvent::TrackingLost: return "tracking lost";
     case OdometryEvent::Reanchored: return "re-anchored";
+    case OdometryEvent::Relocalized: return "relocalized";
   }
   return "?";
 }
@@ -192,7 +198,13 @@ void MonocularOdometry::restart(bool keep_continuity) {
   dropMap();
   initializer_.reset();
   state_ = OdometryState::Initializing;
-  ++segment_;
+  // With landmarks to relocalize against, the next segment waits for that attempt.
+  if (keep_continuity && reuseEnabled() && config_.relocalize) {
+    segment_pending_ = true;
+    relocalize_attempts_ = 0;
+  } else {
+    ++segment_;
+  }
   if (!keep_continuity) has_last_good_ = false;
 }
 
@@ -247,6 +259,10 @@ void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pos
 }
 
 void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult* result) {
+  if (segment_pending_) {
+    ++segment_;
+    segment_pending_ = false;
+  }
   seedFromDepth(frame, Pose{});
   chain(1.0, result);  // already metric
   // Inactive points are only comparable within one frame of reference.
@@ -412,8 +428,25 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     int with_depth = 0;
     for (const auto& f : frame.features) with_depth += (f.has_normalized && f.depth_m > 0.0f) ? 1 : 0;
     if (with_depth >= init_min_features_) {
-      startFromDepth(frame, &result);
-      result.event = OdometryEvent::Initialized;
+      Pose found;
+      int inliers = 0, matches = 0;
+      const bool relocalized = segment_pending_ && relocalize(frame, &found, &inliers, &matches, &result);
+      result.pnp_inliers = inliers;
+      result.pnp_correspondences = matches;
+      if (!relocalized && segment_pending_ && ++relocalize_attempts_ < config_.relocalize_max_frames) {
+        return finish();  // try again on the next frame (the blur may be over)
+      }
+      if (relocalized) {
+        // Back on the old map: start there, in the same segment.
+        segment_pending_ = false;
+        seedFromDepth(frame, found);
+        updateLandmarks(frame, keyframes_.back(), &result);
+        state_ = config_.rgbd_probation ? OdometryState::Probation : OdometryState::Tracking;
+        result.event = OdometryEvent::Relocalized;
+      } else {
+        startFromDepth(frame, &result);
+        result.event = OdometryEvent::Initialized;
+      }
       result.has_pose = true;
       result.cam_from_world = keyframes_.front().cam_from_world;
     }
@@ -1101,6 +1134,81 @@ void MonocularOdometry::addControls(const Keyframe& kf, OdometryResult* result) 
     result->reuse_matches.push_back(control);
     ++controls;
   }
+}
+
+bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
+                                   OdometryResult* result) {
+  pollLandmarks(result, true);  // the landmarks belong to a running update until it is collected
+  if (!reuseEnabled() || inactive_.size() < static_cast<size_t>(config_.relocalize_min_inliers)) return false;
+  const KeyframeOrb orb = detectKeyframeOrb(frame.gray, frame.depth_m);
+  if (orb.keypoints.size() < static_cast<size_t>(config_.relocalize_min_inliers)) return false;
+
+  // Descriptor matching against every landmark, without a pose prior: the motion during the
+  // gap is unknown and may be large (a fast turn is the usual reason for the loss).
+  std::vector<int64_t> ids;
+  cv::Mat landmarks(static_cast<int>(inactive_.size()), 32, CV_8U);
+  for (const auto& [id, point] : inactive_) {
+    std::memcpy(landmarks.ptr<uint8_t>(static_cast<int>(ids.size())), point.descriptor.data(), 32);
+    ids.push_back(id);
+  }
+  std::vector<size_t> rows;
+  cv::Mat keypoints;
+  for (size_t k = 0; k < orb.keypoints.size(); ++k) {
+    if (!orb.valid[k]) continue;
+    keypoints.push_back(cv::Mat(1, 32, CV_8U, const_cast<uint8_t*>(orb.keypoints[k].descriptor.data())));
+    rows.push_back(k);
+  }
+  if (keypoints.rows < config_.relocalize_min_inliers) return false;
+  const cv::BFMatcher matcher(cv::NORM_HAMMING);
+  std::vector<std::vector<cv::DMatch>> forward;
+  std::vector<cv::DMatch> backward;
+  matcher.knnMatch(keypoints, landmarks, forward, 2);
+  matcher.match(landmarks, keypoints, backward);
+  std::vector<cv::Point3d> object;
+  std::vector<cv::Point2d> image;
+  std::vector<double> depth;
+  std::vector<Eigen::Vector3d> positions;
+  for (const auto& k : forward) {
+    if (k.empty() || k[0].distance > 64) continue;
+    if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
+    if (backward[static_cast<size_t>(k[0].trainIdx)].trainIdx != k[0].queryIdx) continue;
+    const Eigen::Vector3d& X = inactive_.at(ids[static_cast<size_t>(k[0].trainIdx)]).position;
+    const size_t kp = rows[static_cast<size_t>(k[0].queryIdx)];
+    object.emplace_back(X.x(), X.y(), X.z());
+    image.emplace_back(orb.normalized[kp].x(), orb.normalized[kp].y());
+    depth.push_back(orb.depth[kp]);
+    positions.push_back(X);
+  }
+  *matches = static_cast<int>(object.size());
+  if (static_cast<int>(object.size()) < config_.relocalize_min_inliers) return false;
+
+  cv::Mat rvec, tvec;
+  std::vector<int> found;
+  if (!cv::solvePnPRansac(object, image, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec, false, 300,
+                          static_cast<float>(3.0 / focal_px_), 0.999, found, cv::SOLVEPNP_SQPNP) ||
+      static_cast<int>(found.size()) < config_.relocalize_min_inliers) {
+    *inliers = static_cast<int>(found.size());
+    return false;
+  }
+  cv::Mat R;
+  cv::Rodrigues(rvec, R);
+  Pose pose;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) pose.R(r, c) = R.at<double>(r, c);
+    pose.t[r] = tvec.at<double>(r);
+  }
+  // The depths check the pose independently of the descriptors (as for re-anchoring).
+  int with_depth = 0, agreeing = 0;
+  for (int i : found) {
+    const double measured = depth[static_cast<size_t>(i)];
+    if (measured <= 0.0) continue;
+    ++with_depth;
+    if (depthAgrees(pose.apply(positions[static_cast<size_t>(i)]).z(), measured)) ++agreeing;
+  }
+  if (with_depth < config_.relocalize_min_inliers / 2 || agreeing < 0.6 * with_depth) return false;
+  *cam_from_world = pose;
+  *inliers = static_cast<int>(found.size());
+  return true;
 }
 
 void MonocularOdometry::retireKeyframe(const Keyframe& kf) { retired_keyframes_[kf.index] = kf.cam_from_world; }

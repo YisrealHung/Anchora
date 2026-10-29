@@ -592,6 +592,55 @@ TEST(MonocularOdometry, MapReuseAnchorsTheWindowWithoutHurtingIt) {
   EXPECT_LT(a.ate_rmse_m, 1.2 * r.ate_rmse_m + 1e-4);
 }
 
+struct GapRun {
+  int lost = 0, relocalized = 0, last_segment = 0;
+  TrajectorySegment estimate, truth;
+};
+
+// The out-and-back run with frames 100-104 blank (the front end lost everything) while the
+// camera keeps moving, about 8 cm.
+GapRun runWithGap(const OdometryConfig& config) {
+  TexturedWall wall(51);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  GapRun run;
+  for (int i = 0; i < 200; ++i) {
+    const StampedPose pose = outAndBack(i);
+    TrackedFrame f = wall.frame(pose);
+    if (i >= 100 && i < 105) f.features.clear();
+    const OdometryResult r = odometry.process(f);
+    if (r.event == OdometryEvent::TrackingLost) ++run.lost;
+    if (r.event == OdometryEvent::Relocalized) ++run.relocalized;
+    run.last_segment = r.segment;
+    if (r.has_pose) {
+      run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      run.truth.push_back(pose);
+    }
+  }
+  return run;
+}
+
+TEST(MonocularOdometry, RelocalizesAfterAGapInsteadOfStartingASegment) {
+  const GapRun found = runWithGap(synchronous());
+  OdometryConfig chained_config = synchronous();
+  chained_config.relocalize = false;
+  const GapRun chained = runWithGap(chained_config);
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation a = evaluateSegment(found.estimate, found.truth, rigid);
+  const SegmentEvaluation b = evaluateSegment(chained.estimate, chained.truth, rigid);
+  std::printf("[ odometry ] after an 8 cm gap: relocalized %d, segment %d, one-alignment ATE %.4f m; "
+              "chained instead: segment %d, ATE %.4f m\n",
+              found.relocalized, found.last_segment, a.ate_rmse_m, chained.last_segment, b.ate_rmse_m);
+  EXPECT_EQ(found.lost, 1);
+  EXPECT_EQ(found.relocalized, 1);
+  EXPECT_EQ(found.last_segment, 0);
+  EXPECT_EQ(chained.last_segment, 1);
+  EXPECT_LT(a.ate_rmse_m, 0.5 * b.ate_rmse_m);  // the gap's motion is recovered, not assumed zero
+}
+
 TEST(MonocularOdometry, MapReuseKeepsTheLandmarksWithinTheLimit) {
   OdometryConfig config = synchronous();
   config.reuse_max_points = 100;
