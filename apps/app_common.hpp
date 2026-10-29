@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 // Helpers shared by the command line tools: argument parsing, image listing, live
 // capture gating and on-screen drawing.
 #pragma once
 
-#include "myvo/calibration/board.hpp"
+#include "anchora/calibration/board.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace myvo::app {
+namespace anchora::app {
 
 // "--name value", "--flag" and "-o value" (alias of --out); other tokens are positional.
 class Args {
@@ -152,4 +152,4 @@ inline cv::Mat toBgr(const cv::Mat& image) {
   return bgr;
 }
 
-}  // namespace myvo::app
+}  // namespace anchora::app

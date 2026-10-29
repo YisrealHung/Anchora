@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/geometry/rotation.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/geometry/rotation.hpp"
 
 #include <Eigen/Geometry>
 
-namespace myvo {
+namespace anchora {
 
 Eigen::Matrix3d expSO3(const Eigen::Vector3d& w) {
   const double angle = w.norm();
@@ -30,4 +30,4 @@ Eigen::Vector3d rollingShutterCorrect(const Eigen::Vector3d& bearing, double row
   return expSO3(omega * t) * bearing;
 }
 
-}  // namespace myvo
+}  // namespace anchora

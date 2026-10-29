@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/camera/pinhole_distortion.hpp"
-#include "myvo/evaluation/trajectory.hpp"
-#include "myvo/odometry/monocular_odometry.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/camera/pinhole_distortion.hpp"
+#include "anchora/evaluation/trajectory.hpp"
+#include "anchora/odometry/monocular_odometry.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
@@ -15,7 +15,7 @@
 #include <random>
 #include <string>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 constexpr double kFocal = 500.0;
@@ -726,4 +726,4 @@ TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

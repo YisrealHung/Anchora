@@ -1,16 +1,16 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/board.hpp"
-#include "myvo/calibration/calibrator.hpp"
-#include "myvo/calibration/validator.hpp"
-#include "myvo/camera/kannala_brandt.hpp"
-#include "myvo/camera/pinhole_distortion.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/board.hpp"
+#include "anchora/calibration/calibrator.hpp"
+#include "anchora/calibration/validator.hpp"
+#include "anchora/camera/kannala_brandt.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
 #include <cmath>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 // Board views rendered analytically with a known camera: varied tilt, distance and
@@ -128,4 +128,4 @@ TEST(BoardDetector, FindsRenderedChessboard) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

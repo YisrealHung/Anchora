@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare monocular initializations against TUM RGB-D ground truth.
 
-Input: the CSV written by `myvo_track --init-log` and the sequence's groundtruth.txt.
+Input: the CSV written by `anchora_track --init-log` and the sequence's groundtruth.txt.
 For every initialization the relative motion between its reference and current frame
 is taken from the ground truth and compared with the estimate:
 

@@ -1,14 +1,14 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/rig_io.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/rig_io.hpp"
 
-#include "myvo/calibration/importers.hpp"
+#include "anchora/calibration/importers.hpp"
 #include "yaml_helpers.hpp"
 
 #include <yaml-cpp/yaml.h>
 
 #include <fstream>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -113,7 +113,7 @@ Rig loadRig(const std::string& path) { return parseRig(readTextFile(path)); }
 std::string emitRig(const Rig& rig) {
   YAML::Emitter out;
   out.SetDoublePrecision(15);
-  out << YAML::Comment("MyVO rig calibration, see docs/design/02_calibration.md");
+  out << YAML::Comment("Anchora rig calibration, see docs/design/02_calibration.md");
   out << YAML::BeginMap;
   out << YAML::Key << "version" << YAML::Value << rig.version;
   out << YAML::Key << "rig_name" << YAML::Value << rig.name;
@@ -175,4 +175,4 @@ void saveRig(const Rig& rig, const std::string& path) {
   file << emitRig(rig);
 }
 
-}  // namespace myvo
+}  // namespace anchora

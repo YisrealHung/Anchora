@@ -1,14 +1,14 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/sanity.hpp"
-#include "myvo/camera/camera_model.hpp"
-#include "myvo/camera/kannala_brandt.hpp"
-#include "myvo/camera/pinhole_distortion.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/sanity.hpp"
+#include "anchora/camera/camera_model.hpp"
+#include "anchora/camera/kannala_brandt.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 const Eigen::Vector4d kK(600.0, 605.0, 322.0, 238.0);
@@ -115,4 +115,4 @@ TEST(CameraModel, UnprojectNormalized) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

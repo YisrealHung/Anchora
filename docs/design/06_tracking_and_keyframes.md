@@ -91,7 +91,7 @@ Initializing ──初始化成功──▶ Probation ──連續 N 幀通過�
 
 - 輸出：TUM 格式 `timestamp tx ty tz qx qy qz qw`（world_from_cam），每段之間以
   `# segment N` 註解分隔。
-- 評估工具 `myvo_eval`（自行實作，取代 GPL 的 evo）：
+- 評估工具 `anchora_eval`（自行實作，取代 GPL 的 evo）：
   - 依時間戳把估計與真值配對（最近鄰，`max_dt` 以內）；
   - 每段以 Umeyama 法求 Sim(3)（單目）或 SE(3) 對齊；
   - ATE：對齊後位置誤差的 RMSE / 平均 / 中位數 / 最大值；
@@ -104,7 +104,7 @@ Initializing ──初始化成功──▶ Probation ──連續 N 幀通過�
   < 軌跡長度的 2%；關鍵幀持續插入，地圖點數維持在門檻之上。
 - 錯誤地圖注入：試用期內 PnP 內點比例不足時會丟棄地圖並重新初始化。
 - Umeyama 對齊：已知相似變換精確還原。
-- TUM freiburg1_xyz：`myvo_run` 輸出軌跡，`myvo_eval` 計算 ATE、RPE 與覆蓋率。
+- TUM freiburg1_xyz：`anchora_run` 輸出軌跡，`anchora_eval` 計算 ATE、RPE 與覆蓋率。
 
 ## 參考文獻
 

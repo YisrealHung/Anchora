@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/odometry/monocular_odometry.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/odometry/monocular_odometry.hpp"
 
-#include "myvo/calibration/importers.hpp"
-#include "myvo/common/thread_priority.hpp"
-#include "myvo/geometry/rotation.hpp"
+#include "anchora/calibration/importers.hpp"
+#include "anchora/common/thread_priority.hpp"
+#include "anchora/geometry/rotation.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -958,7 +958,7 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   reuse_counts_.created += created;
 
   // A new landmark that is rarely found where it should be seen is not a repeatable feature
-  // (Mur-Artal et al. 2015, recent map point culling). The test applies only while it is
+  // (docs/design/12_orb_keyframe_map.md §2 and its references). The test applies only while it is
   // new: an established landmark is kept through the keyframes that cannot see it well
   // (blur, a fast turn), which is when it matters that it is still there afterwards.
   constexpr int64_t kProbationKeyframes = 5;
@@ -1238,4 +1238,4 @@ bool MonocularOdometry::refinedPose(int64_t reference_keyframe, const Pose& cam_
   return true;
 }
 
-}  // namespace myvo
+}  // namespace anchora

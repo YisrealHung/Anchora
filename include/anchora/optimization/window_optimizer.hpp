@@ -1,0 +1,89 @@
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+// Sliding-window bundle adjustment with Schur-complement marginalization.
+// See docs/design/07_sliding_window_ba.md.
+#pragma once
+
+#include "anchora/odometry/map.hpp"
+
+#include <Eigen/Core>
+
+#include <cstdint>
+#include <deque>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace anchora {
+
+struct BaConfig {
+  bool enable_ba = true;
+  double huber_px = 2.0;
+  int max_iterations = 10;
+  double outlier_px = 4.0;
+  bool enable_marginalization = true;
+  // Ceres threads; the optimization runs beside the tracking thread, so it competes with it.
+  int num_threads = 2;
+  // RGB-D: depth residuals (z_pred - z_meas) / sigma(z_meas), sigma(z) = a + b z^2.
+  bool use_depth = false;
+  double depth_noise_a = 0.0015;
+  double depth_noise_b = 0.0019;
+};
+
+// Gaussian prior on keyframe poses left by marginalization:
+// cost = 1/2 || J (x - x0) + r0 ||^2, x = [omega, t] (cam_from_world) per keyframe.
+struct MarginalizationPrior {
+  std::vector<int64_t> keyframes;  // keyframe indices, 6 columns each in this order
+  Eigen::VectorXd x0;
+  Eigen::MatrixXd J;
+  Eigen::VectorXd r0;
+  bool empty() const { return keyframes.empty(); }
+};
+
+struct BaStats {
+  int keyframes = 0;
+  int variable_points = 0;
+  int residuals = 0;
+  int iterations = 0;
+  double initial_cost = 0.0;
+  double final_cost = 0.0;
+  int removed_observations = 0;
+  int landmark_residuals = 0;  // of `residuals`, from landmark observations
+  double ms = 0.0;
+};
+
+// 6-vector [angle-axis, translation] <-> Pose.
+Eigen::Matrix<double, 6, 1> poseToVector(const Pose& pose);
+Pose vectorToPose(const Eigen::Matrix<double, 6, 1>& v);
+
+class WindowOptimizer {
+ public:
+  WindowOptimizer(const BaConfig& config, double focal_px);
+
+  // Jointly refines the window's keyframe poses and points. Keyframes in `fixed` stay
+  // constant (gauge before the first marginalization). Observations whose error after
+  // the optimization exceeds outlier_px are removed from their keyframe.
+  // `anchors`: ORB landmarks observed in the keyframes' landmark_observations; each is a
+  // variable with its prior (or fixed), not written back.
+  BaStats optimize(std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
+                   const std::unordered_set<int64_t>& fixed,
+                   const std::unordered_map<int64_t, LandmarkAnchor>* anchors = nullptr);
+
+  // Folds the oldest keyframe (and the points it hosts) into the prior. Call before
+  // removing keyframes.front(). The used observations of the hosted points are retired
+  // (MapPoint::marginalized_until); newer observations keep the points variable.
+  void marginalizeOldest(const std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
+                         const std::unordered_set<int64_t>& fixed);
+
+  void reset() { prior_ = MarginalizationPrior{}; }
+  void setConfig(const BaConfig& config) { config_ = config; }
+  const MarginalizationPrior& prior() const { return prior_; }
+
+ private:
+  double depthSigma(double z) const { return config_.depth_noise_a + config_.depth_noise_b * z * z; }
+
+  BaConfig config_;
+  double focal_px_;
+  MarginalizationPrior prior_;
+};
+
+}  // namespace anchora

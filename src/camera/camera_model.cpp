@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/camera/camera_model.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/camera/camera_model.hpp"
 
-#include "myvo/camera/kannala_brandt.hpp"
-#include "myvo/camera/pinhole_distortion.hpp"
+#include "anchora/camera/kannala_brandt.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
 
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 std::unique_ptr<CameraModel> CameraModel::scaled(int new_width, int new_height) const {
   if (new_width <= 0 || new_height <= 0) {
@@ -60,4 +60,4 @@ std::unique_ptr<CameraModel> makeCameraModel(const std::string& type, int width,
                               "' (expected pinhole_radtan, pinhole_rational or kannala_brandt4)");
 }
 
-}  // namespace myvo
+}  // namespace anchora

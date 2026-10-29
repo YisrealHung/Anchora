@@ -1,7 +1,7 @@
 # 驗證紀錄：關鍵幀 ORB 地圖 第 1 階段（只統計）
 
 日期：2026-10-28　設計：`docs/design/12_orb_keyframe_map.md`　相機設定 `config/rig_tum_fr1.yaml`。
-設定：`odometry.yaml` 加上 `reuse_mode: rgbd`（預設 off），`myvo_run --mode rgbd --reuse-log FILE`，
+設定：`odometry.yaml` 加上 `reuse_mode: rgbd`（預設 off），`anchora_run --mode rgbd --reuse-log FILE`，
 各序列 2 次。對照組與真值檢查的方法同 `2026-10-28_map_reuse_step1.md` §3。
 
 ## 1. 實作過程中的修改
@@ -62,7 +62,7 @@
 ### 2.4 成本：目前太慢
 
 每個關鍵幀的 ORB 地圖處理平均 16.6–19.2 ms（最大 23–61 ms），每幀 p95 從約 16–17 ms 升到 28–38 ms，
-超過 20 ms 預算。其中 ORB 偵測與描述子約 7–9 ms（`myvo_features` 量得 1000 個約 7 ms），其餘是搜尋、
+超過 20 ms 預算。其中 ORB 偵測與描述子約 7–9 ms（`anchora_features` 量得 1000 個約 7 ms），其餘是搜尋、
 建立與淘汰，尚未細分。第 1 階段只統計，可以接受；第 2 階段之前必須把整個地圖更新移到背景執行緒
 （它只需要關鍵幀的影像、深度與位姿），主執行緒只在下一個關鍵幀取用結果。
 
@@ -97,6 +97,6 @@
 ## 5. 重現
 
 ```powershell
-myvo_run --tum <seq> --rig myvo\config\rig_tum_fr1.yaml --mode rgbd --headless `
+anchora_run --tum <seq> --rig anchora\config\rig_tum_fr1.yaml --mode rgbd --headless `
          --odometry-config <odometry.yaml + reuse_mode: rgbd> --reuse-log reuse.csv
 ```

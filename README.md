@@ -1,4 +1,6 @@
-# MyVO
+# Anchora
+
+（2026-10-29 前名為 MyVO。名稱取自 anchor：舊地圖的地標「錨定」目前的估計，是精度提升的關鍵。）
 
 以 Apache-2.0 授權、只依公開論文自行實作（不使用任何 GPL 程式碼）的 CPU 即時視覺里程計，支援單目與 RGB-D。
 目標是「低延遲、可商用」：在一般筆電上每幀 20 ms 以內，同時盡量接近 ORB-SLAM3 的精度。
@@ -10,9 +12,9 @@
 ## 目前的成績（TUM RGB-D freiburg1，i5-8300H 筆電）
 
 RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs/validation/2026-10-27_vs_orbslam3.md`
-（同一台機器、WSL2、官方設定）；MyVO 為 2026-10-28/29 各 2–7 次的中位數。ATE 為 SE(3) 對齊（公尺尺度）。
+（同一台機器、WSL2、官方設定）；Anchora 為 2026-10-28/29 各 2–7 次的中位數。ATE 為 SE(3) 對齊（公尺尺度）。
 
-| 序列 | 指標 | MyVO | ORB-SLAM3 |
+| 序列 | 指標 | Anchora | ORB-SLAM3 |
 | --- | --- | --- | --- |
 | fr1_xyz | ATE | 1.4–1.5 cm（1 段） | 1.0–1.1 cm（1 段） |
 | fr1_desk | 每段 ATE / 整條 ATE | 2.5 / 4.7 cm（1–2 段） | 1.7 cm（1 段） |
@@ -20,7 +22,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 | 全部 | 每幀 p95 | 17–21 ms | 25–78 ms |
 | | 授權 | Apache-2.0 | GPLv3 |
 
-- 2026-10-27 時，MyVO 在 xyz 的 ATE 是 2.4–2.7 cm（約 ORB-SLAM3 的 2.5 倍），desk、rpy 會斷成 2–7 段。
+- 2026-10-27 時，Anchora 在 xyz 的 ATE 是 2.4–2.7 cm（約 ORB-SLAM3 的 2.5 倍），desk、rpy 會斷成 2–7 段。
   主要的改善來自關鍵幀 ORB 地圖（舊地標錨定視窗 BA）與追丟後的重新定位，見下方「開發歷程」。
 - 單目模式尚未納入這些改進（xyz 4.1–5.4 cm，ORB-SLAM3 0.9 cm）。
 - 筆電在不同時段的耗時差異可達數 ms（溫度、電源），比較時都在同一時段交錯執行。
@@ -63,7 +65,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 | `evaluation` | TUM 軌跡、Umeyama 對齊、ATE / RPE、段落處理 | — |
 | `common` | 時間戳、背景執行緒優先順序 | — |
 
-`myvo_core`（相機與校正）只依賴 Eigen 與 yaml-cpp，可在沒有 OpenCV 的平台上建置；`myvo_vision` 加入 OpenCV
+`anchora_core`（相機與校正）只依賴 Eigen 與 yaml-cpp，可在沒有 OpenCV 的平台上建置；`anchora_vision` 加入 OpenCV
 （core、imgproc、calib3d、features2d、video 等，Apache-2.0）與 Ceres（不含 SuiteSparse）。
 
 ### 演算法要點
@@ -96,14 +98,14 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 
 | 項目 | 結果 | 紀錄 |
 | --- | --- | --- |
-| 與 ORB-SLAM3 比較 | MyVO 約快 2 倍，但精度差 1.3–4 倍、斷段多；差距不是迴環造成（18 次都沒觸發） | `2026-10-27_vs_orbslam3.md` |
+| 與 ORB-SLAM3 比較 | Anchora 約快 2 倍，但精度差 1.3–4 倍、斷段多；差距不是迴環造成（18 次都沒觸發） | `2026-10-27_vs_orbslam3.md` |
 | RGB-D 重新錨定 | desk 整條 ATE 13.6–35 → 3.0–12.7 cm，rpy 段數 6 → 3–5 | `2026-10-28_rgbd_reanchor.md` |
 | RGB-D 跳過試用期 | 段數減半但 ATE 變差，**不採用**（保留為選項） | 同上 §5 |
 | 特徵數 200 → 400 | ATE 約 −5%，p95 +5 ms，不採用 | `2026-10-28_refined_output.md` §4 |
 | 事後修正的軌跡輸出 | 只差 0–12%：差距在估計本身，不在輸出方式 | `2026-10-28_refined_output.md` |
 | BA 視窗加長一倍 | xyz ATE 約 −15% | `2026-10-28_map_reuse_step1.md` §6.2 |
 | 以描述子 / 影像塊辨認 KLT 新軌跡 | 每個關鍵幀只找回 0.5–3 點，**放棄** | 同上 |
-| 特徵可重複性 | 間隔 10 秒以上：MyVO 角點 24%、ORB 1000 個 89% 能認回（xyz） | `2026-10-28_feature_repeatability.md` |
+| 特徵可重複性 | 間隔 10 秒以上：Anchora 角點 24%、ORB 1000 個 89% 能認回（xyz） | `2026-10-28_feature_repeatability.md` |
 | ORB 地標地圖（只統計） | 離開視窗 1.5 秒以上找回的點：xyz 29、rpy 5.2、desk 2.7 / 關鍵幀 | `2026-10-28_orb_map_phase1.md` |
 | 地標錨定視窗 BA | xyz ATE 2.28 → 1.37–1.54 cm；rpy、desk 每段 ATE 約 −17% | `2026-10-28_orb_map_phase2.md` |
 | 降低延遲 | 背景低優先 + 地圖 ORB 500：rpy p95 回到關閉時的水準 | 同上 §5 |
@@ -114,7 +116,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 ## 授權與依據
 
 - 所有演算法依公開論文自行實作；設計說明列出參考文獻。ORB-SLAM3（GPLv3）只在獨立的環境中當作外部評測對象，
-  MyVO 不連結、不包含、不改寫它的任何程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
+  Anchora 不連結、不包含、不改寫它的任何程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
 - ORB 使用 OpenCV `features2d` 的實作（Apache-2.0）；特徵分布、投影搜尋、地標管理、重新定位皆自行實作。
 - `scripts/check_licenses.py` 檢查相依套件不得為 GPL / LGPL / AGPL，並檢查原始碼中疑似複製的文字；
   `setup_deps.ps1` 每次安裝後都會執行。新增相依套件時也要在 `THIRD_PARTY_NOTICES.md` 加上一列。
@@ -133,18 +135,18 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 ## 目錄
 
 ```
-include/myvo/camera          相機模型
-include/myvo/calibration     rig.yaml、匯入、模式判斷、檢查、標定板工具、深度校正檢查
-include/myvo/io              網路攝影機、EuRoC、TUM、錄影
-include/myvo/frontend        網格角點、KLT 追蹤、對極 RANSAC、關鍵幀 ORB
-include/myvo/geometry        兩視圖幾何、旋轉工具
-include/myvo/initialization  單目初始化
-include/myvo/odometry        追蹤、關鍵幀、地圖、ORB 地標、重新定位
-include/myvo/optimization    滑動視窗 BA 與邊緣化
-include/myvo/depth           深度處理與對齊
-include/myvo/evaluation      軌跡讀寫、對齊、ATE / RPE
-include/myvo/common          時間、執行緒優先順序
-apps/                        myvo_calib、myvo_record、myvo_track、myvo_run、myvo_eval、myvo_features
+include/anchora/camera          相機模型
+include/anchora/calibration     rig.yaml、匯入、模式判斷、檢查、標定板工具、深度校正檢查
+include/anchora/io              網路攝影機、EuRoC、TUM、錄影
+include/anchora/frontend        網格角點、KLT 追蹤、對極 RANSAC、關鍵幀 ORB
+include/anchora/geometry        兩視圖幾何、旋轉工具
+include/anchora/initialization  單目初始化
+include/anchora/odometry        追蹤、關鍵幀、地圖、ORB 地標、重新定位
+include/anchora/optimization    滑動視窗 BA 與邊緣化
+include/anchora/depth           深度處理與對齊
+include/anchora/evaluation      軌跡讀寫、對齊、ATE / RPE
+include/anchora/common          時間、執行緒優先順序
+apps/                        anchora_calib、anchora_record、anchora_track、anchora_run、anchora_eval、anchora_features
 config/                      前端、初始化、里程計參數與相機設定範例
 tests/                       單元測試
 docs/design/                 設計說明
@@ -158,19 +160,19 @@ scripts/                     相依套件、建置、授權檢查、評估腳本
 
 ```powershell
 # 1. 標定板：若 config/board_charuco.yaml 不存在就建立，並輸出可列印的 PNG
-myvo_calib board --board config/board_charuco.yaml -o board.png
+anchora_calib board --board config/board_charuco.yaml -o board.png
 
-# 2a. 以 MyVO 標定（即時；SPACE / 自動擷取，C 結束）
-myvo_calib calibrate --board config/board_charuco.yaml --camera 0 -o rig.yaml --ros-out ost.yaml
+# 2a. 以 Anchora 標定（即時；SPACE / 自動擷取，C 結束）
+anchora_calib calibrate --board config/board_charuco.yaml --camera 0 -o rig.yaml --ros-out ost.yaml
 
 # 2b. 或匯入既有的 ROS camera_calibration 結果
-myvo_calib import ost.yaml -o rig.yaml
+anchora_calib import ost.yaml -o rig.yaml
 
 # 3. 在新的視角上驗證
-myvo_calib validate --rig rig.yaml --board config/board_charuco.yaml --camera 0
+anchora_calib validate --rig rig.yaml --board config/board_charuco.yaml --camera 0
 
 # 4. 查看某個模式會使用的設定
-myvo_calib report --rig rig.yaml --mode mono --width 640 --height 480
+anchora_calib report --rig rig.yaml --mode mono --width 640 --height 480
 ```
 
 標定與執行時請關閉自動對焦，並使用相同的解析度。
@@ -178,7 +180,7 @@ myvo_calib report --rig rig.yaml --mode mono --width 640 --height 480
 ### 錄影
 
 ```powershell
-myvo_record --camera 0 -o recordings/desk_01    # R 開始 / 停止，Q 離開
+anchora_record --camera 0 -o recordings/desk_01    # R 開始 / 停止，Q 離開
 ```
 
 錄影使用 EuRoC 的資料夾格式，可用與公開資料集相同的讀取器重播。
@@ -187,28 +189,28 @@ myvo_record --camera 0 -o recordings/desk_01    # R 開始 / 停止，Q 離開
 
 ```powershell
 # 即時（有校正時用本質矩陣 RANSAC）。Q 離開、SPACE 暫停、G 顯示網格
-myvo_track --camera 0 --rig rig.yaml
+anchora_track --camera 0 --rig rig.yaml
 
 # 錄影或 EuRoC 資料集，不開視窗，輸出摘要與每幀 CSV
-myvo_track --euroc recordings/desk_01 --rig rig.yaml --headless --csv track_stats.csv
+anchora_track --euroc recordings/desk_01 --rig rig.yaml --headless --csv track_stats.csv
 
 # 單目初始化：側向移動相機（純旋轉無法產生深度），R 重來；輸出地圖點與兩個相機中心的 PLY
-myvo_track --camera 0 --rig rig.yaml --init --ply initial_map.ply
+anchora_track --camera 0 --rig rig.yaml --init --ply initial_map.ply
 ```
 
 ### 視覺里程計
 
 ```powershell
 # 即時：左側影像（綠色 = 參與位姿的地圖點），右側路徑俯視圖
-myvo_run --camera 0 --rig rig.yaml --trajectory trajectory.txt
+anchora_run --camera 0 --rig rig.yaml --trajectory trajectory.txt
 
 # 單目資料集，與真值比較（每段以 Sim(3) 對齊）
-myvo_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt
+anchora_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --trajectory traj.txt
+anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt
 
 # RGB-D（公尺尺度；預設啟用 ORB 地標地圖與重新定位）
-myvo_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt --se3 --merge-segments
+anchora_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
+anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt --se3 --merge-segments
 ```
 
 常用的輸出選項：
@@ -233,27 +235,27 @@ myvo_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.tx
 | `synchronous_ba` + `ba_num_threads: 1` | false / 2 | 兩者一起設定時結果可逐位元重現（測試、比較用） |
 
 單目軌跡沒有公尺尺度。追丟後會重新初始化並開新段；間隔在 1 秒內時，新段延續前一段的座標與尺度
-（`myvo_eval --merge-segments` 以單一對齊評估整條軌跡）。
+（`anchora_eval --merge-segments` 以單一對齊評估整條軌跡）。
 
 ### RGB-D 深度校正
 
 ```powershell
-myvo_calib validate-rgbd --rig rig.yaml --board board.yaml --tum <含標定板的序列>
-myvo_run --tum <TUM 序列資料夾> --rig rig.yaml --depth-check   # 單目，不需要標定板
+anchora_calib validate-rgbd --rig rig.yaml --board board.yaml --tum <含標定板的序列>
+anchora_run --tum <TUM 序列資料夾> --rig rig.yaml --depth-check   # 單目，不需要標定板
 ```
 
-rig 的 `depth` 區段提供深度比例、範圍與雜訊模型；深度相機未對齊彩色相機時，MyVO 依 `cameras.<深度相機>` 與
+rig 的 `depth` 區段提供深度比例、範圍與雜訊模型；深度相機未對齊彩色相機時，Anchora 依 `cameras.<深度相機>` 與
 `depth.T_color_depth` 自行對齊。
 
 ### 評測工具
 
 ```powershell
 # 單目初始化在 TUM 上的統計
-myvo_track --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --init --init-repeat --init-log init.csv
+anchora_track --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --headless --init --init-repeat --init-log init.csv
 python scripts/eval_init_tum.py init.csv <TUM 序列資料夾>/groundtruth.txt
 
-# 特徵在 N 秒後能否只靠描述子認回並解出位姿（MyVO 角點 vs ORB）
-myvo_features --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --groundtruth <TUM 序列資料夾>/groundtruth.txt --methods grid,orb
+# 特徵在 N 秒後能否只靠描述子認回並解出位姿（Anchora 角點 vs ORB）
+anchora_features --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --groundtruth <TUM 序列資料夾>/groundtruth.txt --methods grid,orb
 ```
 
 資料集放在專案之外，不再散布。

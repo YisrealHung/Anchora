@@ -1,8 +1,8 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/evaluation/trajectory.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/evaluation/trajectory.hpp"
 
-#include "myvo/common/time.hpp"
-#include "myvo/geometry/two_view.hpp"
+#include "anchora/common/time.hpp"
+#include "anchora/geometry/two_view.hpp"
 
 #include <Eigen/Geometry>
 
@@ -14,7 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -162,4 +162,4 @@ SegmentEvaluation evaluateSegment(const TrajectorySegment& estimate, const Traje
   return result;
 }
 
-}  // namespace myvo
+}  // namespace anchora

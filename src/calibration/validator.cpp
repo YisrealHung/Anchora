@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/validator.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/validator.hpp"
 
 #include <opencv2/calib3d.hpp>
 
@@ -8,7 +8,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 ViewValidation validateView(const CameraModel& camera, const BoardObservation& observation) {
   ViewValidation result;
@@ -105,4 +105,4 @@ ValidationSummary summarizeValidation(const std::vector<ViewValidation>& views, 
   return summary;
 }
 
-}  // namespace myvo
+}  // namespace anchora

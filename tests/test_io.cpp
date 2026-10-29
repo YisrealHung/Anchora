@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/io/euroc_source.hpp"
-#include "myvo/io/recorder.hpp"
-#include "myvo/io/tum_source.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/io/euroc_source.hpp"
+#include "anchora/io/recorder.hpp"
+#include "anchora/io/tum_source.hpp"
 
 #include <gtest/gtest.h>
 #include <opencv2/imgcodecs.hpp>
@@ -9,7 +9,7 @@
 #include <filesystem>
 #include <fstream>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 namespace fs = std::filesystem;
@@ -30,7 +30,7 @@ TEST(ParseSecondsToNs, KeepsEveryDigit) {
 }
 
 TEST(TumSource, ReadsRgbList) {
-  const fs::path root = freshDir("myvo_tum_test");
+  const fs::path root = freshDir("anchora_tum_test");
   fs::create_directories(root / "rgb");
   const cv::Mat image(48, 64, CV_8UC3, cv::Scalar(10, 20, 30));
   cv::imwrite((root / "rgb" / "1.500000.png").string(), image);
@@ -50,7 +50,7 @@ TEST(TumSource, ReadsRgbList) {
 }
 
 TEST(Recorder, RoundTripsThroughEurocSource) {
-  const fs::path root = freshDir("myvo_record_test");
+  const fs::path root = freshDir("anchora_record_test");
   {
     Recorder recorder(root.string());
     for (int64_t t : {100LL, 200LL, 300LL}) {
@@ -69,4 +69,4 @@ TEST(Recorder, RoundTripsThroughEurocSource) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

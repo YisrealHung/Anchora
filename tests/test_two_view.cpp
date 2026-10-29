@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/geometry/two_view.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/geometry/two_view.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
 #include <cmath>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 Pose sideways() {
@@ -93,4 +93,4 @@ TEST(RotationAngle, KnownAngle) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

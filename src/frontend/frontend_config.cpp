@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/frontend/frontend_config.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/frontend/frontend_config.hpp"
 
-#include "myvo/calibration/importers.hpp"
+#include "anchora/calibration/importers.hpp"
 
 #include <yaml-cpp/yaml.h>
 
@@ -9,7 +9,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 FrontendConfig loadFrontendConfig(const std::string& path) {
   FrontendConfig c;
@@ -62,4 +62,4 @@ FrontendConfig loadFrontendConfig(const std::string& path) {
   return c;
 }
 
-}  // namespace myvo
+}  // namespace anchora

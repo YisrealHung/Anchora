@@ -1,7 +1,7 @@
 # 驗證紀錄：局部地圖重用 第 1 步（只統計）
 
 日期：2026-10-28　相機設定 `config/rig_tum_fr1.yaml`；設計見 `docs/design/11_local_map_reuse.md`。
-設定：`odometry.yaml` 加上 `reuse_mode: rgbd`（預設 off），`myvo_run --mode rgbd --reuse-log FILE`。
+設定：`odometry.yaml` 加上 `reuse_mode: rgbd`（預設 off），`anchora_run --mode rgbd --reuse-log FILE`。
 xyz / rpy / desk 各 2 次。
 
 ## 1. 不影響估計
@@ -157,7 +157,7 @@ TUM（各 2 次）：
 - 「對齊位置與新軌跡一致」在 TUM 上的區分力不如合成資料：漂移小時，對齊從新軌跡附近出發，
   在模糊的影像上很容易收斂到附近的角點，15×15 的 ZNCC 也常常超過 0.8。
 
-**判斷**：在 MyVO 的前端（KLT 角點、640×480、fr1 的動態模糊）上，「辨認新軌跡是哪個舊點」這條路，
+**判斷**：在 Anchora 的前端（KLT 角點、640×480、fr1 的動態模糊）上，「辨認新軌跡是哪個舊點」這條路，
 不論用描述子或影像塊，每個關鍵幀都只能找回約 0.5–3 個點，且有 10–30% 的錯配上限。
 
 ### 6.2 記憶長度對 ATE 的影響：視窗 10 → 20 個關鍵幀
@@ -177,14 +177,14 @@ RGB-D、整條 ATE（`--merge-segments`），各 3 次：
 
 結論：記憶長度確實有影響，但在 xyz 上加長一倍只帶來約 15%。光靠「記得更久」，無論是加長視窗或找回舊點，
 都不足以解釋與 ORB-SLAM3 約 2.4 倍的差距。另一個尚未量化的因素是輸出方式：ORB-SLAM3 的軌跡是結束時
-以「事後被局部 BA 修正過」的關鍵幀重新組合，MyVO 輸出的是每幀當下的估計（`2026-10-27_vs_orbslam3.md` §3）。
+以「事後被局部 BA 修正過」的關鍵幀重新組合，Anchora 輸出的是每幀當下的估計（`2026-10-27_vs_orbslam3.md` §3）。
 
 ## 7. 重現
 
 ```powershell
-myvo_run --tum <seq> --rig myvo\config\rig_tum_fr1.yaml --mode rgbd --headless `
+anchora_run --tum <seq> --rig anchora\config\rig_tum_fr1.yaml --mode rgbd --headless `
          --odometry-config <odometry.yaml + reuse_mode: rgbd> --reuse-log reuse.csv
 ```
 
-`reuse.csv` 每列一個配對（`control = 1` 為對照組），欄位見 `myvo_run --help`。真值比對用 TUM 的
+`reuse.csv` 每列一個配對（`control = 1` 為對照組），欄位見 `anchora_run --help`。真值比對用 TUM 的
 `groundtruth.txt`，以時間戳內插位姿（平移線性、旋轉 slerp），f = 517.3 px。

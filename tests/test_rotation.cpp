@@ -1,10 +1,10 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/geometry/rotation.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/geometry/rotation.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 TEST(SO3, ExpLogRoundTrip) {
@@ -47,4 +47,4 @@ TEST(RollingShutter, GlobalShutterIsUnchanged) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

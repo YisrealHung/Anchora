@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/opencv_import.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/opencv_import.hpp"
 
-#include "myvo/calibration/importers.hpp"
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/importers.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <opencv2/core.hpp>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -78,4 +78,4 @@ Rig importAnyCalibration(const std::string& path, const std::string& camera) {
   return importCalibrationFile(path, camera);
 }
 
-}  // namespace myvo
+}  // namespace anchora

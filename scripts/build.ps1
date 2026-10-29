@@ -1,4 +1,4 @@
-# Configures, builds and tests MyVO with MSVC + Ninja from a plain PowerShell window.
+# Configures, builds and tests Anchora with MSVC + Ninja from a plain PowerShell window.
 # Usage: .\scripts\build.ps1 [-VcpkgRoot D:\vcpkg] [-SkipTests]
 param(
     [string]$VcpkgRoot = $(if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { "D:\vcpkg" }),

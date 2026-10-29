@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/importers.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/importers.hpp"
 
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/rig_io.hpp"
 #include "yaml_helpers.hpp"
 
 #include <yaml-cpp/yaml.h>
@@ -9,7 +9,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -214,7 +214,7 @@ Rig importCalibrationFile(const std::string& path, const std::string& camera) {
     case CalibrationFormat::Kalibr: return importKalibr(readTextFile(path), camera);
     case CalibrationFormat::KalibrImu: return importKalibrImu(readTextFile(path));
     case CalibrationFormat::OpenCv:
-      throw CalibrationError(path + " is an OpenCV FileStorage file; import it with myvo_calib");
+      throw CalibrationError(path + " is an OpenCV FileStorage file; import it with anchora_calib");
     case CalibrationFormat::Unknown: break;
   }
   throw CalibrationError(path + ": unrecognized calibration format");
@@ -256,4 +256,4 @@ std::string exportRos(const CameraCalibration& camera, const std::string& camera
   return std::string(out.c_str()) + "\n";
 }
 
-}  // namespace myvo
+}  // namespace anchora

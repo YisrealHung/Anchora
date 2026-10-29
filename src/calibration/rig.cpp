@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/rig.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/rig.hpp"
 
-namespace myvo {
+namespace anchora {
 
 std::unique_ptr<CameraModel> CameraCalibration::makeModel() const {
   return makeCameraModel(model, width, height, K, D);
@@ -26,4 +26,4 @@ void Rig::merge(const Rig& other) {
   }
 }
 
-}  // namespace myvo
+}  // namespace anchora

@@ -1,11 +1,11 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/common/time.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/common/time.hpp"
 
 #include <cctype>
 #include <cstdio>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 int64_t parseSecondsToNs(const std::string& text) {
   const auto dot = text.find('.');
@@ -26,4 +26,4 @@ std::string formatNsAsSeconds(int64_t ns) {
   return buffer;
 }
 
-}  // namespace myvo
+}  // namespace anchora

@@ -1,13 +1,13 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/importers.hpp"
-#include "myvo/calibration/rig_io.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/importers.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <gtest/gtest.h>
 
 #include <filesystem>
 #include <fstream>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 // Same layout as the ost.yaml written by ROS camera_calibration.
@@ -184,15 +184,15 @@ TEST(RigIo, RejectsBrokenFiles) {
 }
 
 TEST(DetectFormat, ByContent) {
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_ost.yaml", kRosOst)), CalibrationFormat::Ros);
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_camchain.yaml", kKalibrCamchain)), CalibrationFormat::Kalibr);
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_imu.yaml", kKalibrImu)), CalibrationFormat::KalibrImu);
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_rig.yaml", emitRig(importRos(kRosOst)))),
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_ost.yaml", kRosOst)), CalibrationFormat::Ros);
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_camchain.yaml", kKalibrCamchain)), CalibrationFormat::Kalibr);
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_imu.yaml", kKalibrImu)), CalibrationFormat::KalibrImu);
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_rig.yaml", emitRig(importRos(kRosOst)))),
             CalibrationFormat::Native);
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_cv.yaml", "%YAML:1.0\n---\nimage_width: 640\n")),
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_cv.yaml", "%YAML:1.0\n---\nimage_width: 640\n")),
             CalibrationFormat::OpenCv);
-  EXPECT_EQ(detectCalibrationFormat(writeTemp("myvo_other.yaml", "hello: world\n")), CalibrationFormat::Unknown);
+  EXPECT_EQ(detectCalibrationFormat(writeTemp("anchora_other.yaml", "hello: world\n")), CalibrationFormat::Unknown);
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

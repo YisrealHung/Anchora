@@ -1,11 +1,11 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/camera/kannala_brandt.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/camera/kannala_brandt.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
@@ -71,4 +71,4 @@ std::unique_ptr<CameraModel> KannalaBrandt4::withIntrinsics(int width, int heigh
   return std::make_unique<KannalaBrandt4>(width, height, k, distortion());
 }
 
-}  // namespace myvo
+}  // namespace anchora

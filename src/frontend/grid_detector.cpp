@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/frontend/grid_detector.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/frontend/grid_detector.hpp"
 
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -130,4 +130,4 @@ std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vect
   return added;
 }
 
-}  // namespace myvo
+}  // namespace anchora

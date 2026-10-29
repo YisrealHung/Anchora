@@ -1,0 +1,384 @@
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+// Monocular visual odometry: initialization, PnP tracking, keyframes and continuous
+// triangulation. See docs/design/06_tracking_and_keyframes.md.
+#pragma once
+
+#include "anchora/calibration/rig.hpp"
+#include "anchora/camera/camera_model.hpp"
+#include "anchora/depth/depth_image.hpp"
+#include "anchora/frontend/feature_tracker.hpp"
+#include "anchora/frontend/orb_features.hpp"
+#include "anchora/geometry/two_view.hpp"
+#include "anchora/initialization/monocular_initializer.hpp"
+#include "anchora/odometry/map.hpp"
+#include "anchora/optimization/window_optimizer.hpp"
+
+#include <Eigen/Core>
+
+#include <cstdint>
+#include <deque>
+#include <future>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace anchora {
+
+struct OdometryConfig {
+  int min_pnp_inliers = 30;
+  double min_inlier_ratio = 0.5;
+  double pnp_threshold_px = 3.0;
+  int probation_frames = 15;
+  // Mean PnP inlier ratio required over the probation frames (single frames only need
+  // min_inlier_ratio, so one noisy frame does not discard a good map).
+  double probation_min_mean_inlier_ratio = 0.75;
+  // A landmark is dropped after this many consecutive PnP outlier verdicts.
+  int max_outlier_streak = 3;
+  int kf_min_frames = 3;
+  int kf_max_frames = 20;
+  double kf_min_tracked_ratio = 0.7;
+  double kf_min_baseline_ratio = 0.05;
+  int max_keyframes = 10;
+  double max_reprojection_px = 2.0;
+  double min_triangulation_parallax_deg = 1.0;
+  BaConfig ba;
+  // Background work (window optimization, landmark updates) runs below normal priority, so
+  // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).
+  bool background_low_priority = true;
+  // Run the window optimization on the calling thread (tests, comparisons; bit-for-bit
+  // reproducible together with ba.num_threads = 1).
+  bool synchronous_ba = false;
+  // Below this many tracked map points, tracks that cannot be triangulated get a
+  // provisional point (rotation-only motion); see docs/design/08_async_ba_and_robustness.md.
+  int provisional_trigger_points = 60;
+  // ... or when fewer than this fraction of the tracked features have a map point (the map
+  // is not keeping up with the motion, e.g. a fast turn).
+  double provisional_trigger_ratio = 0.3;
+  // After a re-initialization, continue in the previous segment's frame and scale, if
+  // the last good pose is at most max_chain_gap_s older than the new reference frame
+  // (the motion in between is unknown and assumed small).
+  bool chain_segments = true;
+  double max_chain_gap_s = 1.0;
+  // RGB-D: a PnP pose that fails the inlier tests while tracking is still accepted if it
+  // has at least reanchor_min_inliers inliers and the current frame's depths agree with
+  // the predicted depths of at least reanchor_min_depth_agreement of the inliers that have
+  // one. The map is then rebuilt from this frame's depths at that pose, in the same segment
+  // (docs/design/10_rgbd.md). reanchor_min_inliers = 0 disables it.
+  int reanchor_min_inliers = 15;
+  double reanchor_min_depth_agreement = 0.6;
+  // RGB-D: false skips the probation (a map built from depth has no two-view ambiguity), so
+  // tracking (re-anchoring, the last good pose for chaining) starts right at initialization.
+  // Halves the segments on fr1_rpy but loses about 0.7 cm of whole-run ATE, hence on by
+  // default (docs/validation/2026-10-28_rgbd_reanchor.md §5).
+  bool rgbd_probation = true;
+  // Map reuse (docs/design/12_orb_keyframe_map.md). Phase 1: every keyframe's ORB keypoints
+  // with depth become landmarks of an ORB map; at later keyframes the landmarks are searched
+  // for among the keyframe's keypoints, but the matches are only reported
+  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera) |
+  // anchor: as rgbd, and the landmarks from outside the window that a keyframe finds anchor
+  // it in the window optimization (§3.1 A).
+  std::string reuse_mode = "anchor";
+  // anchor: weight of a landmark's position prior (its creation-time information times
+  // this); negative holds the landmark fixed (the "frozen" control of design note 11 §4).
+  double reuse_prior_weight = 0.3;
+  // anchor: only landmarks created at least this many keyframes earlier, i.e. outside the window.
+  int reuse_anchor_min_age = 10;
+  // RGB-D with map reuse: after a loss, the next initialization first tries to find the
+  // camera among the landmarks (descriptor matching + PnP, at least relocalize_min_inliers
+  // inliers); if it succeeds, the map restarts there in the same segment
+  // (docs/design/12_orb_keyframe_map.md §4).
+  bool relocalize = true;
+  int relocalize_min_inliers = 30;
+  // Frames to keep trying (without a pose) before starting a new segment: a loss usually
+  // comes with motion blur, which often lasts a few frames.
+  int relocalize_max_frames = 5;
+  int reuse_max_points = 20000;
+  int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
+  // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
+  // latency (docs/validation/2026-10-28_orb_map_phase2.md §5).
+  OrbConfig orb = OrbConfig{500};
+  double reuse_radius_px = 15.0;     // search radius around the projection, at pyramid level 0
+  int reuse_max_hamming = 50;
+  double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)
+};
+
+// Reads the keys present in a YAML file over the defaults; unknown keys are an error.
+OdometryConfig loadOdometryConfig(const std::string& path);
+
+enum class OdometryState { Initializing, Probation, Tracking };
+const char* toString(OdometryState state);
+
+enum class OdometryEvent {
+  None,
+  Initialized,
+  InitializationRejected,  // the map failed its probation
+  TrackingLost,
+  Reanchored,  // RGB-D: the map was rebuilt from this frame's depths, same segment
+  Relocalized,  // RGB-D: after a loss, found again among the landmarks; same segment
+};
+const char* toString(OdometryEvent event);
+
+// A new track matched to an inactive map point at a keyframe (map reuse).
+struct ReuseMatch {
+  int64_t timestamp_ns = 0;          // the keyframe it was found in
+  int64_t keyframe_gap = 0;          // keyframes since the point was last observed
+  int64_t last_timestamp_ns = 0;     // that keyframe's time
+  Eigen::Vector3d in_last_camera;    // the point in that keyframe's camera
+  Eigen::Vector2d observed;          // normalized coordinates of the new track
+  double depth_m = 0.0;              // sensor depth of the new track (0 = none)
+  double error_px = 0.0;             // projection with the current pose to the track (drift)
+  int hamming = 0;                   // descriptor distance
+  int octave = 0;                    // pyramid level of the keypoint
+  int depth_check = -1;              // -1 no depth, 0 disagrees, 1 agrees
+  bool accepted = false;             // descriptor, error_px and depth passed
+  // Not a match: a tracked point against its host keyframe, a known correspondence that
+  // calibrates offline checks of the matches (e.g. against ground truth).
+  bool control = false;
+};
+
+struct OdometryResult {
+  int64_t timestamp_ns = 0;
+  OdometryState state = OdometryState::Initializing;
+  OdometryEvent event = OdometryEvent::None;
+  bool has_pose = false;
+  Pose cam_from_world;
+  int segment = 0;  // increments after every reset; poses of different segments are unrelated
+  int pnp_correspondences = 0;
+  int pnp_inliers = 0;
+  // RGB-D: fraction of the PnP inliers with a depth whose depth agrees with the pose
+  // (computed only when the inlier tests fail while tracking; -1 otherwise).
+  double depth_agreement = -1.0;
+  bool keyframe_inserted = false;
+  int new_points = 0;
+  int map_points = 0;
+  bool ba_ran = false;     // a window optimization finished and was merged this frame
+  BaStats ba;
+  int provisional_points = 0;  // created this frame
+  int upgraded_points = 0;     // provisional points that got a proper triangulation
+  bool chained = false;        // this initialization continues the previous segment's frame
+  std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
+  std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
+  InitializerStatus init;            // valid while initializing
+  // When initialization succeeds, the reference frame gets a pose too.
+  bool reference_pose_emitted = false;
+  int64_t reference_frame_keyframe = -1;  // the keyframe that the reference frame became
+  int64_t reference_timestamp_ns = 0;
+  Pose reference_cam_from_world;
+  // With a pose: the pose relative to the newest keyframe, which keeps being refined after
+  // this frame (MonocularOdometry::refinedPose).
+  int64_t reference_keyframe = -1;
+  Pose cam_from_reference;
+  double ms = 0.0;
+  // Breakdown of ms (the rest is bookkeeping).
+  double ms_merge = 0.0;     // merging a finished background optimization
+  double ms_pnp = 0.0;       // correspondences + PnP + inlier classification
+  double ms_keyframe = 0.0;  // keyframe insertion: new points, BA job snapshot (or sync BA)
+  // Map reuse at this keyframe (reuse_mode on).
+  bool reuse_ran = false;
+  int reuse_inactive = 0;    // inactive map size before the search
+  int reuse_visible = 0;     // inactive points projecting into the keyframe
+  int reuse_new_tracks = 0;  // ORB keypoints not on a tracked map point (the candidates)
+  std::vector<ReuseMatch> reuse_matches;
+  double ms_reuse = 0.0;     // ORB detection + search (part of ms_keyframe)
+};
+
+class MonocularOdometry {
+ public:
+  MonocularOdometry(const OdometryConfig& config, const InitializerConfig& init_config, double focal_px);
+  ~MonocularOdometry();
+  MonocularOdometry(const MonocularOdometry&) = delete;
+  MonocularOdometry& operator=(const MonocularOdometry&) = delete;
+
+  // Feed every frame from a tracker that has a camera model, in time order.
+  OdometryResult process(const TrackedFrame& frame);
+  // Starts over in a fresh, unrelated frame (no segment chaining).
+  void reset();
+  // Switches to RGB-D mode (docs/design/10_rgbd.md): features carry depth_m, the map is
+  // metric, initialization needs no motion and BA uses depth residuals. Call before the
+  // first frame.
+  void enableDepth(const DepthCalibration& depth);
+  bool rgbd() const { return rgbd_; }
+  // The camera of the tracked images: map reuse turns keyframe ORB keypoints into normalized
+  // coordinates with it.
+  void setCamera(CameraModelPtr camera) { camera_ = std::move(camera); }
+
+  OdometryState state() const { return state_; }
+  // Angular velocity from the last two posed frames, for the front end's next frame
+  // (docs/design/09_fast_rotation.md). Invalid until two consecutive frames had a pose.
+  MotionPrior motionPrior() const { return motion_prior_; }
+  const std::unordered_map<int64_t, MapPoint>& map() const { return map_; }
+  const std::deque<Keyframe>& keyframes() const { return keyframes_; }
+  const std::unordered_map<int64_t, InactivePoint>& inactiveMap() const { return inactive_; }
+  // Map reuse totals since construction.
+  struct ReuseCounts {
+    int created = 0;  // landmarks
+    int culled = 0;   // ... removed for being found in less than a quarter of the keyframes that saw them
+    int skipped = 0;  // keyframes without a landmark update (the previous one was still running)
+    int anchored = 0;  // landmark observations handed to window keyframes (anchor mode)
+  };
+  ReuseCounts reuseCounts() const {
+    ReuseCounts counts = reuse_counts_;
+    counts.skipped = landmark_updates_skipped_;
+    counts.anchored = landmarks_anchored_;
+    return counts;
+  }
+
+  // Trajectory after the fact (docs/validation/2026-10-28_refined_output.md): a frame's pose
+  // recomposed from its pose relative to its reference keyframe (OdometryResult::
+  // reference_keyframe, cam_from_reference) and that keyframe's latest pose, i.e. the pose
+  // it had when it left the window, after every optimization it took part in. Call
+  // finishOptimization() first so that a running optimization is merged.
+  void finishOptimization();
+  bool keyframePose(int64_t index, Pose* cam_from_world) const;
+  bool refinedPose(int64_t reference_keyframe, const Pose& cam_from_reference, Pose* cam_from_world) const;
+
+ private:
+  // A window optimization job: copies of the window, run on the worker thread.
+  struct BaJob {
+    std::deque<Keyframe> keyframes;
+    std::unordered_map<int64_t, MapPoint> map;
+    std::unordered_set<int64_t> fixed;            // gauge for optimize()
+    std::unordered_set<int64_t> fixed_keyframes;  // initialization keyframes, for marginalization
+    int max_keyframes = 0;
+    bool marginalize = true;
+    std::unordered_map<int64_t, LandmarkAnchor> anchors;
+  };
+  struct BaJobResult {
+    std::deque<Keyframe> keyframes;
+    std::unordered_map<int64_t, MapPoint> map;
+    std::vector<int64_t> removed_keyframes;  // marginalized or dropped, oldest first
+    std::vector<Pose> removed_poses;          // their optimized poses
+    BaStats stats;
+  };
+  static BaJobResult runBaJob(WindowOptimizer& optimizer, BaJob job);
+
+  void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
+  void startFromDepth(const TrackedFrame& frame, OdometryResult* result);
+  // The camera among the landmarks (after a loss); false when it cannot be found reliably.
+  bool relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
+                  OdometryResult* result);
+  // Replaces the window and map with one keyframe at `pose` whose points come from the
+  // frame's depths; tracks in `exclude` are left out of both.
+  void seedFromDepth(const TrackedFrame& frame, const Pose& pose, const std::unordered_set<int64_t>& exclude = {});
+  // Places the newly initialized keyframes and map in the previous segment's frame.
+  void chain(double scale, OdometryResult* result);
+  void restart(bool keep_continuity);
+  void dropMap();
+  // Starts a window optimization if keyframes were added since the last one.
+  void maybeStartBa(OdometryResult* result);
+  // Merges a finished optimization; returns true if one was merged.
+  bool pollBa(BaStats* stats, bool wait);
+  void mergeBa(BaJobResult result);
+  bool shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const;
+  bool mapRunningLow(int tracked, size_t features) const;
+  void insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result);
+  // Removes points that no longer serve tracking or the window optimization.
+  void pruneMap(const std::unordered_set<int64_t>& alive);
+  // New points, upgrades of provisional points, and provisional points when the map runs low.
+  void triangulateNewPoints(const Keyframe& current, OdometryResult* result);
+
+  // RGB-D: does a predicted depth match the sensor's, within noise and a few cm of pose error?
+  bool depthAgrees(double predicted, double measured) const;
+
+  // --- Map reuse (docs/design/11_local_map_reuse.md).
+  bool reuseEnabled() const { return rgbd_ && camera_ && config_.reuse_mode != "off"; }
+  // ORB keypoints of a keyframe image, with normalized coordinates and sensor depth.
+  struct KeyframeOrb {
+    std::vector<OrbKeypoint> keypoints;
+    std::vector<Eigen::Vector2d> normalized;
+    std::vector<bool> valid;     // the camera model could unproject it
+    std::vector<double> depth;   // m, 0 = none
+  };
+  KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m) const;
+  // What a landmark update needs from a keyframe; it runs on a worker thread.
+  struct LandmarkJob {
+    cv::Mat gray, depth_m;
+    Pose cam_from_world;
+    int64_t keyframe = 0;
+    int64_t timestamp_ns = 0;
+    Eigen::Vector2d lo{1e9, 1e9}, hi{-1e9, -1e9};  // extent of the keyframe's features (normalized)
+  };
+  // A landmark from outside the window found in a keyframe (anchor mode).
+  struct FoundLandmark {
+    int64_t keyframe = 0;
+    int64_t id = 0;
+    LandmarkAnchor anchor;
+    Eigen::Vector2d observed;
+    double depth = 0.0;  // 0 = none
+  };
+  struct LandmarkResult {
+    int inactive = 0, visible = 0, candidates = 0;
+    std::vector<ReuseMatch> matches;
+    std::vector<FoundLandmark> found;
+    double ms = 0.0;
+  };
+  // At a keyframe: start the landmark update (synchronously with synchronous_ba) and add
+  // the control correspondences to `result`.
+  void updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result);
+  // Search the landmarks among the keyframe's ORB keypoints, add landmarks for the keypoints
+  // that matched none, cull the landmarks that are rarely found.
+  LandmarkResult runLandmarkJob(const LandmarkJob& job);
+  // Collects a finished update into `result` (may be null); returns true if one was collected.
+  bool pollLandmarks(OdometryResult* result, bool wait);
+  // Reports a finished update; in anchor mode also hands its found landmarks to their
+  // keyframes (if still in the window) and to anchors_.
+  void reportLandmarks(LandmarkResult done, OdometryResult* result);
+  // Landmarks referenced by window keyframes, for the window optimization (this thread).
+  std::unordered_map<int64_t, LandmarkAnchor> anchors_;
+  // Matches landmarks to the keyframe's ORB keypoints by projection and descriptor; an
+  // accepted landmark is refreshed (reported only, not used for the pose yet).
+  // matched[k]: keypoint k was taken; projected: where the visible landmarks fall.
+  void searchInactive(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* matched,
+                      std::vector<Eigen::Vector2d>* projected, LandmarkResult* out);
+  // Known-correct correspondences (tracked points against their host keyframe) that
+  // calibrate offline checks of the matches.
+  void addControls(const Keyframe& kf, OdometryResult* result) const;
+  std::future<LandmarkResult> landmark_job_;  // owns inactive_ and the landmark counts while running
+  int landmark_updates_skipped_ = 0;
+  int landmarks_anchored_ = 0;
+  CameraModelPtr camera_;
+  int64_t next_landmark_id_ = int64_t{1} << 40;  // apart from track ids
+  std::unique_ptr<DepthSampler> depth_sampler_;  // RGB-D: depth at keyframe ORB keypoints
+  std::unordered_map<int64_t, InactivePoint> inactive_;
+  ReuseCounts reuse_counts_;
+  // Keeps a keyframe's pose as it leaves the window (or the map is dropped).
+  void retireKeyframe(const Keyframe& kf);
+  std::unordered_map<int64_t, Pose> retired_keyframes_;
+
+  OdometryConfig config_;
+  double focal_px_;
+  MonocularInitializer initializer_;
+  OdometryState state_ = OdometryState::Initializing;
+  std::unordered_map<int64_t, MapPoint> map_;
+  std::deque<Keyframe> keyframes_;
+  int64_t next_keyframe_index_ = 0;
+  int frames_since_keyframe_ = 0;
+  int frames_since_init_ = 0;
+  double probation_ratio_sum_ = 0.0;
+  int tracked_at_last_keyframe_ = 0;
+  int segment_ = 0;
+  // A loss whose new segment waits for the relocalization attempt.
+  bool segment_pending_ = false;
+  int relocalize_attempts_ = 0;
+  WindowOptimizer optimizer_;  // owned by the BA job while one is running
+  std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
+  std::future<BaJobResult> ba_job_;
+  int64_t last_optimized_keyframe_ = -1;
+  // Last pose that passed probation, for chaining the next segment to it.
+  bool has_last_good_ = false;
+  Pose last_good_pose_;
+  int64_t last_good_timestamp_ns_ = 0;
+  double last_good_depth_ = 1.0;  // median depth of its PnP inliers
+  // Constant angular velocity model.
+  void updateMotion(const OdometryResult& result);
+  MotionPrior motion_prior_;
+  bool rgbd_ = false;
+  int init_min_features_ = 100;
+  bool has_previous_pose_ = false;
+  Eigen::Matrix3d previous_R_wc_ = Eigen::Matrix3d::Identity();
+  int64_t previous_pose_timestamp_ns_ = 0;
+};
+
+}  // namespace anchora

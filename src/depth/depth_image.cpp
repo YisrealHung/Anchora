@@ -1,11 +1,11 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/depth/depth_image.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/depth/depth_image.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 cv::Mat depthToMeters(const cv::Mat& raw, double scale) {
   CV_Assert(raw.type() == CV_16UC1);
@@ -80,4 +80,4 @@ void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthS
   frame->depth_m = depth_m;
 }
 
-}  // namespace myvo
+}  // namespace anchora

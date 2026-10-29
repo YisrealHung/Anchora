@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/board.hpp"
-#include "myvo/calibration/rgbd_check.hpp"
-#include "myvo/camera/pinhole_distortion.hpp"
-#include "myvo/depth/depth_image.hpp"
-#include "myvo/optimization/window_optimizer.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/board.hpp"
+#include "anchora/calibration/rgbd_check.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
+#include "anchora/depth/depth_image.hpp"
+#include "anchora/optimization/window_optimizer.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <random>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 CameraModelPtr pinhole(int w, int h, double f) {
@@ -252,4 +252,4 @@ TEST(WindowOptimizer, DepthFactorsMakeTheWindowMetric) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

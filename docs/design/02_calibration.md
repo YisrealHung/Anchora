@@ -73,7 +73,7 @@ imu:                              # 選填
 - 針孔模型 |k1| > 1：警告，可能應改用魚眼模型。
 - 影像邊界與內部格點的投影往返誤差 > 1e-3 px，或反投影失敗：錯誤（常見原因是畸變多項式在畫面邊緣折返）。
 
-## 校正與驗證工具（myvo_calib）
+## 校正與驗證工具（anchora_calib）
 
 - 標定板：棋盤格（`findChessboardCornersSB`）或 ChArUco（OpenCV objdetect）。
 - 校正：張正友法（Zhang 2000），以 OpenCV `calibrateCamera` / `fisheye::calibrate` 求解；

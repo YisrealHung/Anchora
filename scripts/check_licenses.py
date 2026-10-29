@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""License gate for MyVO.
+"""License gate for Anchora.
 
 Two checks, both must pass for a release:
 
@@ -23,7 +23,7 @@ COPYLEFT = re.compile(
     re.IGNORECASE,
 )
 
-# Strings that should never appear in MyVO sources. Matching is case-insensitive.
+# Strings that should never appear in Anchora sources. Matching is case-insensitive.
 SOURCE_RED_FLAGS = [
     "GNU General Public License",
     "GNU Lesser General Public License",

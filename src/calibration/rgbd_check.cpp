@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/rgbd_check.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/rgbd_check.hpp"
 
 #include <Eigen/Core>
 #include <opencv2/calib3d.hpp>
@@ -10,7 +10,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -28,7 +28,7 @@ struct BoardRect {
 };
 
 // The squares of the board. ChArUco corners sit at multiples of the square size from
-// the board's outer corner; MyVO's chessboard object points start at the first inner corner.
+// the board's outer corner; Anchora's chessboard object points start at the first inner corner.
 BoardRect squaresRect(const BoardConfig& c) {
   const double s = c.square_size;
   if (c.type == BoardConfig::Type::Charuco) return {0.0, 0.0, c.squares_x * s, c.squares_y * s};
@@ -204,4 +204,4 @@ RgbdCheckSummary summarizeRgbdChecks(const std::vector<RgbdBoardCheck>& checks) 
   return summary;
 }
 
-}  // namespace myvo
+}  // namespace anchora

@@ -1,6 +1,6 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/common/time.hpp"
-#include "myvo/evaluation/trajectory.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/common/time.hpp"
+#include "anchora/evaluation/trajectory.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
@@ -10,7 +10,7 @@
 #include <fstream>
 #include <random>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 TrajectorySegment wavyPath(int n) {
@@ -92,7 +92,7 @@ TEST(EvaluateSegment, SkipsUnmatchedTimestamps) {
 }
 
 TEST(TumTrajectory, RoundTripWithSegments) {
-  const auto path = std::filesystem::temp_directory_path() / "myvo_traj_test.txt";
+  const auto path = std::filesystem::temp_directory_path() / "anchora_traj_test.txt";
   const TrajectorySegment a = wavyPath(5), b = wavyPath(3);
   {
     std::ofstream out(path, std::ios::binary);
@@ -111,4 +111,4 @@ TEST(TumTrajectory, RoundTripWithSegments) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

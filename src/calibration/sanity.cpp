@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/sanity.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/sanity.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 const char* toString(Severity severity) {
   switch (severity) {
@@ -101,4 +101,4 @@ std::vector<Finding> checkCamera(const CameraModel& camera) {
   return findings;
 }
 
-}  // namespace myvo
+}  // namespace anchora

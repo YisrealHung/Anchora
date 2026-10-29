@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/geometry/two_view.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/geometry/two_view.hpp"
 
 #include <Eigen/Dense>
 
 #include <algorithm>
 #include <cmath>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -88,4 +88,4 @@ double rotationAngleDeg(const Eigen::Matrix3d& R_a, const Eigen::Matrix3d& R_b) 
   return std::acos(c) * kRadToDeg;
 }
 
-}  // namespace myvo
+}  // namespace anchora

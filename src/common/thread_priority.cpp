@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/common/thread_priority.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/common/thread_priority.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -9,7 +9,7 @@
 #include <unistd.h>
 #endif
 
-namespace myvo {
+namespace anchora {
 
 #ifdef _WIN32
 
@@ -46,4 +46,4 @@ ScopedLowPriority::~ScopedLowPriority() {
 
 #endif
 
-}  // namespace myvo
+}  // namespace anchora

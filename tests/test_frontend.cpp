@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/camera/pinhole_distortion.hpp"
-#include "myvo/frontend/orb_features.hpp"
-#include "myvo/frontend/feature_tracker.hpp"
-#include "myvo/frontend/grid_detector.hpp"
-#include "myvo/frontend/outlier_rejection.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/camera/pinhole_distortion.hpp"
+#include "anchora/frontend/orb_features.hpp"
+#include "anchora/frontend/feature_tracker.hpp"
+#include "anchora/frontend/grid_detector.hpp"
+#include "anchora/frontend/outlier_rejection.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
@@ -15,7 +15,7 @@
 #include <numeric>
 #include <random>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 // Blurred noise: plenty of well-conditioned corners at every scale KLT uses.
@@ -342,4 +342,4 @@ TEST(OrbFeatures, SpreadOverTheImageAndFollowItThroughARotation) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

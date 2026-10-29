@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/frontend/orb_features.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/frontend/orb_features.hpp"
 
 #include <opencv2/features2d.hpp>
 
 #include <algorithm>
 #include <cstring>
 
-namespace myvo {
+namespace anchora {
 
 std::vector<OrbKeypoint> detectOrb(const cv::Mat& gray, const OrbConfig& config) {
   std::vector<OrbKeypoint> out;
@@ -54,4 +54,4 @@ std::vector<OrbKeypoint> detectOrb(const cv::Mat& gray, const OrbConfig& config)
   return out;
 }
 
-}  // namespace myvo
+}  // namespace anchora

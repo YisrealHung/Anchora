@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/camera/pinhole_distortion.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/camera/pinhole_distortion.hpp"
 
 #include <Eigen/Dense>
 
@@ -7,7 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 PinholeDistortion::PinholeDistortion(int width, int height, const Eigen::Vector4d& k,
                                      const std::vector<double>& d)
@@ -94,4 +94,4 @@ std::unique_ptr<CameraModel> PinholeDistortion::withIntrinsics(int width, int he
   return std::make_unique<PinholeDistortion>(width, height, k, distortion());
 }
 
-}  // namespace myvo
+}  // namespace anchora

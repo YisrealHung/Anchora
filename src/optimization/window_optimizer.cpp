@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/optimization/window_optimizer.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/optimization/window_optimizer.hpp"
 
 #include <Eigen/Dense>
 #include <ceres/ceres.h>
@@ -11,7 +11,7 @@
 #include <map>
 #include <memory>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -465,4 +465,4 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
   prior_ = std::move(prior);
 }
 
-}  // namespace myvo
+}  // namespace anchora

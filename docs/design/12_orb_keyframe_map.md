@@ -9,10 +9,10 @@ ORB-SLAM3 只作為外部評測對象；它的程式碼（含 `ORBextractor`）�
 
 - 與 ORB-SLAM3 的精度差距主要來自「回到看過的地方時能否接回舊點」（`2026-10-27_vs_orbslam3.md`），
   不是迴環（18 次執行都沒有觸發）、也不是輸出方式（`2026-10-28_refined_output.md`：只差 0–12%）。
-- MyVO 的 KLT 角點加描述子，間隔 1 秒以上就難以認回；多尺度 ORB 在 xyz 間隔 10 秒以上仍有 89%
-  能只靠描述子解出正確的相對位姿（MyVO 角點 24%），rpy 64% 對 2%
+- Anchora 的 KLT 角點加描述子，間隔 1 秒以上就難以認回；多尺度 ORB 在 xyz 間隔 10 秒以上仍有 89%
+  能只靠描述子解出正確的相對位姿（Anchora 角點 24%），rpy 64% 對 2%
   （`2026-10-28_feature_repeatability.md`）。
-- 但 ORB 偵測每次約 7 ms：每幀都做會吃掉 MyVO 約 2 倍的速度優勢。
+- 但 ORB 偵測每次約 7 ms：每幀都做會吃掉 Anchora 約 2 倍的速度優勢。
 
 ## 架構：兩種特徵，各做擅長的事
 
@@ -71,7 +71,7 @@ ORB-SLAM3 只作為外部評測對象；它的程式碼（含 `ORBextractor`）�
 ## 4. 追丟後重新定位（第 4 階段）
 
 追丟時，用目前幀的 ORB 與不活躍地圖（及仍保留的關鍵幀）只靠描述子比對，PnP RANSAC 求位姿，
-成功就接回原地圖、不開新段（`myvo_features` 的實驗即是這個流程）。之後若地圖變大，再考慮以自行訓練
+成功就接回原地圖、不開新段（`anchora_features` 的實驗即是這個流程）。之後若地圖變大，再考慮以自行訓練
 的詞袋加速候選篩選（不使用 `ORBvoc.txt`）。
 
 **實作（RGB-D）**：
@@ -109,7 +109,7 @@ ORB-SLAM3 的結果並列。
 
 - 設計說明 11 的影像塊對齊（`patch_alignment`）在第 1 階段由 ORB 取代並移除；不活躍地圖、合併副本、
   資訊矩陣、對照組統計沿用。
-- 新增的相依：OpenCV `features2d`（已在 vcpkg 的 OpenCV 中，Apache-2.0；`myvo_features` 已在使用）。
+- 新增的相依：OpenCV `features2d`（已在 vcpkg 的 OpenCV 中，Apache-2.0；`anchora_features` 已在使用）。
 
 ## 參考文獻
 

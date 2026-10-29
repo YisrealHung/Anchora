@@ -1,13 +1,13 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/mode.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/mode.hpp"
 
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -53,7 +53,7 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
   const auto camera_it = rig.cameras.find(options.camera);
   const CameraCalibration* camera = camera_it == rig.cameras.end() ? nullptr : &camera_it->second;
   if (!camera) {
-    missing.push_back(cam + " -> myvo_calib import ost.yaml -o rig.yaml, or myvo_calib calibrate");
+    missing.push_back(cam + " -> anchora_calib import ost.yaml -o rig.yaml, or anchora_calib calibrate");
   } else if (options.image_type == ImageType::Rectified && !camera->P) {
     missing.push_back(cam + ".P (needed for image_type rectified) -> import a calibration that has a "
                             "projection matrix, or use image_type raw");
@@ -63,10 +63,10 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
   }
   if (needsImu(options.mode)) {
     if (!rig.imu || !rig.imu->noise) {
-      missing.push_back("imu noise -> myvo_calib import imu.yaml (Kalibr IMU file) -o rig.yaml");
+      missing.push_back("imu noise -> anchora_calib import imu.yaml (Kalibr IMU file) -o rig.yaml");
     }
     if (!rig.imu || !rig.imu->T_cam_imu) {
-      missing.push_back("imu.T_cam_imu -> myvo_calib import camchain-imucam.yaml (Kalibr) -o rig.yaml");
+      missing.push_back("imu.T_cam_imu -> anchora_calib import camchain-imucam.yaml (Kalibr) -o rig.yaml");
     }
   }
   if (!missing.empty()) {
@@ -125,7 +125,7 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
   if (rig.depth) {
     if (needsDepth(options.mode)) {
       if (rig.depth->registered_to != options.camera) {
-        // A separate depth camera: MyVO aligns the depth itself (docs/design/10_rgbd.md),
+        // A separate depth camera: Anchora aligns the depth itself (docs/design/10_rgbd.md),
         // which needs that camera's intrinsics and its pose relative to the color camera.
         const auto depth_camera = rig.cameras.find(rig.depth->registered_to);
         if (depth_camera == rig.cameras.end() || !rig.depth->T_color_depth) {
@@ -138,7 +138,7 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
         } catch (const std::invalid_argument& e) {
           throw CalibrationError("cameras." + rig.depth->registered_to + ": " + e.what());
         }
-        report.used.push_back("cameras." + rig.depth->registered_to + ", depth.T_color_depth (depth aligned by MyVO)");
+        report.used.push_back("cameras." + rig.depth->registered_to + ", depth.T_color_depth (depth aligned by Anchora)");
         report.ignored.erase(std::remove(report.ignored.begin(), report.ignored.end(),
                                          "cameras." + rig.depth->registered_to + " (not selected)"),
                              report.ignored.end());
@@ -185,4 +185,4 @@ void printUsageReport(std::ostream& out, const Rig& rig, const ResolveOptions& o
   }
 }
 
-}  // namespace myvo
+}  // namespace anchora

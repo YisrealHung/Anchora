@@ -49,8 +49,8 @@ rpy 剩下的一次斷段與整條 ATE，是下一個要查的地方：追丟時
 ## 5. 重現
 
 ```powershell
-myvo_run --tum <seq> --rig myvo\config\rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <seq>\groundtruth.txt --se3 --merge-segments
+anchora_run --tum <seq> --rig anchora\config\rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
+anchora_eval --estimate traj.txt --groundtruth <seq>\groundtruth.txt --se3 --merge-segments
 ```
 
 關閉重新定位：`odometry.yaml` 加上 `relocalize: false`。

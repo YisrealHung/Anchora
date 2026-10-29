@@ -1,6 +1,6 @@
 # Third-party components
 
-Every dependency linked into MyVO must be under a permissive license. Add a row here
+Every dependency linked into Anchora must be under a permissive license. Add a row here
 before adding a dependency, and run `scripts/check_licenses.py` after installing it.
 
 | Component | Used for | License | Linked | Notes |

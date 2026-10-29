@@ -111,7 +111,7 @@ class IFeatureTracker {
 | **合計** | **平均 6–7.7 ms，p95 7.7–10.2 ms** |
 
 追蹤保留率 99.4%。TUM 真實影像上的量測與最慢 5% 幀的分析見
-`docs/validation/2026-10-27_rgbd_latency.md`。真實影像（模糊、曝光變化）的數字需用 `myvo_track --headless` 在
+`docs/validation/2026-10-27_rgbd_latency.md`。真實影像（模糊、曝光變化）的數字需用 `anchora_track --headless` 在
 EuRoC 或自錄資料上重新量測。
 
 ## 驗證
@@ -119,7 +119,7 @@ EuRoC 或自錄資料上重新量測。
 - 單元測試：合成紋理影像做已知次像素平移，追蹤誤差 < 0.05 px 且 ID 保持不變；
   網格分布與最小間距；無紋理區域不產生特徵；被遮擋區域的特徵被前後向檢查剔除；
   在合成 3D 場景加入 20% 外點時，本質矩陣 RANSAC 的剔除率與誤刪率。
-- 工具 `myvo_track`：webcam 或 EuRoC / 錄製資料的即時視覺化與統計，可用 `--headless`
+- 工具 `anchora_track`：webcam 或 EuRoC / 錄製資料的即時視覺化與統計，可用 `--headless`
   在資料集上輸出平均追蹤數、軌跡長度與耗時，作為之後調參的基準。
 
 ## 參考文獻

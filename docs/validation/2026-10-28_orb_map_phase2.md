@@ -120,13 +120,13 @@ rpy（10 次）與 xyz（6 次）交錯執行，部分設定 3–5 次；中位�
 desk 沒有變差：每段 ATE 略好（−4%）、範圍較窄，p95 相同（兩者都有 26–36 ms 的離群值，同一時段的機器干擾）。
 整條 ATE 由斷段決定，差異在變異內。
 
-**預設改為 `reuse_mode: anchor`**。它只在 RGB-D 模式且呼叫過 `setCamera`（`myvo_run` 會設定）時啟動；單目與
+**預設改為 `reuse_mode: anchor`**。它只在 RGB-D 模式且呼叫過 `setCamera`（`anchora_run` 會設定）時啟動；單目與
 沒有相機模型的呼叫端行為不變。
 
 ## 7. 重現
 
 ```powershell
-myvo_run --tum <seq> --rig myvo\config\rig_tum_fr1.yaml --mode rgbd --headless `
+anchora_run --tum <seq> --rig anchora\config\rig_tum_fr1.yaml --mode rgbd --headless `
          --odometry-config <odometry.yaml + reuse_mode: anchor, reuse_prior_weight: α> --trajectory traj.txt
-myvo_eval --estimate traj.txt --groundtruth <seq>\groundtruth.txt --se3 --merge-segments
+anchora_eval --estimate traj.txt --groundtruth <seq>\groundtruth.txt --se3 --merge-segments
 ```

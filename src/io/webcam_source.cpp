@@ -1,10 +1,10 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/io/webcam_source.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/io/webcam_source.hpp"
 
 #include <chrono>
 #include <utility>
 
-namespace myvo {
+namespace anchora {
 
 int64_t monotonicNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -51,4 +51,4 @@ bool WebcamSource::next(ImageFrame* frame) {
   return capture_.retrieve(frame->image) && !frame->image.empty();
 }
 
-}  // namespace myvo
+}  // namespace anchora

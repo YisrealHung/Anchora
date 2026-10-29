@@ -1,6 +1,6 @@
 # TUM RGB-D benchmark, Freiburg 1 color camera (640x480, images NOT undistorted).
 # Intrinsics as published on https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats
-# (d0..d4 = k1, k2, p1, p2, k3). For validation only; the dataset is not shipped with MyVO.
+# (d0..d4 = k1, k2, p1, p2, k3). For validation only; the dataset is not shipped with Anchora.
 version: 1
 rig_name: tum_freiburg1
 cameras:

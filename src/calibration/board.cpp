@@ -1,8 +1,8 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/board.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/board.hpp"
 
-#include "myvo/calibration/importers.hpp"
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/importers.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -13,7 +13,7 @@
 #include <fstream>
 #include <map>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -169,4 +169,4 @@ cv::Mat BoardDetector::render(int pixels_per_square, int margin_pixels) const {
   return image;
 }
 
-}  // namespace myvo
+}  // namespace anchora

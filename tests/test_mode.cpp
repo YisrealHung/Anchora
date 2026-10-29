@@ -1,13 +1,13 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/mode.hpp"
-#include "myvo/calibration/rig_io.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/mode.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 Rig webcamRig() {
@@ -114,7 +114,7 @@ TEST(Mode, RgbdPassesDepthThrough) {
   rig.depth->registered_to = "ir";
   EXPECT_NE(errorOf(rig, options).find("depth.T_color_depth"), std::string::npos);
 
-  // ...and with both, MyVO aligns the depth itself.
+  // ...and with both, Anchora aligns the depth itself.
   CameraCalibration ir = rig.cameras.at("color");
   ir.width = 320;
   ir.height = 240;
@@ -124,7 +124,7 @@ TEST(Mode, RgbdPassesDepthThrough) {
   const ResolvedCalibration aligned = resolveCalibration(rig, options);
   ASSERT_TRUE(aligned.depth_camera);
   EXPECT_EQ(aligned.depth_camera->width(), 320);
-  EXPECT_TRUE(contains(aligned.report.used, "depth aligned by MyVO"));
+  EXPECT_TRUE(contains(aligned.report.used, "depth aligned by Anchora"));
   EXPECT_FALSE(contains(aligned.report.ignored, "cameras.ir"));
 }
 
@@ -156,4 +156,4 @@ TEST(Mode, UsageReportMentionsModeAndChecks) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

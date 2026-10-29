@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/io/euroc_source.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/io/euroc_source.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 
 #include <fstream>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -49,4 +49,4 @@ bool EurocSource::next(ImageFrame* frame) {
   return true;
 }
 
-}  // namespace myvo
+}  // namespace anchora

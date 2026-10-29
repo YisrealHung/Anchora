@@ -1,5 +1,5 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/initialization/monocular_initializer.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/initialization/monocular_initializer.hpp"
 
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
@@ -10,7 +10,7 @@
 #include <map>
 #include <random>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 constexpr double kFocal = 500.0;
@@ -216,4 +216,4 @@ TEST(MonocularInitializer, ReplacesAStaleReference) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

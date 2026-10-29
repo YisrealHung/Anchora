@@ -88,7 +88,7 @@ r_d = (z_pred − z_meas) / σ(z_meas)，  z_pred = (R·X + t).z，  σ(z) = a +
 
 ## 6. RGB-D 校正驗證
 
-### 6.1 以標定板（`myvo_calib validate-rgbd`）
+### 6.1 以標定板（`anchora_calib validate-rgbd`）
 每張影像：
 1. 彩色影像偵測標定板 → 以 rig 內參 PnP 求板子位姿（只靠彩色與已知板子尺寸，與深度無關）；
 2. 板子範圍內（內縮半格）的深度像素反投影成 3D 點；
@@ -105,7 +105,7 @@ r_d = (z_pred − z_meas) / σ(z_meas)，  z_pred = (R·X + t).z，  σ(z) = a +
 - 比值的中位數 k 是「感測器的公尺」與「地圖單位」的比例；同一條單目軌跡以 Sim(3) 對齊動作捕捉
   真值得到的尺度 s 也是「真實公尺 / 地圖單位」。**k 與 s 一致 ⇔ 深度比例正確**（例如 TUM 的 1/5000）。
 
-`myvo_run --depth-check` 輸出這些統計。
+`anchora_run --depth-check` 輸出這些統計。
 
 ## 驗證結果摘要
 

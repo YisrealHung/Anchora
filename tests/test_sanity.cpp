@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/sanity.hpp"
-#include "myvo/camera/pinhole_distortion.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/sanity.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 
-namespace myvo {
+namespace anchora {
 namespace {
 
 int count(const std::vector<Finding>& findings, Severity severity) {
@@ -41,4 +41,4 @@ TEST(Sanity, FlagsDistortionThatFoldsOver) {
 }
 
 }  // namespace
-}  // namespace myvo
+}  // namespace anchora

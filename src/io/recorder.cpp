@@ -1,12 +1,12 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/io/recorder.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/io/recorder.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 
 #include <filesystem>
 #include <stdexcept>
 
-namespace myvo {
+namespace anchora {
 
 Recorder::Recorder(const std::string& root, const std::string& camera) {
   const std::filesystem::path dir = std::filesystem::path(root) / "mav0" / camera;
@@ -27,4 +27,4 @@ void Recorder::write(const ImageFrame& frame) {
   ++count_;
 }
 
-}  // namespace myvo
+}  // namespace anchora

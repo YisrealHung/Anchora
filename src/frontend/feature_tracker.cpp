@@ -1,16 +1,16 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/frontend/feature_tracker.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/frontend/feature_tracker.hpp"
 
-#include "myvo/frontend/grid_detector.hpp"
-#include "myvo/geometry/rotation.hpp"
-#include "myvo/frontend/outlier_rejection.hpp"
+#include "anchora/frontend/grid_detector.hpp"
+#include "anchora/geometry/rotation.hpp"
+#include "anchora/frontend/outlier_rejection.hpp"
 
 #include <opencv2/video/tracking.hpp>
 
 #include <algorithm>
 #include <chrono>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -240,4 +240,4 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   return out;
 }
 
-}  // namespace myvo
+}  // namespace anchora

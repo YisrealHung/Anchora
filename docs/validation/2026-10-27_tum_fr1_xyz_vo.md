@@ -5,9 +5,9 @@
 ## 執行方式
 
 ```powershell
-myvo_run  --tum datasets\tum\rgbd_dataset_freiburg1_xyz --rig myvo\config\rig_tum_fr1.yaml `
+anchora_run  --tum datasets\tum\rgbd_dataset_freiburg1_xyz --rig anchora\config\rig_tum_fr1.yaml `
           --headless --trajectory fr1_xyz_traj.txt
-myvo_eval --estimate fr1_xyz_traj.txt --groundtruth datasets\tum\rgbd_dataset_freiburg1_xyz\groundtruth.txt
+anchora_eval --estimate fr1_xyz_traj.txt --groundtruth datasets\tum\rgbd_dataset_freiburg1_xyz\groundtruth.txt
 ```
 
 評估：每段軌跡各自以 Sim(3)（Umeyama）對齊真值，ATE 為對齊後位置誤差，RPE 時間間隔 1 秒。

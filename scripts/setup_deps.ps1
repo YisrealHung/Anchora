@@ -1,4 +1,4 @@
-# Installs MyVO's dependencies with vcpkg (manifest mode) and checks their licenses.
+# Installs Anchora's dependencies with vcpkg (manifest mode) and checks their licenses.
 #
 # What it does:
 #   1. Clones vcpkg from https://github.com/microsoft/vcpkg into $VcpkgRoot if it is missing

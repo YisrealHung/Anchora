@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/calibration/calibrator.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/calibration/calibrator.hpp"
 
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <Eigen/Core>
 #include <opencv2/calib3d.hpp>
@@ -11,7 +11,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -84,9 +84,9 @@ CalibrationResult calibrateFromViews(const std::vector<BoardObservation>& views,
   for (size_t i = 0; i < num_coefficients; ++i) {
     camera.D.push_back(i < static_cast<size_t>(D.cols) ? D.at<double>(0, static_cast<int>(i)) : 0.0);
   }
-  camera.source = "myvo_calib";
+  camera.source = "anchora_calib";
 
-  // Recompute the reprojection error with MyVO's camera model rather than trusting
+  // Recompute the reprojection error with Anchora's camera model rather than trusting
   // OpenCV's number, so a mismatch between the two models shows up here.
   const auto camera_model = camera.makeModel();
   double sum_squared = 0.0;
@@ -142,4 +142,4 @@ CalibrationResult calibrateFromViews(const std::vector<BoardObservation>& views,
   return result;
 }
 
-}  // namespace myvo
+}  // namespace anchora

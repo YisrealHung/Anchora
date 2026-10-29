@@ -1,9 +1,9 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/frontend/outlier_rejection.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/frontend/outlier_rejection.hpp"
 
 #include <opencv2/calib3d.hpp>
 
-namespace myvo {
+namespace anchora {
 
 bool epipolarInliers(const std::vector<cv::Point2f>& previous, const std::vector<cv::Point2f>& current,
                      EpipolarModel model, double threshold, double confidence, std::vector<uchar>* inliers,
@@ -28,4 +28,4 @@ bool epipolarInliers(const std::vector<cv::Point2f>& previous, const std::vector
   return true;
 }
 
-}  // namespace myvo
+}  // namespace anchora

@@ -1,8 +1,8 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 // Small yaml-cpp helpers shared by the calibration readers and writers.
 #pragma once
 
-#include "myvo/calibration/rig_io.hpp"
+#include "anchora/calibration/rig_io.hpp"
 
 #include <Eigen/Core>
 #include <yaml-cpp/yaml.h>
@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace myvo::yaml {
+namespace anchora::yaml {
 
 inline void flatten(const YAML::Node& node, std::vector<double>* out) {
   if (node.IsSequence()) {
@@ -75,4 +75,4 @@ inline void emitNumbers(YAML::Emitter& out, const std::string& key, const std::v
   out << YAML::EndSeq;
 }
 
-}  // namespace myvo::yaml
+}  // namespace anchora::yaml

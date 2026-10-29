@@ -1,7 +1,7 @@
-// Copyright 2026 MyVO contributors. SPDX-License-Identifier: Apache-2.0
-#include "myvo/initialization/monocular_initializer.hpp"
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/initialization/monocular_initializer.hpp"
 
-#include "myvo/calibration/importers.hpp"
+#include "anchora/calibration/importers.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <yaml-cpp/yaml.h>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace myvo {
+namespace anchora {
 
 namespace {
 
@@ -290,4 +290,4 @@ InitializerStatus MonocularInitializer::addFrame(const TrackedFrame& frame) {
   return status;
 }
 
-}  // namespace myvo
+}  // namespace anchora
