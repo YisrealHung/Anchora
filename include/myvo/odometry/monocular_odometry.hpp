@@ -79,7 +79,7 @@ struct OdometryConfig {
   // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera) |
   // anchor: as rgbd, and the landmarks from outside the window that a keyframe finds anchor
   // it in the window optimization (§3.1 A).
-  std::string reuse_mode = "off";
+  std::string reuse_mode = "anchor";
   // anchor: weight of a landmark's position prior (its creation-time information times
   // this); negative holds the landmark fixed (the "frozen" control of design note 11 §4).
   double reuse_prior_weight = 0.3;

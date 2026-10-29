@@ -35,7 +35,7 @@ reanchor_min_depth_agreement: 0.6
 # false: no probation after an RGB-D initialization (fewer segments, worse ATE on fr1_rpy)
 rgbd_probation: true
 # Map reuse with keyframe ORB (docs/design/12_orb_keyframe_map.md): off | rgbd (report only) | anchor
-reuse_mode: off
+reuse_mode: anchor
 reuse_max_points: 20000
 reuse_new_landmarks: 400
 reuse_radius_px: 15.0
