@@ -37,13 +37,22 @@
         {
           "name": "v4l",
           "platform": "linux"
-        },
-        {
-          "name": "gtk",
-          "platform": "linux"
         }
       ]
     }
   ],
+  "features": {
+    "linux-gui": {
+      "description": "Windows for the live tools on a Linux desktop (GTK); headless builds, such as WSL test machines, leave it out",
+      "dependencies": [
+        {
+          "name": "opencv4",
+          "default-features": false,
+          "features": ["gtk"],
+          "platform": "linux"
+        }
+      ]
+    }
+  },
   "builtin-baseline": "0e5030f583a5427123cd3b714255e5ae62faa3ba"
 }

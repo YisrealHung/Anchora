@@ -255,42 +255,69 @@ TEST(CpuKltTracker, StaysWithinTheFrameBudget) {
   EXPECT_GT(static_cast<double>(tracked) / previous, 0.9);
 }
 
-TEST(EpipolarInliers, FindsInjectedOutliers) {
-  std::mt19937 rng(42);
-  std::uniform_real_distribution<double> xy(-1.0, 1.0), depth(3.0, 6.0), coin(0.0, 1.0);
-  std::normal_distribution<double> noise(0.0, 0.5 / 500.0);  // 0.5 px at f = 500
-  const Eigen::Matrix3d R = Eigen::AngleAxisd(0.09, Eigen::Vector3d::UnitY()).toRotationMatrix();
-  const Eigen::Vector3d t(0.3, 0.0, 0.05);
-
-  std::vector<cv::Point2f> a, b;
-  std::vector<bool> is_outlier;
-  for (int i = 0; i < 200; ++i) {
-    const Eigen::Vector3d X(xy(rng) * 2.0, xy(rng) * 1.5, depth(rng));
-    const Eigen::Vector3d Y = R * X + t;
-    a.emplace_back(static_cast<float>(X.x() / X.z() + noise(rng)), static_cast<float>(X.y() / X.z() + noise(rng)));
-    const bool outlier = coin(rng) < 0.2;
-    is_outlier.push_back(outlier);
-    if (outlier) {
-      b.emplace_back(static_cast<float>(xy(rng) * 0.6), static_cast<float>(xy(rng) * 0.45));
-    } else {
-      b.emplace_back(static_cast<float>(Y.x() / Y.z() + noise(rng)), static_cast<float>(Y.y() / Y.z() + noise(rng)));
-    }
-  }
-
-  std::vector<uchar> inliers;
-  ASSERT_TRUE(epipolarInliers(a, b, EpipolarModel::Essential, 1.5 / 500.0, 0.999, &inliers));
+struct EpipolarCounts {
   int outliers = 0, caught = 0, good = 0, wrongly_rejected = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (is_outlier[i]) {
-      ++outliers;
-      if (!inliers[i]) ++caught;
-    } else {
-      ++good;
-      if (!inliers[i]) ++wrongly_rejected;
+  int worst_rejected_percent = 0;
+};
+
+// Two views of 200 points (0.5 px noise at f = 500), 20% of the matches replaced by random
+// points, over many seeds: a single seed decides too little (the data also differs between
+// standard libraries, whose distributions are implemented differently).
+EpipolarCounts epipolarOverSeeds(RobustMethod method, int seeds) {
+  EpipolarCounts total;
+  for (int seed = 1; seed <= seeds; ++seed) {
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::uniform_real_distribution<double> xy(-1.0, 1.0), depth(3.0, 6.0), coin(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 0.5 / 500.0);
+    const Eigen::Matrix3d R = Eigen::AngleAxisd(0.09, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d t(0.3, 0.0, 0.05);
+    std::vector<cv::Point2f> a, b;
+    std::vector<bool> is_outlier;
+    for (int i = 0; i < 200; ++i) {
+      const Eigen::Vector3d X(xy(rng) * 2.0, xy(rng) * 1.5, depth(rng));
+      const Eigen::Vector3d Y = R * X + t;
+      a.emplace_back(static_cast<float>(X.x() / X.z() + noise(rng)), static_cast<float>(X.y() / X.z() + noise(rng)));
+      const bool outlier = coin(rng) < 0.2;
+      is_outlier.push_back(outlier);
+      if (outlier) {
+        b.emplace_back(static_cast<float>(xy(rng) * 0.6), static_cast<float>(xy(rng) * 0.45));
+      } else {
+        b.emplace_back(static_cast<float>(Y.x() / Y.z() + noise(rng)), static_cast<float>(Y.y() / Y.z() + noise(rng)));
+      }
     }
+    std::vector<uchar> inliers;
+    EXPECT_TRUE(epipolarInliers(a, b, EpipolarModel::Essential, 1.5 / 500.0, 0.999, &inliers, 1000, method));
+    int good = 0, wrong = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (is_outlier[i]) {
+        ++total.outliers;
+        if (!inliers[i]) ++total.caught;
+      } else {
+        ++good;
+        if (!inliers[i]) ++wrong;
+      }
+    }
+    total.good += good;
+    total.wrongly_rejected += wrong;
+    total.worst_rejected_percent = std::max(total.worst_rejected_percent, 100 * wrong / good);
   }
-  EXPECT_GE(caught, static_cast<int>(0.95 * outliers));
-  EXPECT_LE(wrongly_rejected, static_cast<int>(0.05 * good));
+  return total;
+}
+
+TEST(EpipolarInliers, FindsInjectedOutliers) {
+  const EpipolarCounts usac = epipolarOverSeeds(RobustMethod::Usac, 30);
+  const EpipolarCounts ransac = epipolarOverSeeds(RobustMethod::Ransac, 30);
+  std::printf("[ epipolar ] 30 seeds: USAC catches %.1f%% of outliers, rejects %.1f%% of good matches (worst %d%%); "
+              "RANSAC %.1f%%, %.1f%% (worst %d%%)\n",
+              100.0 * usac.caught / usac.outliers, 100.0 * usac.wrongly_rejected / usac.good,
+              usac.worst_rejected_percent, 100.0 * ransac.caught / ransac.outliers,
+              100.0 * ransac.wrongly_rejected / ransac.good, ransac.worst_rejected_percent);
+  EXPECT_GE(usac.caught, 0.95 * usac.outliers);
+  EXPECT_LE(usac.wrongly_rejected, 0.03 * usac.good);
+  EXPECT_LE(usac.worst_rejected_percent, 10);
+  // Plain RANSAC finds the outliers too, but its unrefined model throws away more good matches.
+  EXPECT_GE(ransac.caught, 0.95 * ransac.outliers);
+  EXPECT_LT(usac.wrongly_rejected, ransac.wrongly_rejected);
 }
 
 TEST(EpipolarInliers, TooFewPointsKeepsEverything) {

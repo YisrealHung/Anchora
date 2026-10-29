@@ -33,6 +33,7 @@ FrontendConfig loadFrontendConfig(const std::string& path) {
       {"max_ransac_reject_ratio", [&](const YAML::Node& n) { c.max_ransac_reject_ratio = n.as<double>(); }},
       {"use_clahe", [&](const YAML::Node& n) { c.use_clahe = n.as<bool>(); }},
       {"ransac_max_iterations", [&](const YAML::Node& n) { c.ransac_max_iterations = n.as<int>(); }},
+      {"ransac_method", [&](const YAML::Node& n) { c.ransac_method = n.as<std::string>(); }},
       {"redetect_ratio", [&](const YAML::Node& n) { c.redetect_ratio = n.as<double>(); }},
       {"redetect_max_interval", [&](const YAML::Node& n) { c.redetect_max_interval = n.as<int>(); }},
   };
@@ -56,7 +57,8 @@ FrontendConfig loadFrontendConfig(const std::string& path) {
   }
 
   if (c.max_features < 1 || c.grid_cols < 1 || c.grid_rows < 1 || c.klt_window < 5 || c.klt_levels < 0 ||
-      c.fb_threshold_px <= 0 || c.ransac_threshold_px <= 0) {
+      c.fb_threshold_px <= 0 || c.ransac_threshold_px <= 0 ||
+      (c.ransac_method != "ransac" && c.ransac_method != "usac")) {
     throw std::runtime_error(path + ": frontend parameter out of range");
   }
   return c;

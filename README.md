@@ -19,7 +19,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 | fr1_xyz | ATE | 1.4–1.5 cm（1 段） | 1.0–1.1 cm（1 段） |
 | fr1_desk | 每段 ATE / 整條 ATE | 2.5 / 4.7 cm（1–2 段） | 1.7 cm（1 段） |
 | fr1_rpy | 每段 ATE / 整條 ATE | 3.1 / 5.3 cm（2 段） | 2.1–2.2 cm（1 段） |
-| 全部 | 每幀 p95 | 17–21 ms | 25–78 ms |
+| 全部 | 每幀 p95 | 17–21 ms（WSL：13–17 ms） | 25–78 ms |
 | | 授權 | Apache-2.0 | GPLv3 |
 
 - 2026-10-27 時，Anchora 在 xyz 的 ATE 是 2.4–2.7 cm（約 ORB-SLAM3 的 2.5 倍），desk、rpy 會斷成 2–7 段。
@@ -35,7 +35,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
                     每一幀（主執行緒，追蹤）
  影像 ─► 前端 KLT 追蹤 ─► 特徵深度取樣（RGB-D）─► PnP 求位姿 ─► 是否插入關鍵幀？
           │ 網格 Shi-Tomasi 角點、金字塔 KLT、            │ 否：輸出位姿
-          │ 旋轉預測、前後向檢查、對極 RANSAC             │ 是：建立新地圖點，啟動兩個背景工作 ▼
+          │ 旋轉預測、前後向檢查、對極檢查（USAC）        │ 是：建立新地圖點，啟動兩個背景工作 ▼
           │
           ├────────── 背景工作 1：視窗 BA（低優先）─────────────────────────────┐
           │   最近 10 個關鍵幀與地圖點、Ceres DENSE_SCHUR、Huber、深度殘差、     │
@@ -57,7 +57,7 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 | `camera` | 針孔 + Brown-Conrady / rational、Kannala-Brandt 魚眼 | 01 |
 | `calibration` | `rig.yaml`、匯入（ROS、OpenCV）、模式判斷、合理性檢查、ChArUco 標定、深度校正檢查 | 02、10 |
 | `io` | 網路攝影機、EuRoC、TUM（彩色 + 深度）、錄影 | 03 |
-| `frontend` | 網格 Shi-Tomasi、金字塔 KLT（旋轉預測、rolling shutter 補償）、對極 RANSAC、按需偵測；關鍵幀 ORB（網格分布） | 04、09、12 |
+| `frontend` | 網格 Shi-Tomasi、金字塔 KLT（旋轉預測、rolling shutter 補償）、對極檢查（OpenCV USAC）、按需偵測；關鍵幀 ORB（網格分布） | 04、09、12 |
 | `initialization` | 單目兩視圖初始化（以 GRIC 選本質矩陣或單應矩陣、多重假設） | 05 |
 | `odometry` | PnP 追蹤、試用期、關鍵幀、連續三角化、暫定點（純旋轉）、段落銜接、RGB-D 重新錨定、ORB 地標地圖、重新定位、事後修正軌跡 | 06、08、10、12 |
 | `optimization` | 滑動視窗 BA（Ceres）、逐點 Schur 邊緣化、深度殘差、地標錨點 | 07、12 |
@@ -72,8 +72,8 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 
 **每一幀（主執行緒）**
 
-1. 前端：上一幀的特徵以金字塔 KLT 追蹤（以上一個角速度預測起點），前後向誤差 > 1 px 或對極 RANSAC 外點者
-   剔除；追蹤數量不足或每 5 幀，在空的網格補偵測 Shi-Tomasi 角點（最多 200 個）。
+1. 前端：上一幀的特徵以金字塔 KLT 追蹤（以上一個角速度預測起點），前後向誤差 > 1 px 或對極檢查的外點
+   剔除（USAC：RANSAC 加上對最佳模型的局部最佳化，比一般 RANSAC 少剔除正確點、也更快）；追蹤數量不足或每 5 幀，在空的網格補偵測 Shi-Tomasi 角點（最多 200 個）。
 2. RGB-D：每個特徵取深度（3×3 鄰域一致才採用）。
 3. PnP：已三角化的地圖點優先，SQPnP + RANSAC，再 Levenberg-Marquardt；暫定點只在三角化點不足時參與。
 4. 判斷：內點數與內點比例；新地圖先經過試用期（平均內點比例）。RGB-D 內點比例略低但深度吻合時，
@@ -110,6 +110,8 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 | 地標錨定視窗 BA | xyz ATE 2.28 → 1.37–1.54 cm；rpy、desk 每段 ATE 約 −17% | `2026-10-28_orb_map_phase2.md` |
 | 降低延遲 | 背景低優先 + 地圖 ORB 500：rpy p95 回到關閉時的水準 | 同上 §5 |
 | 重新定位 | rpy 段數 4 → 2、desk 2 → 1；desk 整條 ATE 13.1 → 3.3–4.7 cm | `2026-10-29_relocalization.md` |
+| WSL 建置 | Linux 版與 Windows 精度相同；發現對極測試依賴單一種子（50 組中 20 組會失敗） | README「建置（Linux / WSL）」 |
+| 對極檢查改用 USAC | 每幀 p95 −1～−5 ms，ATE 持平，誤刪的正確點 4.6% → 0.6% | `2026-10-29_usac.md` |
 
 所有比較都是「關閉 / 開啟交錯執行、同一時段、多次取中位數」；只跑 1–3 次時的結論，有兩次在多跑幾次後被推翻。
 
@@ -131,6 +133,23 @@ RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs
 ```
 
 執行檔在 `build/windows-msvc/`。
+
+## 建置（Linux / WSL）
+
+需求：GCC 13 以上、CMake 3.21 以上、Git、Python 3、curl、zip / unzip、pkg-config。不需要 sudo，Ninja 由 vcpkg 提供。
+
+```bash
+scripts/setup_deps.sh         # vcpkg 裝到 ~/vcpkg（VCPKG_ROOT），從原始碼建置相依套件並檢查授權
+scripts/build.sh              # 設定 + 建置 + 執行單元測試；--skip-tests、--gui
+```
+
+執行檔在 `build/linux-gcc/`。
+
+- 不使用發行版的套件：Ubuntu 的 Ceres 連結了 SuiteSparse（含 LGPL / GPL 元件，授權檢查會拒絕），OpenCV 也低於 4.7。
+- 預設不建置 GTK（無視窗、適合 WSL 與評測機）；桌面上要用即時工具的視窗時，兩個腳本都加 `--gui`。
+- 平行編譯數依記憶體自動決定（每 2 GB 一個工作），可用 `VCPKG_MAX_CONCURRENCY` 覆寫。WSL 5 GB 時，相依套件
+  初次建置約 1 小時。
+- 在 WSL（Ubuntu 24.04、GCC 13）上，RGB-D xyz 的 ATE 與 Windows 相同（1.4–1.5 cm），每幀 p95 約 13 ms。
 
 ## 目錄
 

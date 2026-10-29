@@ -186,7 +186,8 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
 
       std::vector<uchar> inliers;
       stats.ransac_ran = epipolarInliers(a, b, calibrated ? EpipolarModel::Essential : EpipolarModel::Fundamental,
-                                         threshold, config_.ransac_confidence, &inliers, config_.ransac_max_iterations);
+                                         threshold, config_.ransac_confidence, &inliers, config_.ransac_max_iterations,
+                                         config_.ransac_method == "usac" ? RobustMethod::Usac : RobustMethod::Ransac);
       const auto rejected = static_cast<int>(std::count(inliers.begin(), inliers.end(), 0));
       if (stats.ransac_ran && rejected > config_.max_ransac_reject_ratio * static_cast<double>(kept.size())) {
         stats.ransac_degenerate = true;

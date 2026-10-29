@@ -32,6 +32,9 @@ struct FrontendConfig {
   // The epipolar check only removes gross outliers (PnP and BA are robust on their own),
   // so its iteration count is capped to bound the worst-case time.
   int ransac_max_iterations = 250;
+  // "usac" (local optimization of the best model: far fewer good tracks thrown away, and
+  // faster through earlier termination) or "ransac" (docs/validation/2026-10-29_usac.md).
+  std::string ransac_method = "usac";
 
   // Re-detection: only when tracks fell below this share of max_features, or at least
   // every redetect_max_interval frames (to refill cells that emptied out).
