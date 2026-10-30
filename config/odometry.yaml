@@ -32,6 +32,8 @@ max_chain_gap_s: 1.0
 # RGB-D re-anchoring instead of a new segment (docs/design/10_rgbd.md); 0 disables
 reanchor_min_inliers: 15
 reanchor_min_depth_agreement: 0.6
+# monocular: keep a consistent pose on fewer than min_pnp_inliers points (new keyframe there); 0 disables
+mono_rescue_min_inliers: 15
 # false: no probation after an RGB-D initialization (fewer segments, worse ATE on fr1_rpy)
 rgbd_probation: true
 # Map reuse with keyframe ORB (docs/design/12_orb_keyframe_map.md): off | rgbd (report only) | anchor

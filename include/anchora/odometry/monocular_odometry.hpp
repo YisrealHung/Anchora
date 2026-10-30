@@ -69,6 +69,10 @@ struct OdometryConfig {
   // (docs/design/10_rgbd.md). reanchor_min_inliers = 0 disables it.
   int reanchor_min_inliers = 15;
   double reanchor_min_depth_agreement = 0.6;
+  // Monocular: a pose that fails the inlier tests is kept if at least this many triangulated
+  // (not provisional) points, and at least min_inlier_ratio of them, are inliers; a keyframe
+  // with (provisional) points for every track is then inserted there. 0 disables it.
+  int mono_rescue_min_inliers = 15;
   // RGB-D: false skips the probation (a map built from depth has no two-view ambiguity), so
   // tracking (re-anchoring, the last good pose for chaining) starts right at initialization.
   // Halves the segments on fr1_rpy but loses about 0.7 cm of whole-run ATE, hence on by
@@ -126,8 +130,9 @@ enum class OdometryEvent {
   Initialized,
   InitializationRejected,  // the map failed its probation
   TrackingLost,
-  Reanchored,  // RGB-D: the map was rebuilt from this frame's depths, same segment
-  Relocalized,  // RGB-D: after a loss, found again among the landmarks; same segment
+  Reanchored,  // RGB-D: the map was rebuilt from this frame's depths; monocular: kept on few
+               // points (mono_rescue_min_inliers); same segment either way
+  Relocalized,  // after a loss, found again among the landmarks; same segment
 };
 const char* toString(OdometryEvent event);
 
@@ -396,6 +401,8 @@ class MonocularOdometry {
   // A loss whose new segment waits for the relocalization attempt.
   bool segment_pending_ = false;
   int relocalize_attempts_ = 0;
+  // Monocular: this frame was kept on few points; its keyframe gives every track a point.
+  bool rescue_keyframe_ = false;
   WindowOptimizer optimizer_;  // owned by the BA job while one is running
   std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
   std::future<BaJobResult> ba_job_;

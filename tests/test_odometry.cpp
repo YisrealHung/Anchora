@@ -252,7 +252,33 @@ TEST(MonocularOdometry, WithoutProvisionalPointsPureRotationLosesTracking) {
   OdometryConfig config = synchronous();
   config.provisional_trigger_points = 0;
   config.provisional_trigger_ratio = 0.0;
+  config.mono_rescue_min_inliers = 0;  // its keyframe would make provisional points too
   EXPECT_GE(run(sequence, config, 270).lost, 1);
+}
+
+// Provisional points that come only after the map is below min_pnp_inliers (25 < 30): the
+// count fails first. Keeping the consistent pose on fewer points (mono_rescue_min_inliers)
+// gives the keyframe its chance; without it the track is lost.
+TEST(MonocularOdometry, KeepsAConsistentPoseOnFewPointsUnderRotation) {
+  OdometryConfig late = synchronous();
+  late.provisional_trigger_points = 25;
+  late.provisional_trigger_ratio = 0.0;
+  SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
+  const RunStats kept = run(sequence, late, 270);
+  int rescued = 0;
+  for (size_t p = kept.events.find("re-anchored"); p != std::string::npos; p = kept.events.find("re-anchored", p + 1)) {
+    ++rescued;
+  }
+  OdometryConfig control = late;
+  control.mono_rescue_min_inliers = 0;
+  SyntheticSequence same(arc(21), translateTurnTranslate, 21);
+  const RunStats lost = run(same, control, 270);
+  std::printf("[ odometry ] rotation with late provisional points: %d kept on few points, lost %d; "
+              "without: lost %d\n",
+              rescued, kept.lost, lost.lost);
+  EXPECT_GE(rescued, 1) << kept.events;
+  EXPECT_EQ(kept.lost, 0) << kept.events;
+  EXPECT_GE(lost.lost, 1) << lost.events;
 }
 
 // Points within sensor range so that most features have depth.

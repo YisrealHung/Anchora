@@ -100,6 +100,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"reanchor_min_inliers", [&](const YAML::Node& n) { c.reanchor_min_inliers = n.as<int>(); }},
       {"reanchor_min_depth_agreement",
        [&](const YAML::Node& n) { c.reanchor_min_depth_agreement = n.as<double>(); }},
+      {"mono_rescue_min_inliers", [&](const YAML::Node& n) { c.mono_rescue_min_inliers = n.as<int>(); }},
       {"rgbd_probation", [&](const YAML::Node& n) { c.rgbd_probation = n.as<bool>(); }},
       {"reuse_mode",
        [&](const YAML::Node& n) {
@@ -587,7 +588,11 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     solve_set.resize(ids.size());
     for (size_t i = 0; i < ids.size(); ++i) solve_set[i] = i;
   }
-  bool ok = static_cast<int>(solve_set.size()) >= config_.min_pnp_inliers;
+  // Fewer points still give a pose that may be kept (monocular, see below).
+  const bool rescue_possible = !rgbd_ && state_ == OdometryState::Tracking && config_.mono_rescue_min_inliers > 0;
+  const int min_solve = rescue_possible ? std::min(config_.min_pnp_inliers, config_.mono_rescue_min_inliers)
+                                        : config_.min_pnp_inliers;
+  bool ok = static_cast<int>(solve_set.size()) >= min_solve;
   cv::Mat rvec, tvec;
   std::vector<int> inliers;
   const double threshold = config_.pnp_threshold_px / focal_px_;
@@ -694,6 +699,20 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     }
   }
 
+  // Monocular: under pure rotation or a fast turn the map runs out of points before new ones
+  // can be triangulated, and tracking fails on the count while the remaining points still
+  // agree on the pose. That pose is kept and a keyframe is inserted here at once, with
+  // (provisional) points for every track, in the same window and scale. Only triangulated
+  // points vouch for the pose: provisional ones (an assumed depth) agree with almost any
+  // rotation, and a fast turn accepted on them puts the rest of the run off course.
+  const int triangulated = static_cast<int>(ids.size()) - provisional_total;
+  const int triangulated_inliers = result.pnp_inliers - provisional_inliers;
+  if (failed && ok && rescue_possible && triangulated_inliers >= config_.mono_rescue_min_inliers &&
+      triangulated_inliers >= config_.min_inlier_ratio * triangulated) {
+    failed = false;
+    result.event = OdometryEvent::Reanchored;
+  }
+
   result.ms_pnp = since(pnp_start);
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
@@ -740,8 +759,10 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
 
   ++frames_since_keyframe_;
   const auto keyframe_start = std::chrono::steady_clock::now();
-  if (shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
+  rescue_keyframe_ = result.event == OdometryEvent::Reanchored;
+  if (rescue_keyframe_ || shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
     insertKeyframe(frame, pose, &result);
+    rescue_keyframe_ = false;
     // The new keyframe is this frame; report its (possibly already optimized) pose.
     result.cam_from_world = keyframes_.back().cam_from_world;
     pruneMap(alive);
@@ -848,7 +869,7 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     ++tracked;
     if (!it->second.provisional) depths.push_back(current.cam_from_world.apply(it->second.position).z());
   }
-  const bool allow_provisional = mapRunningLow(tracked, current.observations.size());
+  const bool allow_provisional = rescue_keyframe_ || mapRunningLow(tracked, current.observations.size());
   const double typical_depth = depths.empty() ? 1.0 : std::max(median(depths), 1e-3);
 
   for (const auto& [id, in_current] : current.observations) {
