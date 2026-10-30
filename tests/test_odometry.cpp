@@ -593,16 +593,16 @@ TEST(MonocularOdometry, MapReuseAnchorsTheWindowWithoutHurtingIt) {
 }
 
 struct GapRun {
-  int lost = 0, relocalized = 0, last_segment = 0;
+  int lost = 0, relocalized = 0, last_segment = 0, landmarks = 0;
   TrajectorySegment estimate, truth;
 };
 
 // The out-and-back run with frames 100-104 blank (the front end lost everything) while the
 // camera keeps moving, about 8 cm.
-GapRun runWithGap(const OdometryConfig& config) {
+GapRun runWithGap(const OdometryConfig& config, bool rgbd = true) {
   TexturedWall wall(51);
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
-  odometry.enableDepth(kinectNoise());
+  if (rgbd) odometry.enableDepth(kinectNoise());
   odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
                                                          std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
   GapRun run;
@@ -610,6 +610,10 @@ GapRun runWithGap(const OdometryConfig& config) {
     const StampedPose pose = outAndBack(i);
     TrackedFrame f = wall.frame(pose);
     if (i >= 100 && i < 105) f.features.clear();
+    if (!rgbd) {
+      f.depth_m = cv::Mat();
+      for (auto& feature : f.features) feature.depth_m = 0.0f;
+    }
     const OdometryResult r = odometry.process(f);
     if (r.event == OdometryEvent::TrackingLost) ++run.lost;
     if (r.event == OdometryEvent::Relocalized) ++run.relocalized;
@@ -619,6 +623,7 @@ GapRun runWithGap(const OdometryConfig& config) {
       run.truth.push_back(pose);
     }
   }
+  run.landmarks = odometry.reuseCounts().created;
   return run;
 }
 
@@ -639,6 +644,24 @@ TEST(MonocularOdometry, RelocalizesAfterAGapInsteadOfStartingASegment) {
   EXPECT_EQ(found.last_segment, 0);
   EXPECT_EQ(chained.last_segment, 1);
   EXPECT_LT(a.ate_rmse_m, 0.5 * b.ate_rmse_m);  // the gap's motion is recovered, not assumed zero
+}
+
+// Without depth images the landmarks come from triangulation, and the camera is found again
+// among them just the same (when enabled: off by default, docs/validation/2026-10-30_mono_orb_map.md).
+TEST(MonocularOdometry, MonocularRelocalizesAfterAGap) {
+  OdometryConfig config = synchronous();
+  config.relocalize_monocular = true;
+  const GapRun found = runWithGap(config, false);
+  EvaluationOptions similarity;
+  const SegmentEvaluation e = evaluateSegment(found.estimate, found.truth, similarity);
+  std::printf("[ odometry ] monocular, after an 8 cm gap: %d landmarks, relocalized %d, segment %d, "
+              "one-alignment ATE %.4f m over %zu poses\n",
+              found.landmarks, found.relocalized, found.last_segment, e.ate_rmse_m, found.estimate.size());
+  EXPECT_GT(found.landmarks, 200);
+  EXPECT_EQ(found.lost, 1);
+  EXPECT_EQ(found.relocalized, 1);
+  EXPECT_EQ(found.last_segment, 0);
+  EXPECT_LT(e.ate_rmse_m, 0.05);
 }
 
 TEST(MonocularOdometry, MapReuseKeepsTheLandmarksWithinTheLimit) {

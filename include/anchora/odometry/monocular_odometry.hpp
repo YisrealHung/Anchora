@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -74,25 +75,35 @@ struct OdometryConfig {
   // default (docs/validation/2026-10-28_rgbd_reanchor.md §5).
   bool rgbd_probation = true;
   // Map reuse (docs/design/12_orb_keyframe_map.md). Phase 1: every keyframe's ORB keypoints
-  // with depth become landmarks of an ORB map; at later keyframes the landmarks are searched
-  // for among the keyframe's keypoints, but the matches are only reported
-  // (OdometryResult::reuse_*), never used. off | rgbd (RGB-D mode only; needs setCamera) |
+  // with depth become landmarks of an ORB map (without depth images: the keypoints on a
+  // tracked map point, at its depth); at later keyframes the landmarks are searched for among
+  // the keyframe's keypoints, but the matches are only reported (OdometryResult::reuse_*),
+  // never used. off | rgbd (report only; needs setCamera) |
   // anchor: as rgbd, and the landmarks from outside the window that a keyframe finds anchor
   // it in the window optimization (§3.1 A).
   std::string reuse_mode = "anchor";
   // anchor: weight of a landmark's position prior (its creation-time information times
   // this); negative holds the landmark fixed (the "frozen" control of design note 11 §4).
   double reuse_prior_weight = 0.3;
+  // The same without depth images. Fixed by default: the old landmarks then hold the scale,
+  // which otherwise drifts (docs/validation/2026-10-30_mono_orb_map.md).
+  double reuse_mono_prior_weight = -1.0;
   // anchor: only landmarks created at least this many keyframes earlier, i.e. outside the window.
   int reuse_anchor_min_age = 10;
-  // RGB-D with map reuse: after a loss, the next initialization first tries to find the
-  // camera among the landmarks (descriptor matching + PnP, at least relocalize_min_inliers
-  // inliers); if it succeeds, the map restarts there in the same segment
-  // (docs/design/12_orb_keyframe_map.md §4).
+  // Without depth images: standard deviation along the line of sight of a landmark made from
+  // a triangulated map point, relative to its depth (its information for the prior).
+  double reuse_mono_depth_ratio = 0.1;
+  // With map reuse: after a loss, the camera is first looked for among the landmarks
+  // (descriptor matching + PnP, at least relocalize_min_inliers inliers); if it is found, the
+  // map restarts there in the same segment (docs/design/12_orb_keyframe_map.md §4).
+  // Monocular, only with relocalize_monocular (off: no measurable gain on TUM fr1, and the
+  // attempts cost latency): tried until the two-view initialization succeeds.
   bool relocalize = true;
+  bool relocalize_monocular = false;
   int relocalize_min_inliers = 30;
-  // Frames to keep trying (without a pose) before starting a new segment: a loss usually
-  // comes with motion blur, which often lasts a few frames.
+  // RGB-D: frames to keep trying (without a pose) before starting a new segment: a loss
+  // usually comes with motion blur, which often lasts a few frames. Monocular: tried at each
+  // of these frames, then at every 4th until the initialization succeeds.
   int relocalize_max_frames = 5;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
@@ -256,12 +267,18 @@ class MonocularOdometry {
 
   void startFromInitialization(const TrackedFrame& frame, const InitializationResult& init, OdometryResult* result);
   void startFromDepth(const TrackedFrame& frame, OdometryResult* result);
+  // A landmark matched to an image point (normalized coordinates).
+  using LandmarkMatch = std::pair<Eigen::Vector2d, Eigen::Vector3d>;
   // The camera among the landmarks (after a loss); false when it cannot be found reliably.
+  // `found` (optional) receives the PnP inliers.
   bool relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
-                  OdometryResult* result);
+                  OdometryResult* result, std::vector<LandmarkMatch>* found = nullptr);
   // Replaces the window and map with one keyframe at `pose` whose points come from the
   // frame's depths; tracks in `exclude` are left out of both.
   void seedFromDepth(const TrackedFrame& frame, const Pose& pose, const std::unordered_set<int64_t>& exclude = {});
+  // Monocular: the same after relocalization. A track on a found landmark takes its position;
+  // the others get a provisional point at the landmarks' median depth.
+  void seedFromLandmarks(const TrackedFrame& frame, const Pose& pose, const std::vector<LandmarkMatch>& found);
   // Places the newly initialized keyframes and map in the previous segment's frame.
   void chain(double scale, OdometryResult* result);
   void restart(bool keep_continuity);
@@ -283,7 +300,7 @@ class MonocularOdometry {
   bool depthAgrees(double predicted, double measured) const;
 
   // --- Map reuse (docs/design/11_local_map_reuse.md).
-  bool reuseEnabled() const { return rgbd_ && camera_ && config_.reuse_mode != "off"; }
+  bool reuseEnabled() const { return camera_ && config_.reuse_mode != "off"; }
   // ORB keypoints of a keyframe image, with normalized coordinates and sensor depth.
   struct KeyframeOrb {
     std::vector<OrbKeypoint> keypoints;
@@ -299,6 +316,9 @@ class MonocularOdometry {
     int64_t keyframe = 0;
     int64_t timestamp_ns = 0;
     Eigen::Vector2d lo{1e9, 1e9}, hi{-1e9, -1e9};  // extent of the keyframe's features (normalized)
+    // Without depth images: the keyframe's tracked map points (normalized observation, depth),
+    // which give new landmarks their depth.
+    std::vector<std::pair<Eigen::Vector2d, double>> tracked;
   };
   // A landmark from outside the window found in a keyframe (anchor mode).
   struct FoundLandmark {
@@ -320,6 +340,11 @@ class MonocularOdometry {
   // Search the landmarks among the keyframe's ORB keypoints, add landmarks for the keypoints
   // that matched none, cull the landmarks that are rarely found.
   LandmarkResult runLandmarkJob(const LandmarkJob& job);
+  // Monocular: new landmarks from the keypoints matched (descriptor, epipolar line) to the
+  // previous keyframe's free keypoints and triangulated with enough parallax.
+  void triangulateKeypoints(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* taken,
+                            const std::function<void(size_t, const Eigen::Vector3d&, double)>& add,
+                            const int* created);
   // Collects a finished update into `result` (may be null); returns true if one was collected.
   bool pollLandmarks(OdometryResult* result, bool wait);
   // Reports a finished update; in anchor mode also hands its found landmarks to their
@@ -343,6 +368,15 @@ class MonocularOdometry {
   std::unique_ptr<DepthSampler> depth_sampler_;  // RGB-D: depth at keyframe ORB keypoints
   std::unordered_map<int64_t, InactivePoint> inactive_;
   ReuseCounts reuse_counts_;
+  // Monocular: the previous keyframe's keypoints and which of them are (on) a landmark; the
+  // others are triangulated with the next keyframe's. Owned by the landmark worker like inactive_.
+  struct PendingKeypoints {
+    KeyframeOrb orb;
+    std::vector<bool> taken;
+    Pose cam_from_world;
+    int64_t keyframe = -1;
+  };
+  PendingKeypoints pending_keypoints_;
   // Keeps a keyframe's pose as it leaves the window (or the map is dropped).
   void retireKeyframe(const Keyframe& kf);
   std::unordered_map<int64_t, Pose> retired_keyframes_;

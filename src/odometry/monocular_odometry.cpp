@@ -34,6 +34,19 @@ double median(std::vector<double> v) {
   return *mid;
 }
 
+// SQPnP RANSAC on normalized coordinates. A degenerate minimal sample can trip an assertion
+// inside OpenCV's SQPnP (seen on TUM fr1_rpy); that counts as no pose rather than an abort.
+bool solvePnPRansacSafe(const std::vector<cv::Point3d>& object, const std::vector<cv::Point2d>& image, int iterations,
+                        double threshold, cv::Mat* rvec, cv::Mat* tvec, std::vector<int>* inliers) {
+  try {
+    return cv::solvePnPRansac(object, image, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), *rvec, *tvec, false,
+                              iterations, static_cast<float>(threshold), 0.999, *inliers, cv::SOLVEPNP_SQPNP);
+  } catch (const cv::Exception&) {
+    inliers->clear();
+    return false;
+  }
+}
+
 Keyframe makeKeyframe(int64_t index, const TrackedFrame& frame, const Pose& pose) {
   Keyframe kf;
   kf.index = index;
@@ -102,8 +115,11 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"orb_features", [&](const YAML::Node& n) { c.orb.features = n.as<int>(); }},
       {"reuse_new_landmarks", [&](const YAML::Node& n) { c.reuse_new_landmarks = n.as<int>(); }},
       {"reuse_prior_weight", [&](const YAML::Node& n) { c.reuse_prior_weight = n.as<double>(); }},
+      {"reuse_mono_prior_weight", [&](const YAML::Node& n) { c.reuse_mono_prior_weight = n.as<double>(); }},
       {"reuse_anchor_min_age", [&](const YAML::Node& n) { c.reuse_anchor_min_age = n.as<int>(); }},
+      {"reuse_mono_depth_ratio", [&](const YAML::Node& n) { c.reuse_mono_depth_ratio = n.as<double>(); }},
       {"relocalize", [&](const YAML::Node& n) { c.relocalize = n.as<bool>(); }},
+      {"relocalize_monocular", [&](const YAML::Node& n) { c.relocalize_monocular = n.as<bool>(); }},
       {"relocalize_min_inliers", [&](const YAML::Node& n) { c.relocalize_min_inliers = n.as<int>(); }},
       {"relocalize_max_frames", [&](const YAML::Node& n) { c.relocalize_max_frames = n.as<int>(); }},
   };
@@ -199,7 +215,7 @@ void MonocularOdometry::restart(bool keep_continuity) {
   initializer_.reset();
   state_ = OdometryState::Initializing;
   // With landmarks to relocalize against, the next segment waits for that attempt.
-  if (keep_continuity && reuseEnabled() && config_.relocalize) {
+  if (keep_continuity && reuseEnabled() && config_.relocalize && (rgbd_ || config_.relocalize_monocular)) {
     segment_pending_ = true;
     relocalize_attempts_ = 0;
   } else {
@@ -212,6 +228,10 @@ void MonocularOdometry::reset() { restart(false); }
 
 void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const InitializationResult& init,
                                                 OdometryResult* result) {
+  if (segment_pending_) {  // relocalization did not find the old map in time
+    ++segment_;
+    segment_pending_ = false;
+  }
   dropMap();
   // The reference frame is the world origin.
   keyframes_.push_back(makeKeyframe(next_keyframe_index_++, initializer_.reference(), Pose{}));
@@ -226,6 +246,11 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
 
   // A monocular map has median depth 1: scale it to the depth seen at the last good pose.
   chain(last_good_depth_, result);
+  // Even when chained, the new map's pose and scale are only roughly those of the old one:
+  // landmarks from before would contradict it.
+  pollLandmarks(result, true);
+  inactive_.clear();
+  pending_keypoints_ = {};
 
   // The two initialization keyframes fix the gauge (origin and scale) until they leave.
   fixed_keyframes_ = {keyframes_[0].index, keyframes_[1].index};
@@ -254,6 +279,41 @@ void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pos
     inactive_.erase(id);
   }
   // Depth fixes the scale, so one keyframe is enough for the gauge.
+  fixed_keyframes_ = {kf.index};
+  tracked_at_last_keyframe_ = static_cast<int>(map_.size());
+}
+
+void MonocularOdometry::seedFromLandmarks(const TrackedFrame& frame, const Pose& pose,
+                                          const std::vector<LandmarkMatch>& found) {
+  dropMap();
+  keyframes_.push_back(makeKeyframe(next_keyframe_index_++, frame, pose));
+  const Keyframe& kf = keyframes_.front();
+  std::vector<double> depths;
+  for (const auto& f : found) depths.push_back(pose.apply(f.second).z());
+  const double typical_depth = median(depths);
+  const Pose world_from_cam = inverse(pose);
+  const double same_corner = 2.0 / focal_px_;
+  for (const auto& [id, observed] : kf.observations) {
+    const LandmarkMatch* closest = nullptr;
+    double best = same_corner;
+    for (const auto& f : found) {
+      const double d = (f.first - observed).norm();
+      if (d > best) continue;
+      best = d;
+      closest = &f;
+    }
+    MapPoint point;
+    point.first_keyframe = kf.index;
+    point.observations = 1;
+    if (closest) {
+      point.position = closest->second;
+    } else {
+      point.position = world_from_cam.apply(Eigen::Vector3d(observed.x(), observed.y(), 1.0) * typical_depth);
+      point.provisional = true;
+    }
+    map_[id] = point;
+  }
+  // The landmarks give the scale; the keyframe holds the gauge until it leaves the window.
   fixed_keyframes_ = {kf.index};
   tracked_at_last_keyframe_ = static_cast<int>(map_.size());
 }
@@ -454,6 +514,31 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
 
   if (state_ == OdometryState::Initializing) {
+    // Back on the old map, if it can be found, before a new one is initialized (with tracks
+    // to continue on, as an initialization would need).
+    int tracks = 0;
+    for (const auto& f : frame.features) tracks += f.has_normalized ? 1 : 0;
+    Pose found;
+    int inliers = 0, matches = 0;
+    std::vector<LandmarkMatch> points;
+    // Each attempt costs an ORB detection and matching against every landmark: after the
+    // first frames, only every 4th frame tries.
+    const bool attempt = segment_pending_ && tracks >= init_min_features_ &&
+                         (relocalize_attempts_++ < config_.relocalize_max_frames || relocalize_attempts_ % 4 == 0);
+    const bool relocalized = attempt && relocalize(frame, &found, &inliers, &matches, &result, &points);
+    result.pnp_inliers = inliers;
+    result.pnp_correspondences = matches;
+    if (relocalized) {
+      segment_pending_ = false;
+      initializer_.reset();
+      seedFromLandmarks(frame, found, points);
+      updateLandmarks(frame, keyframes_.back(), &result);
+      state_ = OdometryState::Probation;
+      result.event = OdometryEvent::Relocalized;
+      result.has_pose = true;
+      result.cam_from_world = found;
+      return finish();
+    }
     result.init = initializer_.addFrame(frame);
     if (result.init.attempted && result.init.result.success) {
       result.reference_timestamp_ns = initializer_.reference().timestamp_ns;
@@ -515,8 +600,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       solve_image.push_back(image[i]);
     }
     std::vector<int> solve_inliers;
-    ok = cv::solvePnPRansac(solve_object, solve_image, identity, cv::noArray(), rvec, tvec, false, 200,
-                            static_cast<float>(threshold), 0.999, solve_inliers, cv::SOLVEPNP_SQPNP);
+    ok = solvePnPRansacSafe(solve_object, solve_image, 200, threshold, &rvec, &tvec, &solve_inliers);
     if (ok && solve_inliers.size() >= 6) {
       std::vector<cv::Point3d> inlier_object;
       std::vector<cv::Point2d> inlier_image;
@@ -864,6 +948,11 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
   for (const auto& entry : kf.observations) {
     job.lo = job.lo.cwiseMin(entry.second);
     job.hi = job.hi.cwiseMax(entry.second);
+    if (rgbd_) continue;
+    const auto it = map_.find(entry.first);
+    if (it == map_.end() || it->second.provisional) continue;
+    const double z = kf.cam_from_world.apply(it->second.position).z();
+    if (z > 0.0) job.tracked.emplace_back(entry.second, z);
   }
   if (config_.synchronous_ba) {
     reportLandmarks(runLandmarkJob(job), result);
@@ -927,21 +1016,40 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
       for (int64_t dy = -1; dy <= 1; ++dy) occupied.insert(key(cellOf(n.x()) + dx, cellOf(n.y()) + dy));
     }
   }
+  // Without depth images a keypoint takes the depth of a tracked map point at the same corner.
+  std::unordered_map<int64_t, std::vector<size_t>> tracked_cells;
+  for (size_t t = 0; t < job.tracked.size(); ++t) {
+    tracked_cells[key(cellOf(job.tracked[t].first.x()), cellOf(job.tracked[t].first.y()))].push_back(t);
+  }
+  const auto trackedDepth = [&](const Eigen::Vector2d& n) {
+    constexpr double kSameCornerPx = 2.0;
+    double best = kSameCornerPx / focal_px_, depth = 0.0;
+    for (int64_t dx = -1; dx <= 1; ++dx) {
+      for (int64_t dy = -1; dy <= 1; ++dy) {
+        const auto bucket = tracked_cells.find(key(cellOf(n.x()) + dx, cellOf(n.y()) + dy));
+        if (bucket == tracked_cells.end()) continue;
+        for (size_t t : bucket->second) {
+          const double d = (job.tracked[t].first - n).norm();
+          if (d > best) continue;
+          best = d;
+          depth = job.tracked[t].second;
+        }
+      }
+    }
+    return depth;
+  };
+
   const Pose world_from_cam = inverse(job.cam_from_world);
   const Eigen::Vector3d center = job.cam_from_world.centerInA();
   int created = 0;
-  for (size_t k = 0; k < orb.keypoints.size() && created < config_.reuse_new_landmarks; ++k) {
-    if (matched[k] || !orb.valid[k] || orb.depth[k] <= 0.0) continue;
-    const Eigen::Vector2d& n = orb.normalized[k];
-    if (occupied.count(key(cellOf(n.x()), cellOf(n.y())))) continue;
-    const double z = orb.depth[k];
+  // A landmark for keypoint k at `in_camera`, sigma_z (m) along the line of sight.
+  const auto addLandmark = [&](size_t k, const Eigen::Vector3d& in_camera, double sigma_z) {
     InactivePoint p;
-    p.in_last_camera = fromDepth(n, z);
-    p.position = world_from_cam.apply(p.in_last_camera);
-    // Information of a depth measurement: 1 px across the line of sight, sigma(z) along it,
-    // in pixel units like the window optimization (camera axes, then rotated to the world).
-    const double lateral = z / focal_px_;
-    const double sigma_z = config_.ba.depth_noise_a + config_.ba.depth_noise_b * z * z;
+    p.in_last_camera = in_camera;
+    p.position = world_from_cam.apply(in_camera);
+    // Information: 1 px across the line of sight, sigma_z along it, in pixel units like the
+    // window optimization (camera axes, then rotated to the world).
+    const double lateral = in_camera.z() / focal_px_;
     const Eigen::Vector3d inverse_variance(1.0 / (lateral * lateral), 1.0 / (lateral * lateral),
                                            1.0 / (sigma_z * sigma_z));
     p.information = world_from_cam.R * inverse_variance.asDiagonal() * job.cam_from_world.R;
@@ -954,6 +1062,26 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
     p.last_timestamp_ns = job.timestamp_ns;
     inactive_[next_landmark_id_++] = p;
     ++created;
+  };
+  std::vector<bool> taken = matched;  // keypoints that are, or sit on, a landmark
+  for (size_t k = 0; k < orb.keypoints.size() && created < config_.reuse_new_landmarks; ++k) {
+    if (taken[k] || !orb.valid[k]) continue;
+    const Eigen::Vector2d& n = orb.normalized[k];
+    if (occupied.count(key(cellOf(n.x()), cellOf(n.y())))) {
+      taken[k] = true;
+      continue;
+    }
+    const bool sensor = orb.depth[k] > 0.0;
+    const double z = sensor ? orb.depth[k] : (rgbd_ ? 0.0 : trackedDepth(n));
+    if (z <= 0.0) continue;
+    addLandmark(k, fromDepth(n, z),
+                sensor ? config_.ba.depth_noise_a + config_.ba.depth_noise_b * z * z
+                       : config_.reuse_mono_depth_ratio * z);
+    taken[k] = true;
+  }
+  if (!rgbd_) {
+    triangulateKeypoints(job, orb, &taken, addLandmark, &created);
+    pending_keypoints_ = {orb, taken, job.cam_from_world, job.keyframe};
   }
   reuse_counts_.created += created;
 
@@ -983,6 +1111,71 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   }
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   return out;
+}
+
+void MonocularOdometry::triangulateKeypoints(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* taken,
+                                             const std::function<void(size_t, const Eigen::Vector3d&, double)>& add,
+                                             const int* created) {
+  const PendingKeypoints& prev = pending_keypoints_;
+  if (prev.keyframe < 0 || *created >= config_.reuse_new_landmarks) return;
+  const Pose cur_from_prev = compose(job.cam_from_world, inverse(prev.cam_from_world));
+  Eigen::Matrix3d t_cross;
+  t_cross << 0.0, -cur_from_prev.t.z(), cur_from_prev.t.y(), cur_from_prev.t.z(), 0.0, -cur_from_prev.t.x(),
+      -cur_from_prev.t.y(), cur_from_prev.t.x(), 0.0;
+  const Eigen::Matrix3d E = t_cross * cur_from_prev.R;
+  const double scale = config_.orb.scale_factor;
+
+  // Each keypoint's closest descriptor among the previous keyframe's free keypoints within
+  // 2 px (at its level) of its epipolar line.
+  constexpr double kEpipolarPx = 2.0, kMinParallaxDeg = 1.5;
+  std::vector<Eigen::Vector3d> lines(prev.orb.keypoints.size(), Eigen::Vector3d::Zero());
+  for (size_t j = 0; j < prev.orb.keypoints.size(); ++j) {
+    if (prev.taken[j] || !prev.orb.valid[j]) continue;
+    const Eigen::Vector3d line = E * Eigen::Vector3d(prev.orb.normalized[j].x(), prev.orb.normalized[j].y(), 1.0);
+    if (line.head<2>().norm() > 1e-12) lines[j] = line / line.head<2>().norm();
+  }
+  std::unordered_map<size_t, std::pair<size_t, int>> claimed;  // previous keypoint -> (keypoint, distance)
+  for (size_t k = 0; k < orb.keypoints.size(); ++k) {
+    if ((*taken)[k] || !orb.valid[k]) continue;
+    const Eigen::Vector3d x(orb.normalized[k].x(), orb.normalized[k].y(), 1.0);
+    const double tolerance = kEpipolarPx * std::pow(scale, orb.keypoints[k].octave) / focal_px_;
+    int best = 1 << 30, second = 1 << 30;
+    size_t match = 0;
+    for (size_t j = 0; j < lines.size(); ++j) {
+      if (lines[j].isZero() || std::abs(prev.orb.keypoints[j].octave - orb.keypoints[k].octave) > 1) continue;
+      if (std::abs(x.dot(lines[j])) > tolerance) continue;
+      const int distance = hammingDistance(orb.keypoints[k].descriptor, prev.orb.keypoints[j].descriptor);
+      if (distance < best) {
+        second = best;
+        best = distance;
+        match = j;
+      } else if (distance < second) {
+        second = distance;
+      }
+    }
+    if (best > config_.reuse_max_hamming || best >= 0.8 * second) continue;
+    const auto it = claimed.find(match);
+    if (it == claimed.end() || it->second.second > best) claimed[match] = {k, best};
+  }
+
+  for (const auto& [j, pair] : claimed) {
+    if (*created >= config_.reuse_new_landmarks) break;
+    const size_t k = pair.first;
+    Eigen::Vector3d in_prev;
+    if (!triangulateDlt(prev.orb.normalized[j], orb.normalized[k], cur_from_prev, &in_prev)) continue;
+    const Eigen::Vector3d in_cur = cur_from_prev.apply(in_prev);
+    if (in_prev.z() <= 0.0 || in_cur.z() <= 0.0) continue;
+    const double tolerance = kEpipolarPx * std::pow(scale, orb.keypoints[k].octave) / focal_px_;
+    if ((in_prev.head<2>() / in_prev.z() - prev.orb.normalized[j]).norm() > tolerance ||
+        (in_cur.head<2>() / in_cur.z() - orb.normalized[k]).norm() > tolerance) {
+      continue;
+    }
+    const double parallax = parallaxDeg(in_prev, cur_from_prev);
+    if (parallax < kMinParallaxDeg) continue;
+    // 1 px of ray angle moves the intersection along the line of sight by about this much.
+    add(k, in_cur, in_cur.z() / focal_px_ / std::sin(parallax * M_PI / 180.0));
+    (*taken)[k] = true;
+  }
 }
 
 void MonocularOdometry::searchInactive(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* matched,
@@ -1094,8 +1287,9 @@ void MonocularOdometry::searchInactive(const LandmarkJob& job, const KeyframeOrb
       f.keyframe = job.keyframe;
       f.id = candidate.id;
       f.anchor.position = point.position;
-      f.anchor.information = std::max(config_.reuse_prior_weight, 0.0) * point.information;
-      f.anchor.fixed = config_.reuse_prior_weight < 0.0;
+      const double weight = rgbd_ ? config_.reuse_prior_weight : config_.reuse_mono_prior_weight;
+      f.anchor.information = std::max(weight, 0.0) * point.information;
+      f.anchor.fixed = weight < 0.0;
       f.observed = match.observed;
       f.depth = orb.depth[k];
       out->found.push_back(f);
@@ -1137,7 +1331,7 @@ void MonocularOdometry::addControls(const Keyframe& kf, OdometryResult* result) 
 }
 
 bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
-                                   OdometryResult* result) {
+                                   OdometryResult* result, std::vector<LandmarkMatch>* found_points) {
   pollLandmarks(result, true);  // the landmarks belong to a running update until it is collected
   if (!reuseEnabled() || inactive_.size() < static_cast<size_t>(config_.relocalize_min_inliers)) return false;
   const KeyframeOrb orb = detectKeyframeOrb(frame.gray, frame.depth_m);
@@ -1184,8 +1378,7 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
 
   cv::Mat rvec, tvec;
   std::vector<int> found;
-  if (!cv::solvePnPRansac(object, image, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec, false, 300,
-                          static_cast<float>(3.0 / focal_px_), 0.999, found, cv::SOLVEPNP_SQPNP) ||
+  if (!solvePnPRansacSafe(object, image, 300, 3.0 / focal_px_, &rvec, &tvec, &found) ||
       static_cast<int>(found.size()) < config_.relocalize_min_inliers) {
     *inliers = static_cast<int>(found.size());
     return false;
@@ -1198,16 +1391,24 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
     pose.t[r] = tvec.at<double>(r);
   }
   // The depths check the pose independently of the descriptors (as for re-anchoring).
-  int with_depth = 0, agreeing = 0;
-  for (int i : found) {
-    const double measured = depth[static_cast<size_t>(i)];
-    if (measured <= 0.0) continue;
-    ++with_depth;
-    if (depthAgrees(pose.apply(positions[static_cast<size_t>(i)]).z(), measured)) ++agreeing;
+  if (rgbd_) {
+    int with_depth = 0, agreeing = 0;
+    for (int i : found) {
+      const double measured = depth[static_cast<size_t>(i)];
+      if (measured <= 0.0) continue;
+      ++with_depth;
+      if (depthAgrees(pose.apply(positions[static_cast<size_t>(i)]).z(), measured)) ++agreeing;
+    }
+    if (with_depth < config_.relocalize_min_inliers / 2 || agreeing < 0.6 * with_depth) return false;
   }
-  if (with_depth < config_.relocalize_min_inliers / 2 || agreeing < 0.6 * with_depth) return false;
   *cam_from_world = pose;
   *inliers = static_cast<int>(found.size());
+  if (found_points) {
+    for (int i : found) {
+      const cv::Point2d& p = image[static_cast<size_t>(i)];
+      found_points->emplace_back(Eigen::Vector2d(p.x, p.y), positions[static_cast<size_t>(i)]);
+    }
+  }
   return true;
 }
 
