@@ -281,6 +281,98 @@ TEST(MonocularOdometry, KeepsAConsistentPoseOnFewPointsUnderRotation) {
   EXPECT_GE(lost.lost, 1) << lost.events;
 }
 
+// The turn of translateTurnTranslate with no map to track against (no provisional points, no
+// keeping a pose on few points): without rotation-only tracking the camera is lost until the
+// translation afterwards allows a new initialization.
+struct TurnRun {
+  int frames_after_init = 0, posed_after_init = 0, rotation_posed = 0, lost = 0, segment = 0;
+  double worst_deg = 0.0;
+};
+
+TurnRun runTurnWithoutAMap(bool rotation_only) {
+  OdometryConfig config = synchronous();
+  config.provisional_trigger_points = 0;
+  config.provisional_trigger_ratio = 0.0;
+  config.mono_rescue_min_inliers = 0;
+  config.rotation_only = rotation_only;
+  SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  TurnRun t;
+  TrajectorySegment estimate, truth;
+  bool initialized = false;
+  for (int i = 0; i < 270; ++i) {
+    const OdometryResult r = odometry.process(sequence.frame(i, 0.3));
+    if (r.event == OdometryEvent::Initialized) initialized = true;
+    if (r.event == OdometryEvent::TrackingLost) ++t.lost;
+    t.segment = r.segment;
+    if (initialized) {
+      ++t.frames_after_init;
+      if (r.has_pose) ++t.posed_after_init;
+    }
+    if (r.rotation_only) {
+      ++t.rotation_posed;
+      EXPECT_TRUE(r.has_pose);
+    }
+    if (r.has_pose) {
+      estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      truth.push_back(sequence.truth(i));
+    }
+  }
+  const SegmentEvaluation e = evaluateSegment(estimate, truth, EvaluationOptions{});
+  for (size_t k = 0; k < estimate.size(); ++k) {
+    t.worst_deg = std::max(t.worst_deg, rotationAngleDeg(e.alignment.R * estimate[k].R, truth[k].R));
+  }
+  return t;
+}
+
+TEST(MonocularOdometry, RotationOnlyTrackingFollowsATurnWithoutAMap) {
+  const TurnRun on = runTurnWithoutAMap(true);
+  const TurnRun off = runTurnWithoutAMap(false);
+  std::printf("[ odometry ] turn without a map: %d / %d frames posed (%d by rotation only), segment %d, worst "
+              "orientation error %.2f deg; without: %d / %d, segment %d\n",
+              on.posed_after_init, on.frames_after_init, on.rotation_posed, on.segment, on.worst_deg,
+              off.posed_after_init, off.frames_after_init, off.segment);
+  ASSERT_GE(off.lost, 1);  // the control loses the camera there
+  EXPECT_LT(off.posed_after_init, off.frames_after_init - 10);
+  EXPECT_GE(on.lost, 1);   // the loss is still reported
+  EXPECT_GE(on.rotation_posed, 10);
+  EXPECT_EQ(on.posed_after_init, on.frames_after_init);  // never without a pose
+  EXPECT_EQ(on.segment, 0);                              // one frame of reference throughout
+  EXPECT_LT(on.worst_deg, 5.0);
+}
+
+TEST(MonocularOdometry, RotationOnlyTrackingGivesUpWhenTheMatchesStopAgreeing) {
+  // Features that move at random (no rotation explains them): no pose, a new segment as before.
+  SyntheticSequence sequence(arc(21), translateTurnTranslate, 21);
+  OdometryConfig config = synchronous();
+  config.provisional_trigger_points = 0;
+  config.provisional_trigger_ratio = 0.0;
+  config.mono_rescue_min_inliers = 0;
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  std::mt19937 rng(9);
+  std::uniform_real_distribution<double> jitter(-0.2, 0.2);
+  int rotation_frames = 0;
+  bool lost = false;
+  int segment = 0;
+  for (int i = 0; i < 230; ++i) {
+    TrackedFrame f = sequence.frame(i, 0.3);
+    if (lost) {
+      for (auto& feature : f.features) {
+        feature.normalized.x += static_cast<float>(jitter(rng));
+        feature.normalized.y += static_cast<float>(jitter(rng));
+      }
+    }
+    const OdometryResult r = odometry.process(f);
+    const bool loss_frame = r.event == OdometryEvent::TrackingLost;
+    if (loss_frame) lost = true;
+    rotation_frames += r.rotation_only ? 1 : 0;
+    segment = r.segment;
+  }
+  ASSERT_TRUE(lost);
+  EXPECT_LE(rotation_frames, 1);  // only the loss frame itself, which still had consistent matches
+  EXPECT_GE(segment, 1);          // the rotation tracking ended in a new segment
+}
+
 // Points within sensor range so that most features have depth.
 std::vector<Eigen::Vector3d> rgbdScene(uint32_t seed) {
   std::mt19937 rng(seed);

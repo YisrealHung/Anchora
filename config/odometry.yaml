@@ -57,3 +57,13 @@ relocalize: true
 relocalize_monocular: false
 relocalize_min_inliers: 30
 relocalize_max_frames: 5
+# monocular: after a loss, track the rotation alone (position held) instead of waiting for the
+# two-view initialization (docs/design/14_rotation_only.md); a fit needs these inliers / this share of the matches
+rotation_only: true
+rotation_min_inliers: 20
+rotation_min_inlier_ratio: 0.4
+rotation_threshold_px: 3.0
+# frames without a fit after which the rotation tracking ends (new segment); the fit's reference moves when
+# fewer than this share of its tracks are matched
+rotation_max_failed_frames: 10
+rotation_reference_ratio: 0.85

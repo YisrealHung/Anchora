@@ -109,6 +109,20 @@ struct OdometryConfig {
   // usually comes with motion blur, which often lasts a few frames. Monocular: tried at each
   // of these frames, then at every 4th until the initialization succeeds.
   int relocalize_max_frames = 5;
+  // Monocular: when the map cannot give a pose any more (a long rotation leaves too few
+  // triangulated points, and the two-view initialization needs translation), the camera keeps
+  // being tracked by its rotation alone, from the 2D-2D matches to the last posed frame; the
+  // position is held. The segment continues, and the next initialization is placed at the
+  // rotation-tracked pose (docs/design/14_rotation_only.md).
+  bool rotation_only = true;
+  int rotation_min_inliers = 20;
+  double rotation_min_inlier_ratio = 0.4;
+  double rotation_threshold_px = 3.0;
+  // Frames without a rotation fit after which the rotation tracking ends (a new segment).
+  int rotation_max_failed_frames = 10;
+  // The reference of the rotation fit moves to the current frame when fewer than this
+  // fraction of the reference's tracks are still matched.
+  double rotation_reference_ratio = 0.85;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
   // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
@@ -174,6 +188,9 @@ struct OdometryResult {
   int provisional_points = 0;  // created this frame
   int upgraded_points = 0;     // provisional points that got a proper triangulation
   bool chained = false;        // this initialization continues the previous segment's frame
+  // The pose comes from the rotation alone (position held at the last mapped pose); no map
+  // behind it. pnp_inliers / pnp_correspondences are the rotation fit's.
+  bool rotation_only = false;
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -183,7 +200,8 @@ struct OdometryResult {
   int64_t reference_timestamp_ns = 0;
   Pose reference_cam_from_world;
   // With a pose: the pose relative to the newest keyframe, which keeps being refined after
-  // this frame (MonocularOdometry::refinedPose).
+  // this frame (MonocularOdometry::refinedPose). Without a keyframe (rotation-only tracking):
+  // reference_keyframe is -1 and cam_from_reference is the absolute pose.
   int64_t reference_keyframe = -1;
   Pose cam_from_reference;
   double ms = 0.0;
@@ -284,9 +302,36 @@ class MonocularOdometry {
   // Monocular: the same after relocalization. A track on a found landmark takes its position;
   // the others get a provisional point at the landmarks' median depth.
   void seedFromLandmarks(const TrackedFrame& frame, const Pose& pose, const std::vector<LandmarkMatch>& found);
-  // Places the newly initialized keyframes and map in the previous segment's frame.
-  void chain(double scale, OdometryResult* result);
+  // Places the newly initialized keyframes and map in the previous segment's frame, with the
+  // reference camera at `reference` (the last good pose, or the rotation-tracked pose of the
+  // reference frame). Without `ignore_gap`, only if that pose is recent enough (max_chain_gap_s).
+  void chain(double scale, const Pose& reference, bool ignore_gap, OdometryResult* result);
   void restart(bool keep_continuity);
+
+  // --- Rotation-only tracking (docs/design/14_rotation_only.md).
+  struct PosedFrame {
+    bool valid = false;
+    int64_t timestamp_ns = 0;
+    Pose cam_from_world;
+    std::unordered_map<int64_t, Eigen::Vector2d> observations;  // track id -> normalized coordinates
+  };
+  // The rotation of `frame` from the matches to `reference`; the pose holds the camera center.
+  // False if too few matches agree on a rotation.
+  bool fitRotation(const PosedFrame& reference, const TrackedFrame& frame, Pose* cam_from_world, int* inliers,
+                   int* matches) const;
+  // Records the pose of a frame as the reference for a rotation fit.
+  static PosedFrame posedFrame(const TrackedFrame& frame, const Pose& cam_from_world);
+  // While rotation tracking: this frame's pose from the rotation, if there is one.
+  void trackRotation(const TrackedFrame& frame, OdometryResult* result);
+  // The frame that became the initializer's reference gets the rotation-tracked pose it has.
+  void noteInitializerReference(const OdometryResult& result);
+  bool rotation_active_ = false;
+  PosedFrame last_posed_;      // the newest frame that had a pose
+  PosedFrame rotation_ref_;    // the reference of the rotation fit (its pose is rotation-tracked or mapped)
+  Eigen::Vector3d rotation_center_ = Eigen::Vector3d::Zero();  // held camera center (world)
+  int rotation_failed_frames_ = 0;
+  bool init_reference_posed_ = false;  // the initializer's reference frame has init_reference_pose_
+  Pose init_reference_pose_;
   void dropMap();
   // Starts a window optimization if keyframes were added since the last one.
   void maybeStartBa(OdometryResult* result);

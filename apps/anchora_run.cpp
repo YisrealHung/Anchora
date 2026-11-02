@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
       if (!csv) throw std::runtime_error("cannot write " + args.get("csv"));
       csv << "timestamp_ns,state,event,segment,has_pose,features,pnp_correspondences,pnp_inliers,map_points,"
              "keyframe,new_points,ms_frontend,ms_depth,ms_odometry,ms_merge,ms_pnp,ms_keyframe,ba_ran,"
-             "ms_preprocess,ms_track,ms_ransac,ms_detect\n";
+             "ms_preprocess,ms_track,ms_ransac,ms_detect,rotation_only\n";
     }
     if (args.has("reuse-log")) {
       reuse_log.open(args.get("reuse-log"), std::ios::binary);
@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
     int frames = 0, posed = 0, keyframes = 0, rejected = 0, lost = 0, reanchored = 0, relocalized = 0;
     int initialized = 0;
     int provisional = 0, upgraded = 0;
+    int rotation_posed = 0;  // frames whose pose is from the rotation alone
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
     int written_segment = -1;
@@ -310,6 +311,7 @@ int main(int argc, char** argv) {
         }
         provisional += result.provisional_points;
         upgraded += result.upgraded_points;
+        if (result.rotation_only) ++rotation_posed;
         // A chained segment continues in the same frame, so the drawn path continues too.
         if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();
 
@@ -344,7 +346,7 @@ int main(int argc, char** argv) {
               << ms_depth << ","
               << result.ms << "," << result.ms_merge << "," << result.ms_pnp << "," << result.ms_keyframe << ","
               << result.ba_ran << "," << tracked.stats.ms_preprocess << "," << tracked.stats.ms_track << ","
-              << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "\n";
+              << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "," << result.rotation_only << "\n";
         }
 
         if (!headless) {
@@ -403,6 +405,7 @@ int main(int argc, char** argv) {
               << "frames with a pose     " << posed << " (" << 100.0 * posed / frames << "%)\n"
               << "initializations        " << initialized << " (rejected in probation " << rejected
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
+              << "  of which rotation only " << rotation_posed << "\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";

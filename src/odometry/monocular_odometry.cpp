@@ -123,6 +123,12 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
       {"relocalize_monocular", [&](const YAML::Node& n) { c.relocalize_monocular = n.as<bool>(); }},
       {"relocalize_min_inliers", [&](const YAML::Node& n) { c.relocalize_min_inliers = n.as<int>(); }},
       {"relocalize_max_frames", [&](const YAML::Node& n) { c.relocalize_max_frames = n.as<int>(); }},
+      {"rotation_only", [&](const YAML::Node& n) { c.rotation_only = n.as<bool>(); }},
+      {"rotation_min_inliers", [&](const YAML::Node& n) { c.rotation_min_inliers = n.as<int>(); }},
+      {"rotation_min_inlier_ratio", [&](const YAML::Node& n) { c.rotation_min_inlier_ratio = n.as<double>(); }},
+      {"rotation_threshold_px", [&](const YAML::Node& n) { c.rotation_threshold_px = n.as<double>(); }},
+      {"rotation_max_failed_frames", [&](const YAML::Node& n) { c.rotation_max_failed_frames = n.as<int>(); }},
+      {"rotation_reference_ratio", [&](const YAML::Node& n) { c.rotation_reference_ratio = n.as<double>(); }},
   };
   YAML::Node root;
   try {
@@ -222,7 +228,84 @@ void MonocularOdometry::restart(bool keep_continuity) {
   } else {
     ++segment_;
   }
-  if (!keep_continuity) has_last_good_ = false;
+  if (!keep_continuity) {
+    has_last_good_ = false;
+    rotation_active_ = false;
+    last_posed_ = PosedFrame{};
+    init_reference_posed_ = false;
+  }
+}
+
+MonocularOdometry::PosedFrame MonocularOdometry::posedFrame(const TrackedFrame& frame, const Pose& cam_from_world) {
+  PosedFrame posed;
+  posed.valid = true;
+  posed.timestamp_ns = frame.timestamp_ns;
+  posed.cam_from_world = cam_from_world;
+  for (const auto& f : frame.features) {
+    if (f.has_normalized) posed.observations[f.id] = Eigen::Vector2d(f.normalized.x, f.normalized.y);
+  }
+  return posed;
+}
+
+bool MonocularOdometry::fitRotation(const PosedFrame& reference, const TrackedFrame& frame, Pose* cam_from_world,
+                                    int* inliers, int* matches) const {
+  std::vector<Eigen::Vector2d> ref, cur;
+  for (const auto& f : frame.features) {
+    if (!f.has_normalized) continue;
+    const auto it = reference.observations.find(f.id);
+    if (it == reference.observations.end()) continue;
+    ref.push_back(it->second);
+    cur.emplace_back(f.normalized.x, f.normalized.y);
+  }
+  *matches = static_cast<int>(ref.size());
+  *inliers = 0;
+  if (ref.size() < static_cast<size_t>(std::max(config_.rotation_min_inliers, 2))) return false;
+  const RotationFit fit = estimateRotation(ref, cur, focal_px_, config_.rotation_threshold_px);
+  *inliers = fit.inliers;
+  if (!fit.success || fit.inliers < config_.rotation_min_inliers ||
+      fit.inliers < config_.rotation_min_inlier_ratio * static_cast<double>(ref.size())) {
+    return false;
+  }
+  // X_cur = R_rel * R_ref * (X_world - C): the camera stays where the reference was.
+  const Eigen::Vector3d center = reference.cam_from_world.centerInA();
+  cam_from_world->R = fit.R_cur_from_ref * reference.cam_from_world.R;
+  cam_from_world->t = -cam_from_world->R * center;
+  return true;
+}
+
+void MonocularOdometry::trackRotation(const TrackedFrame& frame, OdometryResult* result) {
+  Pose pose;
+  int inliers = 0, matches = 0;
+  if (!fitRotation(rotation_ref_, frame, &pose, &inliers, &matches)) {
+    result->pnp_inliers = inliers;
+    result->pnp_correspondences = matches;
+    // The blur (or the translation) may be over soon; after too long, the rotation chain ends.
+    if (++rotation_failed_frames_ > config_.rotation_max_failed_frames) {
+      rotation_active_ = false;
+      ++segment_;
+    }
+    return;
+  }
+  rotation_failed_frames_ = 0;
+  result->has_pose = true;
+  result->rotation_only = true;
+  result->cam_from_world = pose;
+  result->pnp_inliers = inliers;
+  result->pnp_correspondences = matches;
+  // If the new frame shares too little with the reference, it becomes the reference.
+  if (static_cast<double>(inliers) < config_.rotation_reference_ratio * static_cast<double>(rotation_ref_.observations.size())) {
+    rotation_ref_ = posedFrame(frame, pose);
+  }
+  // A new segment started after this still continues from here.
+  has_last_good_ = true;
+  last_good_pose_ = pose;
+  last_good_timestamp_ns_ = frame.timestamp_ns;
+}
+
+void MonocularOdometry::noteInitializerReference(const OdometryResult& result) {
+  if (!result.init.reference_changed) return;
+  init_reference_posed_ = result.has_pose && result.rotation_only;
+  if (init_reference_posed_) init_reference_pose_ = result.cam_from_world;
 }
 
 void MonocularOdometry::reset() { restart(false); }
@@ -246,7 +329,14 @@ void MonocularOdometry::startFromInitialization(const TrackedFrame& frame, const
   }
 
   // A monocular map has median depth 1: scale it to the depth seen at the last good pose.
-  chain(last_good_depth_, result);
+  // After rotation-only tracking the reference camera goes where that tracking put it.
+  if (rotation_active_ && init_reference_posed_) {
+    chain(last_good_depth_, init_reference_pose_, true, result);
+  } else {
+    if (rotation_active_) ++segment_;  // the reference frame had no rotation-tracked pose
+    chain(last_good_depth_, last_good_pose_, false, result);
+  }
+  rotation_active_ = false;
   // Even when chained, the new map's pose and scale are only roughly those of the old one:
   // landmarks from before would contradict it.
   pollLandmarks(result, true);
@@ -325,7 +415,7 @@ void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult
     segment_pending_ = false;
   }
   seedFromDepth(frame, Pose{});
-  chain(1.0, result);  // already metric
+  chain(1.0, last_good_pose_, false, result);  // already metric
   // Inactive points are only comparable within one frame of reference.
   if (!result->chained) {
     pollLandmarks(result, true);  // the worker must not hold the landmarks being dropped
@@ -342,14 +432,14 @@ void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult
   last_good_timestamp_ns_ = frame.timestamp_ns;
 }
 
-void MonocularOdometry::chain(double scale, OdometryResult* result) {
+void MonocularOdometry::chain(double scale, const Pose& reference, bool ignore_gap, OdometryResult* result) {
   // Continue in the previous segment's frame: the new reference camera is placed at the
   // last good pose (the motion during the gap is unknown and assumed small).
   const double gap_s =
       static_cast<double>(keyframes_.front().timestamp_ns - last_good_timestamp_ns_) * 1e-9;
-  if (!config_.chain_segments || !has_last_good_ || gap_s > config_.max_chain_gap_s) return;
+  if (!config_.chain_segments || !has_last_good_ || (!ignore_gap && gap_s > config_.max_chain_gap_s)) return;
   const double s = scale;
-  const Pose& last = last_good_pose_;
+  const Pose& last = reference;
   for (auto& kf : keyframes_) {
     kf.cam_from_world = {kf.cam_from_world.R * last.R, kf.cam_from_world.R * last.t + s * kf.cam_from_world.t};
   }
@@ -468,7 +558,12 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       const Keyframe& reference = keyframes_.back();
       result.reference_keyframe = reference.index;
       result.cam_from_reference = compose(result.cam_from_world, inverse(reference.cam_from_world));
+    } else if (result.has_pose) {
+      // No keyframe to refer to (rotation-only tracking): the pose is final as it is.
+      result.reference_keyframe = -1;
+      result.cam_from_reference = result.cam_from_world;
     }
+    if (result.has_pose && !rgbd_ && config_.rotation_only) last_posed_ = posedFrame(frame, result.cam_from_world);
     updateMotion(result);
     result.state = state_;
     result.segment = segment_;
@@ -515,6 +610,9 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
 
   if (state_ == OdometryState::Initializing) {
+    // After a loss with no map to track against: the pose from the rotation alone, if the
+    // matches to the last posed frame agree on one.
+    if (rotation_active_) trackRotation(frame, &result);
     // Back on the old map, if it can be found, before a new one is initialized (with tracks
     // to continue on, as an initialization would need).
     int tracks = 0;
@@ -541,13 +639,17 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       return finish();
     }
     result.init = initializer_.addFrame(frame);
+    noteInitializerReference(result);
     if (result.init.attempted && result.init.result.success) {
       result.reference_timestamp_ns = initializer_.reference().timestamp_ns;
+      // The reference frame of a rotation-tracked stretch already has a pose in the output.
+      const bool reference_has_pose = rotation_active_ && init_reference_posed_;
       startFromInitialization(frame, result.init.result, &result);
       result.event = OdometryEvent::Initialized;
       result.has_pose = true;
+      result.rotation_only = false;
       result.cam_from_world = keyframes_.back().cam_from_world;
-      result.reference_pose_emitted = true;
+      result.reference_pose_emitted = !reference_has_pose;
       result.reference_cam_from_world = keyframes_.front().cam_from_world;
       result.reference_frame_keyframe = keyframes_.front().index;
     }
@@ -717,9 +819,33 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
                                                       : OdometryEvent::TrackingLost;
+    // Monocular: the camera is still followed by its rotation, if the matches to the last
+    // posed frame agree on one (docs/design/14_rotation_only.md).
+    Pose rotated;
+    int rotation_inliers = 0, rotation_matches = 0;
+    const bool rotate = !rgbd_ && config_.rotation_only && last_posed_.valid &&
+                        frame.timestamp_ns - last_posed_.timestamp_ns <= 200'000'000 &&
+                        fitRotation(last_posed_, frame, &rotated, &rotation_inliers, &rotation_matches);
+    const int segment_before = segment_;
     restart(true);
     // This frame becomes the reference of the next initialization.
     result.init = initializer_.addFrame(frame);
+    if (rotate) {
+      segment_ = segment_before;  // the same segment: the poses are in the same frame
+      segment_pending_ = false;
+      rotation_active_ = true;
+      rotation_ref_ = posedFrame(frame, rotated);
+      rotation_failed_frames_ = 0;
+      result.has_pose = true;
+      result.rotation_only = true;
+      result.cam_from_world = rotated;
+      result.pnp_inliers = rotation_inliers;
+      result.pnp_correspondences = rotation_matches;
+      has_last_good_ = true;
+      last_good_pose_ = rotated;
+      last_good_timestamp_ns_ = frame.timestamp_ns;
+    }
+    noteInitializerReference(result);
     return finish();
   }
 
@@ -1454,6 +1580,10 @@ bool MonocularOdometry::keyframePose(int64_t index, Pose* cam_from_world) const 
 
 bool MonocularOdometry::refinedPose(int64_t reference_keyframe, const Pose& cam_from_reference,
                                     Pose* cam_from_world) const {
+  if (reference_keyframe < 0) {  // not tied to a keyframe: already absolute
+    *cam_from_world = cam_from_reference;
+    return true;
+  }
   Pose reference;
   if (!keyframePose(reference_keyframe, &reference)) return false;
   *cam_from_world = compose(cam_from_reference, reference);
