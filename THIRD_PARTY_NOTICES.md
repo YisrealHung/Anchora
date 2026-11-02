@@ -12,6 +12,10 @@ before adding a dependency, and run `scripts/check_licenses.py` after installing
 | glog | Logging (Ceres dependency) | BSD-3-Clause | yes | |
 | gflags | Flags (glog dependency) | BSD-3-Clause | yes | |
 | GoogleTest | Unit tests | BSD-3-Clause | tests only | Not shipped |
+| OpenCV `dnn` module | Runs the XFeat ONNX model (`anchora_features`) | Apache-2.0 | yes | Added 2026-11-02; its protobuf and abseil dependencies come with it |
+| protobuf | OpenCV `dnn` (ONNX reader) | BSD-3-Clause | yes | |
+| abseil | protobuf dependency | Apache-2.0 | yes | |
+| XFeat (verlab/accelerated_features, commit e92685f) | Learned features, repeatability experiment | Apache-2.0 (code and weights) | model file only | `models/xfeat.onnx` is exported by `scripts/export_xfeat.py` from the project's `xfeat.pt`; not committed, not used by the odometry |
 
 Planned (added when the phase that needs them starts):
 

@@ -10,17 +10,21 @@
 #include "anchora/evaluation/trajectory.hpp"
 #include "anchora/frontend/frontend_config.hpp"
 #include "anchora/frontend/grid_detector.hpp"
+#include "anchora/frontend/xfeat.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <Eigen/Geometry>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <map>
 #include <sstream>
 
@@ -34,17 +38,23 @@ constexpr const char* kUsage = R"(anchora_features --tum DIR --rig rig.yaml --gr
   --step S          seconds between the frames that are compared (default 0.5)
   --min-overlap F   share of the first frame's features that project into the second (default 0.5)
   --methods LIST    comma separated: grid (Anchora's grid corners + single-scale ORB descriptor),
-                    orb (ORB detector, 1000 features, 8 levels), orbN (N features) (default grid,orb)
+                    orb (ORB detector, 1000 features, 8 levels), orbN (N features),
+                    xfeat (XFeat, 1000 features; needs --xfeat-model), xfeatN (default grid,orb)
+  --xfeat-model F   xfeat.onnx exported by scripts/export_xfeat.py (640x480 input)
+  --xfeat-dump IMAGE --out FILE   write XFeat's keypoints of one image (x, y, score, 64 descriptor values
+                    per line) to FILE and exit; for checking the post-processing against the reference
+                    implementation
 
 Frame pairs are grouped by time gap. For each: descriptor matches (mutual nearest, ratio 0.8,
-distance <= 64), PnP RANSAC inliers (3 px) from the first frame's depths, and success: at least
+distance <= 64; XFeat: L2 distance of unit descriptors <= 0.6, i.e. cosine >= 0.82 as in the reference),
+PnP RANSAC inliers (3 px) from the first frame's depths, and success: at least
 15 inliers and a relative pose within 3 deg and 10 cm of the ground truth.
 )";
 
 struct Features {
   std::vector<Eigen::Vector3d> bearing;  // unit z (normalized), per keypoint
   std::vector<double> depth;             // m, 0 = none
-  cv::Mat descriptors;                   // CV_8U, 32 bytes per row
+  cv::Mat descriptors;                   // CV_8U, 32 bytes per row (ORB), or CV_32F, 64 per row (XFeat)
   double ms = 0.0;
 };
 
@@ -79,7 +89,8 @@ std::vector<cv::KeyPoint> gridKeypoints(const cv::Mat& gray) {
   return keypoints;
 }
 
-Features describe(const std::string& method, const cv::Mat& gray, const cv::Mat& depth_m, const CameraModel& camera) {
+Features describe(const std::string& method, const cv::Mat& gray, const cv::Mat& depth_m, const CameraModel& camera,
+                  const std::string& xfeat_model) {
   const auto start = std::chrono::steady_clock::now();
   std::vector<cv::KeyPoint> keypoints;
   Features f;
@@ -90,6 +101,16 @@ Features describe(const std::string& method, const cv::Mat& gray, const cv::Mat&
     // "orb" = 1000 features, "orbN" = N features.
     const int count = method.size() > 3 ? std::stoi(method.substr(3)) : 1000;
     cv::ORB::create(count, 1.2f, 8)->detectAndCompute(gray, cv::noArray(), keypoints, f.descriptors);
+  } else if (method.rfind("xfeat", 0) == 0) {
+    // "xfeat" = 1000 features, "xfeatN" = N features.
+    if (xfeat_model.empty()) throw std::runtime_error("xfeat needs --xfeat-model");
+    XFeatConfig config;
+    config.model_path = xfeat_model;
+    config.top_k = method.size() > 5 ? std::stoi(method.substr(5)) : 1000;
+    static std::map<int, std::unique_ptr<XFeatExtractor>> extractors;  // one network per feature count
+    auto& extractor = extractors[config.top_k];
+    if (!extractor) extractor = std::make_unique<XFeatExtractor>(config);
+    extractor->detectAndCompute(gray, &keypoints, &f.descriptors);
   } else {
     throw std::runtime_error("unknown method " + method);
   }
@@ -131,11 +152,30 @@ int main(int argc, char** argv) {
   using namespace anchora;
   try {
     const Args args(argc, argv, 1);
+    if (args.has("xfeat-dump")) {
+      if (!args.has("xfeat-model") || !args.has("out")) throw std::runtime_error("--xfeat-dump needs --xfeat-model and --out");
+      cv::Mat gray = cv::imread(args.get("xfeat-dump"), cv::IMREAD_GRAYSCALE);
+      if (gray.empty()) throw std::runtime_error("cannot read " + args.get("xfeat-dump"));
+      XFeatConfig config;
+      config.model_path = args.get("xfeat-model");
+      std::vector<cv::KeyPoint> keypoints;
+      cv::Mat descriptors;
+      XFeatExtractor(config).detectAndCompute(gray, &keypoints, &descriptors);
+      std::ofstream out(args.get("out"));
+      out << std::setprecision(7);
+      for (size_t i = 0; i < keypoints.size(); ++i) {
+        out << keypoints[i].pt.x << "," << keypoints[i].pt.y << "," << keypoints[i].response;
+        for (int c = 0; c < 64; ++c) out << "," << descriptors.at<float>(static_cast<int>(i), c);
+        out << "\n";
+      }
+      std::cout << keypoints.size() << " keypoints written to " << args.get("out") << "\n";
+      return 0;
+    }
     if (args.has("help") || !args.has("tum") || !args.has("rig") || !args.has("groundtruth")) {
       std::cout << kUsage;
       return args.has("help") ? 0 : 1;
     }
-    args.allowOnly({"tum", "rig", "groundtruth", "step", "min-overlap", "methods", "help"});
+    args.allowOnly({"tum", "rig", "groundtruth", "step", "min-overlap", "methods", "xfeat-model", "xfeat-dump", "out", "help"});
     const double step = args.getDouble("step", 0.5);
     const double min_overlap = args.getDouble("min-overlap", 0.5);
     std::vector<std::string> methods;
@@ -166,7 +206,7 @@ int main(int argc, char** argv) {
       if (gray.channels() == 3) cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
       const cv::Mat depth_m = depthToMeters(image.depth, calibration.depth->scale);
       for (const auto& m : methods) {
-        frame.features[m] = describe(m, gray, depth_m, camera);
+        frame.features[m] = describe(m, gray, depth_m, camera, args.get("xfeat-model", ""));
         ms[m] += frame.features[m].ms;
       }
       frames.push_back(std::move(frame));
@@ -177,7 +217,9 @@ int main(int argc, char** argv) {
     std::cout << frames.size() << " frames, every " << step << " s\n";
     for (const auto& m : methods) {
       std::vector<Bucket> buckets(edges.size() - 1);
-      const cv::BFMatcher matcher(cv::NORM_HAMMING);
+      const bool learned = m.rfind("xfeat", 0) == 0;
+      const cv::BFMatcher matcher(learned ? cv::NORM_L2 : cv::NORM_HAMMING);
+      const float max_distance = learned ? 0.6f : 64.0f;
       double keypoints = 0.0;
       for (const auto& f : frames) keypoints += static_cast<double>(f.features.at(m).bearing.size());
       for (size_t a = 0; a < frames.size(); ++a) {
@@ -218,7 +260,7 @@ int main(int argc, char** argv) {
           std::vector<cv::Point3d> object;
           std::vector<cv::Point2d> observed;
           for (const auto& k : forward) {
-            if (k.empty() || k[0].distance > 64) continue;
+            if (k.empty() || k[0].distance > max_distance) continue;
             if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
             if (backward[static_cast<size_t>(k[0].trainIdx)].trainIdx != k[0].queryIdx) continue;
             const int i = with_depth[static_cast<size_t>(k[0].queryIdx)];

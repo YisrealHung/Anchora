@@ -16,6 +16,7 @@
       "default-features": false,
       "features": [
         "calib3d",
+        "dnn",
         "highgui",
         "jpeg",
         "png",

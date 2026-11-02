@@ -54,7 +54,7 @@ target_link_libraries(anchora_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp)
 # anchora_vision: everything that needs OpenCV (sensor IO, calibration boards).
 # ---------------------------------------------------------------------------
 if(ANCHORA_BUILD_TOOLS)
-  find_package(OpenCV 4.7 REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui calib3d features2d objdetect video)
+  find_package(OpenCV 4.7 REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui calib3d features2d objdetect video dnn)
   # Built without SuiteSparse / CXSparse / LAPACK (see vcpkg.json); DENSE_SCHUR only.
   find_package(Ceres CONFIG REQUIRED)
   # License guard: refuse a Ceres build that links SuiteSparse (LGPL/GPL components).
@@ -88,6 +88,7 @@ if(ANCHORA_BUILD_TOOLS)
     src/frontend/outlier_rejection.cpp
     src/frontend/feature_tracker.cpp
     src/frontend/orb_features.cpp
+    src/frontend/xfeat.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
     src/optimization/window_optimizer.cpp
