@@ -67,3 +67,16 @@ rotation_threshold_px: 3.0
 # fewer than this share of its tracks are matched
 rotation_max_failed_frames: 10
 rotation_reference_ratio: 0.85
+# monocular: localize the first keyframes of a new segment among the previous segment's landmarks and move
+# the segment onto the old map (docs/design/15_segment_alignment.md)
+align_segments: true
+align_by_tracks: true
+align_tracks_min: 12
+align_tracks_threshold_ratio: 0.08
+align_min_matches: 20
+align_min_inliers: 20
+align_max_hamming: 60
+align_pnp_threshold_px: 3.0
+align_min_baseline_ratio: 0.03
+align_every: 1
+align_max_keyframes: 60

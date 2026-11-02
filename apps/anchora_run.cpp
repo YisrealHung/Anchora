@@ -247,6 +247,7 @@ int main(int argc, char** argv) {
     int initialized = 0;
     int provisional = 0, upgraded = 0;
     int rotation_posed = 0;  // frames whose pose is from the rotation alone
+    int aligned = 0;         // new segments moved onto the previous map
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
     int written_segment = -1;
@@ -312,6 +313,12 @@ int main(int argc, char** argv) {
         provisional += result.provisional_points;
         upgraded += result.upgraded_points;
         if (result.rotation_only) ++rotation_posed;
+        if (result.aligned) {
+          ++aligned;
+          std::cout << "[vo] frame " << frames - 1 << ": segment aligned to the previous map (scale " << result.align_scale
+                    << ", " << result.align_inliers << "/" << result.align_matches << " landmark matches), segment "
+                    << result.segment << "\n";
+        }
         // A chained segment continues in the same frame, so the drawn path continues too.
         if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();
 
@@ -406,6 +413,7 @@ int main(int argc, char** argv) {
               << "initializations        " << initialized << " (rejected in probation " << rejected
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "  of which rotation only " << rotation_posed << "\n"
+              << "segments aligned       " << aligned << "\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";

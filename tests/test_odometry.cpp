@@ -844,26 +844,149 @@ TEST(MonocularOdometry, RefinedTrajectoryFollowsTheKeyframes) {
   EXPECT_LE(refined.ate_rmse_m, 1.05 * online.ate_rmse_m);
 }
 
+// Monocular, the out-and-back run over a textured wall with frames 100-149 blank (1.7 s: longer
+// than a segment is chained over). The new segment starts in its own frame and scale; the first
+// keyframes that find the old landmarks tell where it lies in the old map.
+struct LongGapRun {
+  int lost = 0, aligned = 0, last_segment = 0, aligned_at = -1;
+  double scale = 0.0;
+  TrajectorySegment estimate, truth;
+  std::vector<int> frame;  // the frame index of each pose
+};
+
+// by_tracks: the front end keeps its track ids through the gap (so that the points of the old map
+// that are still tracked tie the new map to it); false: the ids start over, only the landmarks'
+// descriptors can find the old map.
+LongGapRun runWithLongGap(bool align, bool by_tracks = false) {
+  OdometryConfig config = synchronous();
+  config.align_segments = align;
+  config.align_by_tracks = by_tracks;
+  TexturedWall wall(51);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  LongGapRun run;
+  for (int i = 0; i < 250; ++i) {
+    const StampedPose pose = outAndBack(i);
+    TrackedFrame f = wall.frame(pose);
+    f.depth_m = cv::Mat();
+    for (auto& feature : f.features) feature.depth_m = 0.0f;
+    if (i >= 100 && i < 150) f.features.clear();
+    const OdometryResult r = odometry.process(f);
+    if (r.event == OdometryEvent::TrackingLost) ++run.lost;
+    if (r.aligned) {
+      ++run.aligned;
+      run.aligned_at = i;
+      run.scale = r.align_scale;
+    }
+    run.last_segment = r.segment;
+    if (r.has_pose) {
+      run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+      run.truth.push_back(pose);
+      run.frame.push_back(i);
+    }
+  }
+  return run;
+}
+
+// One alignment over the first segment and the frames from `from` on.
+SegmentEvaluation evaluateAcrossTheGap(const LongGapRun& run, int from) {
+  TrajectorySegment estimate, truth;
+  for (size_t k = 0; k < run.frame.size(); ++k) {
+    if (run.frame[k] >= 100 && run.frame[k] < from) continue;
+    estimate.push_back(run.estimate[k]);
+    truth.push_back(run.truth[k]);
+  }
+  return evaluateSegment(estimate, truth, EvaluationOptions{});
+}
+
+TEST(MonocularOdometry, AlignsANewSegmentToTheLandmarksOfThePreviousOne) {
+  const LongGapRun on = runWithLongGap(true);
+  const LongGapRun off = runWithLongGap(false);
+  ASSERT_EQ(on.lost, 1);
+  ASSERT_EQ(off.lost, 1);
+  ASSERT_EQ(on.aligned, 1) << "the new segment should find the old landmarks";
+  EXPECT_EQ(off.aligned, 0);
+  EXPECT_EQ(on.last_segment, 1);  // still a new segment, but in the old map's frame
+  // After the alignment the frames fit the ones before the gap with one transform; without it
+  // the second segment has its own scale and pose.
+  const SegmentEvaluation with = evaluateAcrossTheGap(on, on.aligned_at + 1);
+  const SegmentEvaluation without = evaluateAcrossTheGap(off, on.aligned_at + 1);
+  std::printf("[ odometry ] after a 1.7 s gap: aligned at frame %d (map scale %.3f), one-alignment ATE %.4f m (%.1f%% of "
+              "the path); not aligned: %.4f m\n",
+              on.aligned_at, on.scale, with.ate_rmse_m, 100 * with.ate_rmse_m / with.length_m, without.ate_rmse_m);
+  EXPECT_LT(with.ate_rmse_m, 0.04 * with.length_m);
+  EXPECT_GT(without.ate_rmse_m, 3.0 * with.ate_rmse_m);
+}
+
+TEST(MonocularOdometry, AlignsToTheLostMapThroughTheTracksThatGoOn) {
+  const LongGapRun on = runWithLongGap(true, true);
+  const LongGapRun off = runWithLongGap(false, false);
+  ASSERT_EQ(on.lost, 1);
+  ASSERT_GE(on.aligned, 1);
+  // Right where the new map starts: no waiting for landmarks.
+  const SegmentEvaluation with = evaluateAcrossTheGap(on, on.aligned_at);
+  const SegmentEvaluation without = evaluateAcrossTheGap(off, on.aligned_at);
+  std::printf("[ odometry ] after a 1.7 s gap, tracks go on: aligned at frame %d (map scale %.3f), one-alignment ATE "
+              "%.4f m (%.1f%% of the path); not aligned: %.4f m\n",
+              on.aligned_at, on.scale, with.ate_rmse_m, 100 * with.ate_rmse_m / with.length_m, without.ate_rmse_m);
+  EXPECT_LT(with.ate_rmse_m, 0.04 * with.length_m);
+  EXPECT_GT(without.ate_rmse_m, 3.0 * with.ate_rmse_m);
+}
+
+TEST(MonocularOdometry, DoesNotAlignWithoutAMatchingScene) {
+  // The same run, but the new segment sees a different wall (another texture): nothing to find.
+  OdometryConfig config = synchronous();
+  config.align_by_tracks = false;
+  TexturedWall wall(51);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  int aligned = 0, lost = 0;
+  for (int i = 0; i < 250; ++i) {
+    if (i == 150) wall.setTexture(77);
+    TrackedFrame f = wall.frame(outAndBack(i));
+    f.depth_m = cv::Mat();
+    for (auto& feature : f.features) feature.depth_m = 0.0f;
+    if (i >= 100 && i < 150) f.features.clear();
+    const OdometryResult r = odometry.process(f);
+    aligned += r.aligned ? 1 : 0;
+    lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
+  }
+  EXPECT_EQ(lost, 1);
+  EXPECT_EQ(aligned, 0);
+}
+
 TEST(MonocularOdometry, ChainsTheSegmentAfterALoss) {
-  // Two frames without features force a tracking loss in the middle of the run.
-  SyntheticSequence sequence(slab(31), sideways, 31);
+  // Two frames without features force a tracking loss in the middle of the run. The tracks go on
+  // through it here; `by_tracks` lets them tie the new map to the old one, otherwise the chaining
+  // heuristic (last good pose and scene depth) places it.
   const auto blank = [](int i) { return i == 120 || i == 121; };
-  const RunStats chained = run(sequence, synchronous(), 260, blank);
+  const auto runWith = [&](bool chain, bool by_tracks) {
+    OdometryConfig config = synchronous();
+    config.chain_segments = chain;
+    config.align_by_tracks = by_tracks;
+    SyntheticSequence sequence(slab(31), sideways, 31);
+    return run(sequence, config, 260, blank);
+  };
+  const RunStats chained = runWith(true, false);
+  const RunStats unchained = runWith(false, false);
+  const RunStats tracked = runWith(true, true);
   EXPECT_EQ(chained.lost, 1);
   EXPECT_EQ(chained.chained, 1);
-
-  OdometryConfig unchained_config = synchronous();
-  unchained_config.chain_segments = false;
-  SyntheticSequence again(slab(31), sideways, 31);
-  const RunStats unchained = run(again, unchained_config, 260, blank);
+  EXPECT_EQ(tracked.chained, 1);
 
   // One alignment for the whole run: only a chained trajectory stays consistent.
   const SegmentEvaluation c = evaluateSegment(chained.estimate, chained.truth, EvaluationOptions{});
   const SegmentEvaluation u = evaluateSegment(unchained.estimate, unchained.truth, EvaluationOptions{});
-  std::printf("[ odometry ] after a loss, single alignment: chained ATE %.3f m (%.1f%%), unchained %.3f m\n",
-              c.ate_rmse_m, 100 * c.ate_rmse_m / c.length_m, u.ate_rmse_m);
+  const SegmentEvaluation t = evaluateSegment(tracked.estimate, tracked.truth, EvaluationOptions{});
+  std::printf("[ odometry ] after a loss, single alignment: chained ATE %.3f m (%.1f%%), unchained %.3f m, "
+              "aligned by the tracks that go on %.3f m (%.1f%%)\n",
+              c.ate_rmse_m, 100 * c.ate_rmse_m / c.length_m, u.ate_rmse_m, t.ate_rmse_m,
+              100 * t.ate_rmse_m / t.length_m);
   EXPECT_LT(c.ate_rmse_m, 0.03 * c.length_m);
   EXPECT_GT(u.ate_rmse_m, 3.0 * c.ate_rmse_m);
+  EXPECT_LT(t.ate_rmse_m, c.ate_rmse_m);  // the measured transform beats the guess
 }
 
 }  // namespace

@@ -123,6 +123,29 @@ struct OdometryConfig {
   // The reference of the rotation fit moves to the current frame when fewer than this
   // fraction of the reference's tracks are still matched.
   double rotation_reference_ratio = 0.85;
+  // Monocular: the landmarks of the previous segment are kept when a new one starts. The first
+  // keyframes of the new segment are localized among them (descriptor matches + PnP, as after a
+  // loss); from two or more such keyframes with some baseline the new segment's frame in the old
+  // map follows (rotation, scale and position), and the segment is moved there, so that the old
+  // landmarks anchor it from then on (docs/design/15_segment_alignment.md). This replaces the
+  // guess that chaining makes.
+  bool align_segments = true;
+  // Tracks that go on through a loss (the front end keeps them) tie the new initialization to the
+  // map that was lost: the points of the old map that are still tracked when the new map starts
+  // give the similarity transform between the two directly, scale included. Needs at least
+  // align_tracks_min of them (agreeing within align_tracks_threshold_ratio of their spread).
+  bool align_by_tracks = true;
+  int align_tracks_min = 12;
+  double align_tracks_threshold_ratio = 0.08;
+  int align_min_matches = 20;
+  int align_min_inliers = 20;
+  int align_max_hamming = 60;
+  double align_pnp_threshold_px = 3.0;
+  // Two localized keyframes must be this far apart (new units), relative to the typical landmark distance.
+  double align_min_baseline_ratio = 0.03;
+  // Attempts every align_every keyframes, for the first align_max_keyframes keyframes of a segment.
+  int align_every = 1;
+  int align_max_keyframes = 60;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
   // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
@@ -191,6 +214,10 @@ struct OdometryResult {
   // The pose comes from the rotation alone (position held at the last mapped pose); no map
   // behind it. pnp_inliers / pnp_correspondences are the rotation fit's.
   bool rotation_only = false;
+  // The new segment was moved onto the previous map this frame (segment alignment).
+  bool aligned = false;
+  double align_scale = 1.0;  // old map units per unit of the new segment
+  int align_inliers = 0, align_matches = 0;
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -361,6 +388,7 @@ class MonocularOdometry {
   KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m) const;
   // What a landmark update needs from a keyframe; it runs on a worker thread.
   struct LandmarkJob {
+    int epoch = 0;
     cv::Mat gray, depth_m;
     Pose cam_from_world;
     int64_t keyframe = 0;
@@ -378,7 +406,18 @@ class MonocularOdometry {
     Eigen::Vector2d observed;
     double depth = 0.0;  // 0 = none
   };
+  // The new segment's frame in the previous map's: X_old = scale * R * X_new + t.
+  struct Alignment {
+    bool found = false;
+    double scale = 1.0;
+    Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t = Eigen::Vector3d::Zero();
+    int matches = 0, inliers = 0;
+    std::vector<int64_t> new_ids;  // the new landmarks that agree: the old ones replace them
+  };
   struct LandmarkResult {
+    int epoch = 0;
+    Alignment alignment;
     int inactive = 0, visible = 0, candidates = 0;
     std::vector<ReuseMatch> matches;
     std::vector<FoundLandmark> found;
@@ -400,6 +439,29 @@ class MonocularOdometry {
   // Reports a finished update; in anchor mode also hands its found landmarks to their
   // keyframes (if still in the window) and to anchors_.
   void reportLandmarks(LandmarkResult done, OdometryResult* result);
+  // --- Segment alignment (docs/design/15_segment_alignment.md). Worker-owned like inactive_.
+  // Localizes this keyframe among previous_landmarks_ and, with the keyframes localized before,
+  // solves for the new segment's frame in the old map; `found` is false until it is well supported.
+  Alignment alignWithPrevious(const LandmarkJob& job, const KeyframeOrb& orb);
+  // From the tracks that go on through a loss; false if too few of the lost map's points are in the new map.
+  bool alignByTracks(Alignment* alignment, int* pairs) const;
+  // Moves the new map (its keyframes and points) by a similarity transform: X_old = s R X_new + t.
+  void moveNewMap(const Alignment& alignment);
+  std::unordered_map<int64_t, Eigen::Vector3d> lost_points_;  // triangulated points of the map that was lost
+  struct LocalizedKeyframe {
+    Pose cam_from_old;
+    Pose cam_from_new;
+  };
+  std::vector<LocalizedKeyframe> localized_;
+  cv::Mat previous_descriptors_;  // one row per previous landmark, in previous_ids_ order
+  std::vector<int64_t> previous_ids_;
+  // Moves the new segment (keyframes, map, landmarks) onto the previous map and gives the
+  // old landmarks back to the search. Main thread, no job running.
+  void applyAlignment(const Alignment& alignment, OdometryResult* result);
+  std::unordered_map<int64_t, InactivePoint> previous_landmarks_;
+  int align_keyframes_ = 0;  // keyframes of the new segment so far
+  int landmark_epoch_ = 0;   // changes with every dropped map: older results are stale
+  int64_t segment_first_keyframe_ = 0;
   // Landmarks referenced by window keyframes, for the window optimization (this thread).
   std::unordered_map<int64_t, LandmarkAnchor> anchors_;
   // Matches landmarks to the keyframe's ORB keypoints by projection and descriptor; an
