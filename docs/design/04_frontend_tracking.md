@@ -79,10 +79,10 @@ class IFeatureTracker {
 | quality_level | 0.01 | 相對全圖最大響應 |
 | min_response | 1e-5 | 絕對下限 |
 | border_px | 8 | 邊界內縮 |
-| klt_window | 21 | LK 視窗邊長 |
-| klt_levels | 3 | 金字塔層數（不含原圖） |
+| klt_window | 21（單目 41） | LK 視窗邊長 |
+| klt_levels | 3（單目 4） | 金字塔層數（不含原圖） |
 | klt_iterations / klt_epsilon | 30 / 0.01 | LK 收斂條件 |
-| fb_threshold_px | 1.0 | 前後向誤差上限 |
+| fb_threshold_px | 1.0（單目 2.0） | 前後向誤差上限 |
 | ransac_threshold_px | 1.0 | 對極幾何殘差上限 |
 | ransac_confidence | 0.999 | |
 | min_flow_for_ransac_px | 0.5 | 低於此中位數光流就跳過 RANSAC |
@@ -132,3 +132,9 @@ EuRoC 或自錄資料上重新量測。
 - Nistér, "An Efficient Solution to the Five-Point Relative Pose Problem", TPAMI 2004。
 - Hartley, "In Defense of the Eight-Point Algorithm", TPAMI 1997。
 - Zuiderveld, "Contrast Limited Adaptive Histogram Equalization", Graphics Gems IV 1994。
+
+**單目的預設不同**（`monocularFrontendConfig()`，`anchora_run --mode mono` 沒給 `--config` 時使用）：視窗 41、4 層、前後向 2.0 px。
+快速、模糊的動作（TUM desk 第 196–205 幀，光流 35–48 px/幀）中，原預設有 60% 的軌跡過不了前後向檢查，
+單目地圖沒有深度可以補，位姿就掉了；放寬後 desk 不再追丟（`docs/validation/2026-11-02_frontend_klt.md`）。
+RGB-D 維持原預設（放寬後 xyz 的 ATE 反而變差）。
+

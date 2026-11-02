@@ -200,7 +200,9 @@ int main(int argc, char** argv) {
     const bool use_motion_prior = !args.has("no-motion-prior");
     std::cout << "rolling shutter readout " << readout_s * 1000.0 << " ms, motion prior "
               << (use_motion_prior ? "on" : "off") << "\n";
-    CpuKltTracker tracker(args.has("config") ? loadFrontendConfig(args.get("config")) : FrontendConfig{}, camera);
+    const FrontendConfig frontend_defaults = mode == Mode::Mono ? monocularFrontendConfig() : FrontendConfig{};
+    CpuKltTracker tracker(args.has("config") ? loadFrontendConfig(args.get("config"), frontend_defaults) : frontend_defaults,
+                          camera);
     tracker.setRollingShutterReadout(readout_s);
     MonocularOdometry odometry(
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config")) : OdometryConfig{},

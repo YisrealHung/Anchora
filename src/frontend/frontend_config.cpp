@@ -11,8 +11,16 @@
 
 namespace anchora {
 
-FrontendConfig loadFrontendConfig(const std::string& path) {
+FrontendConfig monocularFrontendConfig() {
   FrontendConfig c;
+  c.klt_window = 41;
+  c.klt_levels = 4;
+  c.fb_threshold_px = 2.0;
+  return c;
+}
+
+FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig& defaults) {
+  FrontendConfig c = defaults;
   // Every accepted key and how to read it; anything else in the file is a typo.
   const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {
       {"max_features", [&](const YAML::Node& n) { c.max_features = n.as<int>(); }},

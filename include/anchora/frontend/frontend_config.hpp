@@ -45,7 +45,13 @@ struct FrontendConfig {
   bool use_clahe = false;
 };
 
-// Reads the keys present in a YAML file over the defaults; unknown keys are an error.
-FrontendConfig loadFrontendConfig(const std::string& path);
+// The defaults for monocular odometry: a wider KLT window and a looser forward-backward check,
+// so that tracks survive the fast, blurred motion where the map has no depth to fall back on
+// (docs/validation/2026-11-02_frontend_klt.md). RGB-D keeps the plain defaults, which are
+// better for it.
+FrontendConfig monocularFrontendConfig();
+
+// Reads the keys present in a YAML file over `defaults`; unknown keys are an error.
+FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig& defaults = FrontendConfig{});
 
 }  // namespace anchora
