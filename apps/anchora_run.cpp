@@ -204,8 +204,10 @@ int main(int argc, char** argv) {
     CpuKltTracker tracker(args.has("config") ? loadFrontendConfig(args.get("config"), frontend_defaults) : frontend_defaults,
                           camera);
     tracker.setRollingShutterReadout(readout_s);
+    const OdometryConfig odometry_defaults = mode == Mode::Mono ? monocularOdometryConfig() : OdometryConfig{};
     MonocularOdometry odometry(
-        args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config")) : OdometryConfig{},
+        args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config"), odometry_defaults)
+                                    : odometry_defaults,
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
     if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
     odometry.setCamera(camera);

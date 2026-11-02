@@ -69,8 +69,16 @@ Eigen::Vector3d fromDepth(const Eigen::Vector2d& normalized, double depth) {
 
 }  // namespace
 
-OdometryConfig loadOdometryConfig(const std::string& path) {
+OdometryConfig monocularOdometryConfig() {
   OdometryConfig c;
+  c.orb.features = 1000;
+  c.reuse_new_landmarks = 600;
+  c.reuse_cull_found_ratio = 0.1;
+  return c;
+}
+
+OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig& defaults) {
+  OdometryConfig c = defaults;
   const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {
       {"min_pnp_inliers", [&](const YAML::Node& n) { c.min_pnp_inliers = n.as<int>(); }},
       {"min_inlier_ratio", [&](const YAML::Node& n) { c.min_inlier_ratio = n.as<double>(); }},
@@ -112,6 +120,7 @@ OdometryConfig loadOdometryConfig(const std::string& path) {
          }
        }},
       {"reuse_max_points", [&](const YAML::Node& n) { c.reuse_max_points = n.as<int>(); }},
+      {"reuse_cull_found_ratio", [&](const YAML::Node& n) { c.reuse_cull_found_ratio = n.as<double>(); }},
       {"reuse_radius_px", [&](const YAML::Node& n) { c.reuse_radius_px = n.as<double>(); }},
       {"reuse_max_hamming", [&](const YAML::Node& n) { c.reuse_max_hamming = n.as<int>(); }},
       {"reuse_max_error_px", [&](const YAML::Node& n) { c.reuse_max_error_px = n.as<double>(); }},
@@ -1307,10 +1316,12 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   // new: an established landmark is kept through the keyframes that cannot see it well
   // (blur, a fast turn), which is when it matters that it is still there afterwards.
   constexpr int64_t kProbationKeyframes = 5;
+
   for (auto it = inactive_.begin(); it != inactive_.end();) {
     const InactivePoint& q = it->second;
     const bool cull =
-        job.keyframe - q.created_keyframe <= kProbationKeyframes && q.visible >= 3 && q.found < 0.25 * q.visible;
+        job.keyframe - q.created_keyframe <= kProbationKeyframes && q.visible >= 3 &&
+        q.found < config_.reuse_cull_found_ratio * q.visible;
     if (cull) ++reuse_counts_.culled;
     it = cull ? inactive_.erase(it) : std::next(it);
   }

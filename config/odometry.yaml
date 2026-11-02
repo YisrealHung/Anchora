@@ -1,5 +1,7 @@
 # Monocular odometry parameters (docs/design/06_tracking_and_keyframes.md).
-# Every key is optional; omitted keys keep their defaults. Defaults were tuned on TUM
+# Every key is optional; omitted keys keep their defaults. The values below are the generic (RGB-D) defaults:
+# monocular (anchora_run --mode mono) starts from monocularOdometryConfig(), which differs in orb_features (1000),
+# reuse_new_landmarks (600) and reuse_cull_found_ratio (0.1); a key given here overrides it. Defaults were tuned on TUM
 # freiburg1_xyz (docs/validation/2026-10-27_tum_fr1_xyz_vo.md).
 min_pnp_inliers: 30
 min_inlier_ratio: 0.5
@@ -80,3 +82,6 @@ align_pnp_threshold_px: 3.0
 align_min_baseline_ratio: 0.03
 align_every: 1
 align_max_keyframes: 60
+# a landmark found in fewer than this share of the keyframes that should see it, in its first keyframes, is dropped
+# (monocular defaults, when this key is absent: orb_features 1000, reuse_new_landmarks 600, this 0.1)
+reuse_cull_found_ratio: 0.25

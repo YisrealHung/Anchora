@@ -146,6 +146,9 @@ struct OdometryConfig {
   // Attempts every align_every keyframes, for the first align_max_keyframes keyframes of a segment.
   int align_every = 1;
   int align_max_keyframes = 60;
+  // A landmark found in fewer than this share of the keyframes that should see it, in its first
+  // keyframes, is dropped as not repeatable (0 keeps them all).
+  double reuse_cull_found_ratio = 0.25;
   int reuse_max_points = 20000;
   int reuse_new_landmarks = 400;     // per keyframe, from its unmatched keypoints
   // 500 rather than ORB's usual 1000: half the background work, so that tracking keeps its
@@ -156,8 +159,14 @@ struct OdometryConfig {
   double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)
 };
 
-// Reads the keys present in a YAML file over the defaults; unknown keys are an error.
-OdometryConfig loadOdometryConfig(const std::string& path);
+// The defaults for monocular odometry: more ORB landmarks, and fewer of them dropped for being
+// hard to find again, so that more of the old map is there to hold the scale when the camera comes
+// back (docs/validation/2026-11-02_landmark_cull.md). RGB-D has depth for the scale and keeps the
+// plain defaults.
+OdometryConfig monocularOdometryConfig();
+
+// Reads the keys present in a YAML file over `defaults`; unknown keys are an error.
+OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig& defaults = OdometryConfig{});
 
 enum class OdometryState { Initializing, Probation, Tracking };
 const char* toString(OdometryState state);
