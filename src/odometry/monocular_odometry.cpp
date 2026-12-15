@@ -227,8 +227,13 @@ MonocularOdometry::~MonocularOdometry() {
 void MonocularOdometry::dropMap() {
   // A running optimization refers to the map being dropped: wait for it and discard it.
   if (ba_job_.valid()) ba_job_.get();
-  ++landmark_epoch_;  // a landmark update still running was made for the map being dropped
+  // A landmark update still running writes inactive_, which the caller is about to touch
+  // (seed, keep or clear it): wait for it. Its result was made for the map being dropped, so
+  // it is not reported (its keyframes leave, its alignment no longer applies).
+  pollLandmarks(nullptr, true);
+  ++landmark_epoch_;
   map_.clear();
+  removed_during_ba_.clear();
   anchors_.clear();
   for (const auto& kf : keyframes_) retireKeyframe(kf);
   keyframes_.clear();
@@ -434,8 +439,6 @@ void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pos
     point.first_keyframe = kf.index;
     point.observations = 1;
     map_[id] = point;
-    // A track that continues through the reset is the same point: the new one replaces it.
-    inactive_.erase(id);
   }
   // Depth fixes the scale, so one keyframe is enough for the gauge.
   fixed_keyframes_ = {kf.index};
@@ -540,15 +543,18 @@ void MonocularOdometry::mergeBa(BaJobResult result) {
       break;
     }
   }
-  // Point positions. Points removed meanwhile are skipped; points added meanwhile are
-  // not in the result.
+  // Point positions. Points removed meanwhile are skipped, also when the same track was
+  // triangulated again since (the result holds the removed point, not the new one); points
+  // added meanwhile are not in the result.
   for (const auto& [id, optimized] : result.map) {
+    if (removed_during_ba_.count(id)) continue;
     const auto it = map_.find(id);
     if (it == map_.end() || it->second.provisional) continue;
     it->second.position = optimized.position;
     if (optimized.marginalized_until > it->second.marginalized_until) it->second.information = optimized.information;
     it->second.marginalized_until = std::max(it->second.marginalized_until, optimized.marginalized_until);
   }
+  removed_during_ba_.clear();
   for (size_t r = 0; r < result.removed_keyframes.size(); ++r) {
     const int64_t removed = result.removed_keyframes[r];
     while (!keyframes_.empty() && keyframes_.front().index <= removed) {
@@ -936,6 +942,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       result.outlier_ids.push_back(ids[i]);
       if (++point.outlier_streak >= config_.max_outlier_streak) {
         map_.erase(ids[i]);
+        if (ba_job_.valid()) removed_during_ba_.insert(ids[i]);
       }
     }
   }
@@ -1000,6 +1007,7 @@ void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
     const bool keep = alive.count(it->first) ||
                       (!it->second.provisional && seen != newest_observation.end() &&
                        seen->second > it->second.marginalized_until);
+    if (!keep && ba_job_.valid()) removed_during_ba_.insert(it->first);
     it = keep ? std::next(it) : map_.erase(it);
   }
 }
@@ -1154,6 +1162,15 @@ MonocularOdometry::KeyframeOrb MonocularOdometry::detectKeyframeOrb(const cv::Ma
 void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result) {
   addControls(kf, result);  // needs the window, so it stays on this thread
 
+  // One update at a time. Keyframes are about 0.1 s apart and an update takes about 20 ms,
+  // so a keyframe that arrives while one is still running is rare; it is skipped.
+  // Collected before the job is built: a finished update may carry an alignment that moves
+  // the keyframes (kf included) and the map into the old segment's frame and scale.
+  if (!config_.synchronous_ba && landmark_job_.valid() && !pollLandmarks(result, false)) {
+    ++landmark_updates_skipped_;
+    return;
+  }
+
   LandmarkJob job;
   job.epoch = landmark_epoch_;
   job.gray = frame.gray;  // both images are fresh buffers per frame: sharing them is safe
@@ -1172,12 +1189,6 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
   }
   if (config_.synchronous_ba) {
     reportLandmarks(runLandmarkJob(job), result);
-    return;
-  }
-  // One update at a time. Keyframes are about 0.1 s apart and an update takes about 20 ms,
-  // so a keyframe that arrives while one is still running is rare; it is skipped.
-  if (landmark_job_.valid() && !pollLandmarks(result, false)) {
-    ++landmark_updates_skipped_;
     return;
   }
   // The worker owns inactive_, next_landmark_id_ and the landmark counts until collected.
@@ -1476,6 +1487,24 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(const Landmark
   found.scale = scale;
   found.R = R;
   found.t = t;
+
+  // The new segment's landmarks of points the old map already has: once both maps are in one
+  // frame they would be two landmarks of one point with near-equal descriptors, and the ratio
+  // test of the later searches would reject both. The old landmark keeps the point. Same point:
+  // within 5% of its viewing distance after the alignment and a descriptor that matches.
+  // Runs once per aligned segment on the worker, which owns inactive_ here.
+  constexpr double kSamePointRatio = 0.05;
+  for (const auto& [id, q] : inactive_) {
+    const Eigen::Vector3d x = scale * (R * q.position) + t;
+    const double radius = kSamePointRatio * scale * q.distance;
+    const double radius2 = radius * radius;
+    for (const auto& entry : previous_landmarks_) {
+      if ((entry.second.position - x).squaredNorm() > radius2) continue;
+      if (hammingDistance(q.descriptor, entry.second.descriptor) > config_.reuse_max_hamming) continue;
+      found.new_ids.push_back(id);
+      break;
+    }
+  }
   return found;
 }
 

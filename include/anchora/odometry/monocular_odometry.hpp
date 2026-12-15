@@ -523,6 +523,8 @@ class MonocularOdometry {
   std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
   std::future<BaJobResult> ba_job_;
   int64_t last_optimized_keyframe_ = -1;
+  // Map points removed while ba_job_ ran: its result must not bring them back (mergeBa).
+  std::unordered_set<int64_t> removed_during_ba_;
   // Last pose that passed probation, for chaining the next segment to it.
   bool has_last_good_ = false;
   Pose last_good_pose_;
