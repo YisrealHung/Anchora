@@ -17,7 +17,8 @@ constexpr double kFocal = 500.0;
 // Field of view of a 640x480 image at f = 500.
 constexpr double kHalfWidth = 0.62, kHalfHeight = 0.46;
 
-enum class Scene { General, Plane };
+// NearAndFar: 40% of the points 3-7 m away, 60% on a background 80-120 m away.
+enum class Scene { General, Plane, NearAndFar };
 
 struct Synthetic {
   std::vector<Correspondence> matches;
@@ -32,14 +33,14 @@ bool inView(const Eigen::Vector3d& X) {
 Synthetic makeScene(Scene scene, const Pose& motion, int count, double noise_px, double outlier_ratio,
                     uint32_t seed) {
   std::mt19937 rng(seed);
-  std::uniform_real_distribution<double> u(-1.0, 1.0), z(3.0, 7.0), coin(0.0, 1.0);
+  std::uniform_real_distribution<double> u(-1.0, 1.0), z(3.0, 7.0), far(80.0, 120.0), coin(0.0, 1.0);
   std::normal_distribution<double> noise(0.0, noise_px / kFocal);
   Synthetic s;
   s.motion = motion;
   for (int64_t id = 0; static_cast<int>(s.matches.size()) < count && id < 50 * count; ++id) {
     Eigen::Vector3d X;
-    if (scene == Scene::General) {
-      const double depth = z(rng);
+    if (scene == Scene::General || scene == Scene::NearAndFar) {
+      const double depth = scene == Scene::NearAndFar && coin(rng) < 0.6 ? far(rng) : z(rng);
       X = Eigen::Vector3d(u(rng) * kHalfWidth * depth, u(rng) * kHalfHeight * depth, depth);
     } else {
       // Tilted plane z = 5 + 0.3 x.
@@ -140,6 +141,17 @@ TEST(InitializeTwoView, PlanarSceneUsesHomography) {
   EXPECT_LT(rotationAngleDeg(r.cur_from_ref.R, s.motion.R), 0.3);
   EXPECT_LT(angleDeg(r.cur_from_ref.t, s.motion.t), 3.0);
   EXPECT_LT(medianStructureError(r, s), 0.03);
+}
+
+TEST(InitializeTwoView, DistantBackgroundDoesNotBlockNearPoints) {
+  // Most tracks on a far background have almost no parallax; the near ones are plenty.
+  const Synthetic s = makeScene(Scene::NearAndFar, generalMotion(), 300, 0.5, 0.0, 5);
+  const InitializationResult r = initializeTwoView(s.matches, kFocal, InitializerConfig{});
+  EXPECT_LT(r.compensated_parallax_deg, InitializerConfig{}.min_median_parallax_deg);
+  ASSERT_TRUE(r.success) << toString(r.failure);
+  EXPECT_GE(r.median_parallax_deg, InitializerConfig{}.min_median_parallax_deg);
+  EXPECT_LT(rotationAngleDeg(r.cur_from_ref.R, s.motion.R), 0.3);
+  EXPECT_LT(angleDeg(r.cur_from_ref.t, s.motion.t), 3.0);
 }
 
 TEST(InitializeTwoView, PureRotationFailsWithLowParallax) {

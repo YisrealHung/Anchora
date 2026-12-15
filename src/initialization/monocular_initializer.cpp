@@ -172,6 +172,10 @@ InitializationResult initializeTwoView(const std::vector<Correspondence>& matche
   if (has_h) {
     const Eigen::Matrix3d h = toEigen3(H);
     errors.clear();
+    // Strictly, GRIC wants the 4D geometric error (as the Sampson error approximates it for E),
+    // about half this transfer error, so the homography is penalized and a plane with 1-sigma
+    // noise goes to E. Halving it was tried and not adopted: on TUM fr1 it picks H more often,
+    // which initializes later and worse (docs/validation/2026-12-15_mono_initializer.md).
     for (const auto& m : matches) errors.push_back(homographyTransferErrorSq(h, m.ref, m.cur) * f2);
     result.gric_homography = gric(errors, config.sigma_px, 2, 8);
     result.homography_inliers = cv::countNonZero(mask_h);
@@ -214,16 +218,23 @@ InitializationResult initializeTwoView(const std::vector<Correspondence>& matche
                          ? static_cast<double>(hypotheses[1].good.size()) / best.good.size()
                          : 0.0;
 
-  // --- Acceptance: translation parallax first (it explains the other failures), then
-  //     enough well-conditioned points, then a clear winner among the hypotheses.
+  // --- Acceptance: enough well-conditioned points, a clear winner among the hypotheses,
+  //     and enough parallax among the accepted points. The translation parallax of all
+  //     inliers (rotation removed) only names the failure: it includes distant points that
+  //     the per-point check already leaves out, so as a gate it rejected scenes whose near
+  //     points initialize well. Under a pure rotation it is ~0 and explains the failure.
   std::vector<double> compensated;
   for (size_t i = 0; i < matches.size(); ++i) {
     if (inliers[i]) compensated.push_back(rotationCompensatedParallaxDeg(matches[i].ref, matches[i].cur, best.pose.R));
   }
   result.compensated_parallax_deg = median(compensated);
-  if (result.compensated_parallax_deg < config.min_median_parallax_deg) return finish(InitFailure::LowParallax);
-  if (result.triangulated < config.min_triangulated) return finish(InitFailure::TooFewPoints);
-  if (result.ambiguity > config.max_ambiguity_ratio) return finish(InitFailure::Ambiguous);
+  const bool low_translation = result.compensated_parallax_deg < config.min_median_parallax_deg;
+  if (result.triangulated < config.min_triangulated) {
+    return finish(low_translation ? InitFailure::LowParallax : InitFailure::TooFewPoints);
+  }
+  if (result.ambiguity > config.max_ambiguity_ratio) {
+    return finish(low_translation ? InitFailure::LowParallax : InitFailure::Ambiguous);
+  }
 
   std::vector<double> parallax, depth;
   for (const auto& l : best.good) {
