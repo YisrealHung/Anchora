@@ -428,8 +428,9 @@ struct RgbdRun {
 
 // RGB-D run where frame `bad` has more than half of its observations moved to random
 // places (a blurred frame: the PnP inlier ratio drops under the limit, the pose is still
-// determined by the rest). depth_factor scales that frame's depths.
-RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int bad = 60) {
+// determined by the rest). depth_factor scales that frame's depths. jump_m moves the
+// camera sideways in that frame.
+RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int bad = 60, double jump_m = 0.0) {
   SyntheticSequence sequence(rgbdScene(43), sideways, 43);
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
@@ -440,6 +441,7 @@ RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int b
     TrackedFrame f = sequence.frame(i, 0.3, true);
     if (i == bad) {
       for (size_t k = 0; k < f.features.size(); ++k) {
+        if (f.features[k].depth_m > 0.0f) f.features[k].normalized.x -= static_cast<float>(jump_m / f.features[k].depth_m);
         if (k % 20 < 11) f.features[k].normalized = cv::Point2f(u(rng), v(rng));
         f.features[k].depth_m *= static_cast<float>(depth_factor);
       }
@@ -455,8 +457,34 @@ RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int b
   return run;
 }
 
+// Without the lower inlier ratio for RGB-D, to test what comes after it.
+OdometryConfig strictRatio() {
+  OdometryConfig config = synchronous();
+  config.rgbd_min_inlier_ratio = config.min_inlier_ratio;
+  return config;
+}
+
+TEST(MonocularOdometry, RgbdKeepsTheMapWhenEnoughTracksAgreeOnThePose) {
+  // The depths of the bad frame are off as well, so re-anchoring cannot help.
+  const RgbdRun run = runWithBadFrame(synchronous(), 1.3);
+  ASSERT_EQ(run.events.size(), 1u);  // initialized, nothing else
+  EXPECT_EQ(run.last_segment, 0);
+  EXPECT_EQ(run.estimate.size(), 120u);
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const SegmentEvaluation e = evaluateSegment(run.estimate, run.truth, rigid);
+  EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
+}
+
+TEST(MonocularOdometry, RgbdDoesNotKeepAPoseThatJumped) {
+  // The bad frame shows the scene from 0.5 m further on: enough tracks agree, but on a jump.
+  const RgbdRun run = runWithBadFrame(synchronous(), 1.3, 60, 0.5);
+  ASSERT_GE(run.events.size(), 2u);
+  EXPECT_EQ(run.events[1], OdometryEvent::TrackingLost);
+}
+
 TEST(MonocularOdometry, RgbdReanchorsInsteadOfStartingANewSegment) {
-  const RgbdRun run = runWithBadFrame(synchronous(), 1.0);
+  const RgbdRun run = runWithBadFrame(strictRatio(), 1.0);
   ASSERT_EQ(run.events.size(), 2u);
   EXPECT_EQ(run.events[0], OdometryEvent::Initialized);
   EXPECT_EQ(run.events[1], OdometryEvent::Reanchored);
@@ -473,7 +501,7 @@ TEST(MonocularOdometry, RgbdReanchorsInsteadOfStartingANewSegment) {
 
 TEST(MonocularOdometry, RgbdWithoutReanchoringTheBadFrameStartsANewSegment) {
   // Control for the test above.
-  OdometryConfig config = synchronous();
+  OdometryConfig config = strictRatio();
   config.reanchor_min_inliers = 0;
   const RgbdRun run = runWithBadFrame(config, 1.0);
   ASSERT_GE(run.events.size(), 2u);
@@ -483,14 +511,14 @@ TEST(MonocularOdometry, RgbdWithoutReanchoringTheBadFrameStartsANewSegment) {
 
 TEST(MonocularOdometry, RgbdDoesNotReanchorOnDepthsThatContradictThePose) {
   // Depths 30% off on the bad frame: the depth check must refuse the pose.
-  const RgbdRun run = runWithBadFrame(synchronous(), 1.3);
+  const RgbdRun run = runWithBadFrame(strictRatio(), 1.3);
   ASSERT_GE(run.events.size(), 2u);
   EXPECT_EQ(run.events[1], OdometryEvent::TrackingLost);
 }
 
 TEST(MonocularOdometry, RgbdWithoutProbationTracksRightAfterInitialization) {
   // Without the probation, a bad frame 3 frames after the start is re-anchored.
-  OdometryConfig config = synchronous();
+  OdometryConfig config = strictRatio();
   config.rgbd_probation = false;
   const RgbdRun run = runWithBadFrame(config, 1.0, 3);
   ASSERT_EQ(run.events.size(), 2u);

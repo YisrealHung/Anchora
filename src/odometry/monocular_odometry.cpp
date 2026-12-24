@@ -103,6 +103,7 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"max_point_distance_ratio", [&](const YAML::Node& n) { c.max_point_distance_ratio = n.as<double>(); }},
       {"pnp_refine_guard", [&](const YAML::Node& n) { c.pnp_refine_guard = n.as<bool>(); }},
       {"rgbd_init_min_features", [&](const YAML::Node& n) { c.rgbd_init_min_features = n.as<int>(); }},
+      {"rgbd_min_inlier_ratio", [&](const YAML::Node& n) { c.rgbd_min_inlier_ratio = n.as<double>(); }},
       {"enable_ba", [&](const YAML::Node& n) { c.ba.enable_ba = n.as<bool>(); }},
       {"ba_huber_px", [&](const YAML::Node& n) { c.ba.huber_px = n.as<double>(); }},
       {"ba_max_iterations", [&](const YAML::Node& n) { c.ba.max_iterations = n.as<int>(); }},
@@ -950,12 +951,11 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     }
   }
 
-  // RGB-D: fast motion (blur, rolling shutter) can push the inlier ratio under the limit
-  // while the pose is still right. The current frame's depths are an independent check of
-  // that pose; if they confirm it, start a fresh map there instead of a new segment.
-  if (failed && ok && rgbd_ && state_ == OdometryState::Tracking && config_.reanchor_min_inliers > 0 &&
-      result.pnp_inliers >= config_.reanchor_min_inliers) {
-    int with_depth = 0, agreeing = 0;
+  // How many inliers have a measured depth, and the share of those whose depth agrees with the pose.
+  int with_depth = 0;
+  const auto checkDepths = [&]() {
+    int agreeing = 0;
+    with_depth = 0;
     for (int i : inliers) {
       const double measured = sensor_depth[static_cast<size_t>(i)];
       if (measured <= 0.0 || provisional[static_cast<size_t>(i)]) continue;
@@ -963,9 +963,37 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       const Eigen::Vector3d& X = map_.at(ids[static_cast<size_t>(i)]).position;
       if (depthAgrees((pose.R * X + pose.t).z(), measured)) ++agreeing;
     }
+    result.depth_agreement = with_depth > 0 ? static_cast<double>(agreeing) / with_depth : 0.0;
+  };
+
+  // RGB-D: many wrong tracks say little about a pose that enough others agree on
+  // (docs/design/10_rgbd.md). A pose from a wrong consensus would jump.
+  // When hardly any depth of the frame fits the pose, it only carries the tracking on: a keyframe
+  // would bring its depths into the map.
+  bool weak = false;
+  if (failed && ok && rgbd_ && state_ == OdometryState::Tracking && has_last_good_ &&
+      config_.reanchor_min_inliers > 0 && result.pnp_inliers >= config_.reanchor_min_inliers &&
+      ratio >= config_.rgbd_min_inlier_ratio) {
+    constexpr double kMaxSpeed = 2.0, kMaxTurnDeg = 360.0;   // hand-held, per second
+    constexpr double kPoseNoise = 0.05, kPoseNoiseDeg = 2.0;  // of a pose from few, blurred points
+    const double dt = std::max(static_cast<double>(frame.timestamp_ns - last_good_timestamp_ns_) * 1e-9, 1e-3);
+    if ((pose.centerInA() - last_good_pose_.centerInA()).norm() <= kMaxSpeed * dt + kPoseNoise &&
+        rotationAngleDeg(pose.R, last_good_pose_.R) <= kMaxTurnDeg * dt + kPoseNoiseDeg) {
+      failed = false;
+      constexpr double kMinDepthAgreement = 0.2;
+      checkDepths();
+      weak = result.depth_agreement < kMinDepthAgreement;
+    }
+  }
+
+  // RGB-D: fast motion (blur, rolling shutter) can push the inlier ratio under the limit
+  // while the pose is still right. The current frame's depths are an independent check of
+  // that pose; if they confirm it, start a fresh map there instead of a new segment.
+  if (failed && ok && rgbd_ && state_ == OdometryState::Tracking && config_.reanchor_min_inliers > 0 &&
+      result.pnp_inliers >= config_.reanchor_min_inliers) {
+    checkDepths();
     int frame_depths = 0;
     for (const auto& f : frame.features) frame_depths += (f.has_normalized && f.depth_m > 0.0f) ? 1 : 0;
-    result.depth_agreement = with_depth > 0 ? static_cast<double>(agreeing) / with_depth : 0.0;
     if (with_depth >= config_.reanchor_min_inliers &&
         result.depth_agreement >= config_.reanchor_min_depth_agreement && frame_depths >= init_min_features_) {
       // Tracks that contradict the pose are probably wrong in this frame: keep them out
@@ -1074,7 +1102,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   ++frames_since_keyframe_;
   const auto keyframe_start = std::chrono::steady_clock::now();
   rescue_keyframe_ = result.event == OdometryEvent::Reanchored;
-  if (rescue_keyframe_ || shouldInsertKeyframe(frame, pose, result.pnp_inliers)) {
+  if (rescue_keyframe_ || (!weak && shouldInsertKeyframe(frame, pose, result.pnp_inliers))) {
     insertKeyframe(frame, pose, &result);
     rescue_keyframe_ = false;
     // The new keyframe is this frame; report its (possibly already optimized) pose.

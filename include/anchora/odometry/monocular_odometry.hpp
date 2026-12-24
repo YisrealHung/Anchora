@@ -57,6 +57,12 @@ struct OdometryConfig {
   // RGB-D: features with depth needed to start (or re-anchor) a map. A structured light camera
   // indoors often has depth on less than half of the image.
   int rgbd_init_min_features = 40;
+  // RGB-D: in a fast turn half of the tracks can end up in the wrong place while the others still agree
+  // on the pose, and the depth image (not taken at the same moment) cannot confirm it. With at least
+  // reanchor_min_inliers of them, this lower inlier ratio is enough to go on with the map, as long as
+  // the pose is a plausible motion away from the last good one (docs/design/10_rgbd.md).
+  // min_inlier_ratio or more disables it.
+  double rgbd_min_inlier_ratio = 0.35;
   BaConfig ba;
   // Background work (window optimization, landmark updates) runs below normal priority, so
   // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).

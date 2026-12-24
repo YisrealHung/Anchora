@@ -22,6 +22,8 @@ max_point_distance_ratio: 50
 pnp_refine_guard: true
 # RGB-D: features with depth needed to start a map
 rgbd_init_min_features: 40
+# RGB-D: with reanchor_min_inliers and a plausible motion, this inlier ratio keeps the map (0.5: off)
+rgbd_min_inlier_ratio: 0.35
 # Sliding-window bundle adjustment (docs/design/07_sliding_window_ba.md)
 enable_ba: true
 ba_huber_px: 2.0
