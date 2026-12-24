@@ -33,7 +33,7 @@ constexpr const char* kUsage = R"(anchora_run (--camera N | --euroc DIR | --tum 
   --readout-s S           override the rolling shutter readout time from rig.yaml
   --no-motion-prior       no rotation prediction / rolling shutter correction (comparison)
 Mode:
-  --mode mono|rgbd        rgbd needs a depth section in rig.yaml and a depth stream (--tum)
+  --mode rgbd|mono        default: rgbd (needs a depth section in rig.yaml and a depth stream)
   --depth-check           mono mode: compare map depths with sensor depths at every keyframe
                           (checks the depth scale without a board; docs/design/10_rgbd.md)
 Parameters:
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
                     "max-frames",
                     "readout-s", "no-motion-prior", "mode", "depth-check", "help"});
 
-    const Mode mode = parseMode(args.get("mode", "mono"));
+    const Mode mode = parseMode(args.get("mode", "rgbd"));
     if (mode != Mode::Mono && mode != Mode::Rgbd) throw std::runtime_error("anchora_run supports --mode mono or rgbd");
     const bool depth_check = args.has("depth-check");
     if (depth_check && mode != Mode::Mono) throw std::runtime_error("--depth-check is for --mode mono");

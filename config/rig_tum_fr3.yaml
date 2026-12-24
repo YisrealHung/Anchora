@@ -1,0 +1,23 @@
+# TUM RGB-D benchmark, Freiburg 3 color camera (640x480; the images are already undistorted, so D is zero).
+# Intrinsics as published on https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats
+# (d0..d4 = k1, k2, p1, p2, k3). For validation only; the dataset is not shipped with Anchora.
+version: 1
+rig_name: tum_freiburg3
+cameras:
+  color:
+    model: pinhole_radtan
+    resolution: [640, 480]
+    K: [535.4, 539.2, 320.1, 247.6]
+    D: [0.0, 0.0, 0.0, 0.0, 0.0]
+    rolling_shutter: true
+    source: tum_rgbd_website
+# Depth images of Freiburg 3 are registered to the color camera
+# and stored as 16-bit PNG with 5000 units per meter (TUM file format page).
+# The noise model approximates Nguyen et al. 2012 for Kinect v1:
+# sigma(z) = 0.0012 + 0.0019 (z - 0.4)^2  ~  0.0012 + 0.0016 z^2 over 0.5-4 m.
+depth:
+  registered_to: color
+  scale: 0.0002
+  range: [0.5, 4.0]
+  noise: { a: 0.0012, b: 0.0016 }
+  source: tum_rgbd_website
