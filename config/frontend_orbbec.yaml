@@ -1,0 +1,5 @@
+# Front-end parameters for the Orbbec Gemini Pro indoors: --config config/frontend_orbbec.yaml
+# Keys left out keep their defaults, the values in frontend.yaml.
+# CLAHE keeps features on blurred, low-contrast frames (docs/validation/2026-12-24_map_merge_and_clahe.md).
+# Not the general default: on TUM fr1 it does not help and may be slightly worse.
+use_clahe: true

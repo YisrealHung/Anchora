@@ -1011,8 +1011,10 @@ struct ArchiveRun {
 };
 
 ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::function<double(int)>& x,
-                          const std::function<bool(int)>& blind) {
+                          const std::function<bool(int)>& blind,
+                          const std::function<uint32_t(int)>& texture = [](int) { return 51u; }) {
   TexturedWall wall(51);
+  uint32_t shown = 51;
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
   odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
@@ -1029,6 +1031,7 @@ ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::f
     pose.timestamp_ns = stamp(i);
     pose.p = Eigen::Vector3d(x(i), 0.03 * std::sin(0.04 * i), 0.0);
     pose.R = Eigen::AngleAxisd(0.1 * std::sin(0.03 * i), Eigen::Vector3d::UnitY()).toRotationMatrix();
+    if (texture(i) != shown) wall.setTexture(shown = texture(i));
     TrackedFrame f = wall.frame(pose);
     if (blind(i)) {
       f.features.clear();
@@ -1080,6 +1083,27 @@ TEST(MonocularOdometry, RgbdFindsALostMapAgainLongAfterTheLoss) {
   EXPECT_LT(kept.ate_m, 0.05);
   EXPECT_EQ(dropped.aligned, 0);
   EXPECT_GT(dropped.ate_m, 0.5);
+}
+
+TEST(MonocularOdometry, RgbdFindsALostMapAmongManyOthers) {
+  // Six more maps are lost, each of a place that looks different, before the camera comes back to the
+  // first one: taking turns alone, a map would come up too rarely to be recognized three times.
+  constexpr int kOther = 46, kReturn = 80 + 6 * kOther;
+  const auto x = [&](int i) {
+    if (i < 60) return -1.2 + 0.005 * i;
+    if (i < kReturn) return 0.5 + 0.01 * ((i - 80) % kOther);
+    return std::max(-1.1, 3.4 - 0.02 * std::max(0, i - kReturn - 40));
+  };
+  const auto blind = [&](int i) { return (i >= 60 && i < 80) || (i >= 80 && i < kReturn && (i - 80) % kOther >= 30); };
+  const auto texture = [&](int i) { return i < 80 || i >= kReturn - 16 ? 51u : 100u + static_cast<uint32_t>((i - 80) / kOther); };
+  OdometryConfig config = archiveConfig();
+  config.align_max_keyframes = 2;
+  const ArchiveRun run = runWithArchive(config, kReturn + 280, x, blind, texture);
+  std::printf("[ odometry ] found among seven lost maps: %d merged, %zu poses outside\n", run.aligned, run.outside);
+  EXPECT_EQ(run.lost, 7);
+  EXPECT_EQ(run.last_segment, 7);
+  EXPECT_EQ(run.aligned, 1);
+  EXPECT_LT(run.outside, 6u * 30u + 1u);  // the other maps only
 }
 
 TEST(MonocularOdometry, RgbdMergesANewerMapIntoTheOlderFrame) {

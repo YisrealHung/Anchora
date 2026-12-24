@@ -160,8 +160,8 @@ struct OdometryConfig {
   int align_every = 1;
   int align_max_keyframes = 60;
   // RGB-D: maps that were lost are kept (at most this many) and searched again for as long as the
-  // run goes on, every loop_every keyframes after the first align_max_keyframes; a map that is
-  // recognized is merged with the current one. 0: only the previous map, dropped after
+  // run goes on: one of them every loop_every keyframes after the first align_max_keyframes, and at
+  // every keyframe once it was recognized, until it is merged with the current one. 0: only the previous map, dropped after
   // align_max_keyframes (docs/design/16_rgbd_map_archive.md).
   int max_archived_maps = 8;
   // A landmark found in fewer than this share of the keyframes that should see it, in its first
@@ -541,6 +541,7 @@ class MonocularOdometry {
   // Joins an archived map with the current one, in the frame of the older of the two.
   void mergeArchivedMap(const Alignment& alignment, OdometryResult* result);
   std::vector<ArchivedMap> archive_;
+  int64_t archive_turn_ = 0;  // whose turn it is to be compared
   std::vector<KeyframeRange> map_ranges_{{0, std::numeric_limits<int64_t>::max()}};  // the current map's keyframes
   // --- RGB-D SE(3) loop closure (worker-owned detection, main-thread pose graph correction).
   struct LoopCandidate {

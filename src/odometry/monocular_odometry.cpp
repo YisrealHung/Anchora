@@ -1479,25 +1479,44 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   };
   if (archiveEnabled()) {
     ++align_keyframes_;
-    const int every = align_keyframes_ <= config_.align_max_keyframes ? std::max(config_.align_every, 1)
-                                                                     : std::max(config_.loop_every, 1);
-    // The maps take turns once the first keyframes have tried them all.
-    if (!archive_.empty() && job.keyframe % every == (every > 1 ? 1 : 0)) {
-      const bool all = align_keyframes_ <= config_.align_max_keyframes;
-      const size_t first = all ? 0 : static_cast<size_t>(job.keyframe / every) % archive_.size();
-      const size_t last = all ? archive_.size() : first + 1;
-      for (size_t m = first; m < last && !out.alignment.found; ++m) {
-        ArchivedMap& map = archive_[m];
-        // Only recent localizations: the current map drifts, older ones no longer agree.
-        constexpr int64_t kRecentKeyframes = 30;
-        map.localized.erase(std::remove_if(map.localized.begin(), map.localized.end(),
-                                           [&](const LocalizedKeyframe& e) {
-                                             return job.keyframe - e.keyframe > kRecentKeyframes;
-                                           }),
-                            map.localized.end());
-        out.alignment = alignWithPrevious(job, orb, map.landmarks, &map.descriptors, &map.ids, &map.localized);
-        out.alignment.map = static_cast<int>(m);
+    // Only recent localizations: the current map drifts, older ones no longer agree.
+    constexpr int64_t kRecentKeyframes = 30;
+    // A map that was just recognized is compared at every keyframe until it is merged or not
+    // recognized for this long: several localizations have to agree, and taking turns with many
+    // maps they would come too far apart (or after the camera has left the place).
+    constexpr int64_t kFollowKeyframes = 10;
+    std::vector<size_t> compare;
+    size_t followed = archive_.size();
+    for (size_t m = 0; m < archive_.size(); ++m) {
+      auto& localized = archive_[m].localized;
+      localized.erase(std::remove_if(localized.begin(), localized.end(),
+                                     [&](const LocalizedKeyframe& e) {
+                                       return job.keyframe - e.keyframe > kRecentKeyframes;
+                                     }),
+                      localized.end());
+      if (localized.empty() || job.keyframe - localized.back().keyframe > kFollowKeyframes) continue;
+      if (followed == archive_.size() || localized.back().keyframe > archive_[followed].localized.back().keyframe) {
+        followed = m;
       }
+    }
+    if (align_keyframes_ <= config_.align_max_keyframes) {  // the first keyframes try them all
+      if (job.keyframe % std::max(config_.align_every, 1) == 0) {
+        for (size_t m = 0; m < archive_.size(); ++m) compare.push_back(m);
+      }
+    } else if (!archive_.empty()) {
+      // Then they take turns, also while one is followed: it may be the wrong one.
+      const int every = std::max(config_.loop_every, 1);
+      if (job.keyframe % every == (every > 1 ? 1 : 0)) {
+        compare.push_back(static_cast<size_t>(archive_turn_++ % static_cast<int64_t>(archive_.size())));
+      } else if (followed < archive_.size()) {
+        compare.push_back(followed);
+      }
+    }
+    for (size_t m : compare) {
+      ArchivedMap& map = archive_[m];
+      out.alignment = alignWithPrevious(job, orb, map.landmarks, &map.descriptors, &map.ids, &map.localized);
+      out.alignment.map = static_cast<int>(m);
+      if (out.alignment.found) break;
     }
     if (!out.alignment.found) lookForLoop();
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

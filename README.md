@@ -230,6 +230,9 @@ anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth
 # RGB-D（公尺尺度；預設啟用 ORB 地標地圖與重新定位）
 anchora_run --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --mode rgbd --headless --trajectory traj.txt
 anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth.txt --se3 --merge-segments
+
+# Orbbec Gemini Pro：加上專用的前端參數（CLAHE）
+anchora_run --orbbec --rig rig.yaml --config config/frontend_orbbec.yaml
 ```
 
 常用的輸出選項：
