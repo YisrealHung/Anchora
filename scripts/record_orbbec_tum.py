@@ -206,12 +206,11 @@ def write_rig_yaml(path: Path, param: OBCameraParam, w: int, h: int, depth_scale
     width = int(ci.width) if ci.width > 0 else w
     height = int(ci.height) if ci.height > 0 else h
     text = f"""version: 1
-name: orbbec_gemini_pro
+rig_name: orbbec_gemini_pro
 cameras:
   color:
     model: pinhole_radtan
-    width: {width}
-    height: {height}
+    resolution: [{width}, {height}]
     K: [{ci.fx:.6f}, {ci.fy:.6f}, {ci.cx:.6f}, {ci.cy:.6f}]
     D: [{cd.k1:.6f}, {cd.k2:.6f}, {cd.p1:.6f}, {cd.p2:.6f}, {cd.k3:.6f}]
     rolling_shutter: true
@@ -220,11 +219,8 @@ cameras:
 depth:
   registered_to: color
   scale: {depth_scale_m:.6f}
-  min_range: 0.15
-  max_range: 6.0
-  noise:
-    a: 0.0015
-    b: 0.0020
+  range: [0.15, 6.0]
+  noise: {{ a: 0.0015, b: 0.0020 }}
   source: OrbbecSDK factory depth scale
 """
     path.write_text(text, encoding="utf-8")
