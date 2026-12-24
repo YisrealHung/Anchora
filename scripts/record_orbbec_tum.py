@@ -382,6 +382,10 @@ def main():
                     rig_written = True
                 writer.push(ts_ns, bgr, depth)
                 recorded += 1
+                if args.headless and recorded % 30 == 0:
+                    elapsed = time.monotonic() - t_rec_start
+                    print(f"REC {recorded} frames ({elapsed:.1f}s), written={writer.written}, "
+                          f"queue={writer.q.qsize()}, dropped={writer.dropped}", flush=True)
                 if args.max_frames > 0 and recorded >= args.max_frames:
                     break
 
@@ -412,6 +416,8 @@ def main():
                     else:
                         print("Recording stopped.")
                         break
+    except KeyboardInterrupt:
+        print("\nStopping recording (Ctrl+C)...")
     finally:
         if writer is not None:
             writer.close()
