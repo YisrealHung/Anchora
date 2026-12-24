@@ -227,7 +227,7 @@ depth:
 
 
 class AsyncTumWriter:
-    def __init__(self, out_dir: Path):
+    def __init__(self, out_dir: Path, num_workers: int = 3):
         self.out_dir = out_dir
         self.rgb_dir = out_dir / "rgb"
         self.depth_dir = out_dir / "depth"
@@ -237,35 +237,43 @@ class AsyncTumWriter:
         self.depth_txt = (out_dir / "depth.txt").open("w", encoding="utf-8", newline="\n")
         self.rgb_txt.write("# color images\n# timestamp filename\n")
         self.depth_txt.write("# depth maps\n# timestamp filename\n")
-        self.q: queue.Queue = queue.Queue(maxsize=120)
+        self.q: queue.Queue = queue.Queue(maxsize=240)
+        self._lock = threading.Lock()
         self.written = 0
         self.dropped = 0
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        self._threads = []
+        for _ in range(max(num_workers, 1)):
+            t = threading.Thread(target=self._run, daemon=True)
+            t.start()
+            self._threads.append(t)
 
     def push(self, ts_ns: int, bgr: np.ndarray, depth: np.ndarray):
+        stamp = f"{ts_ns // 1_000_000_000}.{ts_ns % 1_000_000_000:09d}"
         try:
-            self.q.put_nowait((ts_ns, bgr, depth))
+            self.q.put_nowait((stamp, bgr, depth))
         except queue.Full:
             self.dropped += 1
+            return
+        # Write index lines in strict arrival order.
+        self.rgb_txt.write(f"{stamp} rgb/{stamp}.jpg\n")
+        self.depth_txt.write(f"{stamp} depth/{stamp}.png\n")
 
     def _run(self):
         while True:
             item = self.q.get()
             if item is None:
                 break
-            ts_ns, bgr, depth = item
-            stamp = f"{ts_ns // 1_000_000_000}.{ts_ns % 1_000_000_000:09d}"
-            name = f"{stamp}.png"
-            cv2.imwrite(str(self.rgb_dir / name), bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            cv2.imwrite(str(self.depth_dir / name), depth, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            self.rgb_txt.write(f"{stamp} rgb/{name}\n")
-            self.depth_txt.write(f"{stamp} depth/{name}\n")
-            self.written += 1
+            stamp, bgr, depth = item
+            cv2.imwrite(str(self.rgb_dir / f"{stamp}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            cv2.imwrite(str(self.depth_dir / f"{stamp}.png"), depth, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            with self._lock:
+                self.written += 1
 
     def close(self):
-        self.q.put(None)
-        self.thread.join()
+        for _ in self._threads:
+            self.q.put(None)
+        for t in self._threads:
+            t.join()
         self.rgb_txt.close()
         self.depth_txt.close()
 
@@ -375,7 +383,8 @@ def main():
             lib.ob_delete_frame(df, byref(err))
             lib.ob_delete_frame(fs, byref(err))
 
-            ts_ns = int(ts_us) * 1000 if ts_us > 0 else time.monotonic_ns()
+            # Use host monotonic clock (some OpenNI/UVC cameras report raw 15 MHz ticks in timeStampUs).
+            ts_ns = time.monotonic_ns()
             if writer is not None:
                 if not rig_written and has_param:
                     write_rig_yaml(out_dir / "rig_orbbec.yaml", cam_param, cw, ch, depth_scale_m)
