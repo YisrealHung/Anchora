@@ -175,6 +175,23 @@ TEST(CpuKltTracker, DoesNotAliasTheCallersBuffer) {
   EXPECT_GT(t1.stats.median_flow_px, 1.5);
 }
 
+TEST(CpuKltTracker, ClaheIsForTrackingAndLeavesTheDescriptorImageAlone) {
+  cv::Mat image;
+  texture(640, 480, 9).convertTo(image, CV_8U, 0.2, 100.0);  // low contrast: CLAHE changes it
+  const auto pixels = [](const TrackedFrame& t) {
+    std::vector<cv::Point2f> p;
+    for (const auto& f : t.features) p.push_back(f.pixel);
+    return p;
+  };
+  FrontendConfig config;
+  const TrackedFrame plain = CpuKltTracker(config, pinhole()).track({0, image});
+  config.use_clahe = true;
+  const TrackedFrame enhanced = CpuKltTracker(config, pinhole()).track({0, image});
+  EXPECT_NE(pixels(plain), pixels(enhanced));  // detection does use CLAHE
+  EXPECT_EQ(cv::norm(plain.gray, image, cv::NORM_INF), 0.0);
+  EXPECT_EQ(cv::norm(enhanced.gray, image, cv::NORM_INF), 0.0);
+}
+
 // Fraction of the first frame's features that are tracked to where a pure rotation by
 // `angle` about y puts them (within 1 px), optionally with the matching motion prior.
 double trackedUnderRotation(double angle, bool with_prior) {

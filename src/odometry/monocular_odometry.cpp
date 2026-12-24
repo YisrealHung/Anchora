@@ -4,6 +4,7 @@
 #include "anchora/calibration/importers.hpp"
 #include "anchora/common/thread_priority.hpp"
 #include "anchora/geometry/rotation.hpp"
+#include "anchora/odometry/loop_evidence.hpp"
 
 #include <Eigen/Geometry>
 #include <opencv2/calib3d.hpp>
@@ -36,6 +37,9 @@ double median(std::vector<double> v) {
   std::nth_element(v.begin(), mid, v.end());
   return *mid;
 }
+
+// Two loop detections at most this many keyframes apart have to agree.
+constexpr int64_t kLoopFollowKeyframes = 15;
 
 // SQPnP RANSAC on normalized coordinates. A degenerate minimal sample can trip an assertion
 // inside OpenCV's SQPnP (seen on TUM fr1_rpy); that counts as no pose rather than an abort.
@@ -1470,10 +1474,14 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   }
 
   // Loop closure within the current map, on the keyframes that do not look for another map.
+  // After a first candidate every keyframe is checked: a second one has to agree with it, and near
+  // the inlier threshold most checks find nothing.
   const auto lookForLoop = [&]() {
+    const bool follow = !loop_candidates_.empty() &&
+                        job.keyframe - loop_candidates_.back().keyframe <= kLoopFollowKeyframes;
     if (rgbd_ && config_.loop_closure && job.keyframe >= loop_cooldown_until_ &&
         job.keyframe - map_ranges_.front().first >= config_.loop_min_gap &&
-        job.keyframe % std::max(config_.loop_every, 1) == 0) {
+        (follow || job.keyframe % std::max(config_.loop_every, 1) == 0)) {
       out.loop = detectLoop(job, orb);
     }
   };
@@ -1969,6 +1977,20 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
     matched_kp.push_back(kp_idx);
     matched_kf.push_back(lm.created_keyframe);
   }
+  // What the current pose explains (the places just passed) is no evidence of drift.
+  constexpr double kExplainedPx = 10.0;
+  const std::vector<size_t> evidence =
+      unexplainedMatches(object, image, job.cam_from_world, kExplainedPx / focal_px_);
+  for (size_t i = 0; i < evidence.size(); ++i) {
+    object[i] = object[evidence[i]];
+    image[i] = image[evidence[i]];
+    matched_kp[i] = matched_kp[evidence[i]];
+    matched_kf[i] = matched_kf[evidence[i]];
+  }
+  object.resize(evidence.size());
+  image.resize(evidence.size());
+  matched_kp.resize(evidence.size());
+  matched_kf.resize(evidence.size());
   if (static_cast<int>(object.size()) < config_.loop_min_inliers) return detected;
 
   cv::Mat rvec, tvec;
@@ -2018,6 +2040,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   const Eigen::Matrix3d R_corr = cam_from_old.R.transpose() * job.cam_from_world.R;
   const Eigen::Vector3d t_corr = cam_from_old.centerInA() - R_corr * job.cam_from_world.centerInA();
   const double shift_m = (cam_from_old.centerInA() - job.cam_from_world.centerInA()).norm();
+  if (shift_m < config_.loop_min_shift_m) return detected;
 
   LoopCandidate cand;
   cand.keyframe = job.keyframe;
@@ -2037,7 +2060,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   bool verified = false;
   for (size_t i = 0; i + 1 < loop_candidates_.size(); ++i) {
     const LoopCandidate& prev = loop_candidates_[i];
-    if (job.keyframe - prev.keyframe > 15) continue;
+    if (job.keyframe - prev.keyframe > kLoopFollowKeyframes) continue;
     const Eigen::Vector3d pred_center = prev.R_corr * cam_center + prev.t_corr;
     if (rotationAngleDeg(prev.R_corr, cand.R_corr) <= kLoopRotTolDeg &&
         (pred_center - cam_from_old.centerInA()).norm() <= kLoopTransTolM) {
@@ -2045,7 +2068,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
       break;
     }
   }
-  if (!verified || shift_m < config_.loop_min_shift_m) return detected;
+  if (!verified) return detected;
 
   detected.found = true;
   detected.current_keyframe = job.keyframe;

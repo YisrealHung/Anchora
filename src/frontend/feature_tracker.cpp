@@ -56,7 +56,6 @@ cv::Mat CpuKltTracker::toGray(const cv::Mat& image) const {
     // Never alias the caller's buffer: capture devices reuse it for the next frame.
     gray = gray.clone();
   }
-  if (clahe_) clahe_->apply(gray, gray);
   return gray;
 }
 
@@ -87,7 +86,12 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   out.timestamp_ns = frame.timestamp_ns;
   TrackerStats& stats = out.stats;
 
-  const cv::Mat gray = toGray(frame.image);
+  const cv::Mat original = toGray(frame.image);
+  cv::Mat gray = original;  // what the features are tracked in
+  if (clahe_) {
+    gray = cv::Mat();  // a buffer of its own: descriptors need the original
+    clahe_->apply(original, gray);
+  }
   const cv::Size window(config_.klt_window, config_.klt_window);
   std::vector<cv::Mat> pyramid;
   cv::buildOpticalFlowPyramid(gray, pyramid, window, config_.klt_levels, true, cv::BORDER_REFLECT_101,
@@ -232,7 +236,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   stats.ms_detect = millisecondsSince(detect_start);
 
   out.features = kept;
-  out.gray = gray;
+  out.gray = original;
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);
   previous_timestamp_ns_ = frame.timestamp_ns;

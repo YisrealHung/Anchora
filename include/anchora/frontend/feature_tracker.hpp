@@ -52,8 +52,8 @@ struct TrackedFrame {
   // Where rejected tracks ended up in this frame, for visualization.
   std::vector<cv::Point2f> rejected;
   TrackerStats stats;
-  // The 8-bit image the features were tracked in (shares the tracker's buffer, read-only),
-  // for descriptors at keyframes.
+  // The 8-bit image for descriptors at keyframes, without CLAHE: it amplifies noise, which makes
+  // descriptors differ between visits. Read-only; shares the tracker's buffer when CLAHE is off.
   cv::Mat gray;
   // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
   // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.

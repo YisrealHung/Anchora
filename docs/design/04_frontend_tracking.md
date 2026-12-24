@@ -90,7 +90,7 @@ class IFeatureTracker {
 | ransac_max_iterations | 250 | 對極 RANSAC 迭代上限 |
 | redetect_ratio | 0.85 | 追蹤點少於此比例才補偵測 |
 | redetect_max_interval | 5 | 最多隔幾幀一定補偵測一次（1 = 每幀） |
-| use_clahe | false | 亮度正規化 |
+| use_clahe | false | 局部對比增強，只用於追蹤與偵測；ORB 描述子用原始影像 |
 
 ## 已知限制（之後階段處理）
 
