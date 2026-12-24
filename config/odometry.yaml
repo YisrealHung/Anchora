@@ -16,6 +16,12 @@ kf_min_baseline_ratio: 0.05
 max_keyframes: 10
 max_reprojection_px: 2.0
 min_triangulation_parallax_deg: 1.0
+# RGB-D: drop points the optimization moved beyond this many times the map's median distance; 0 disables
+max_point_distance_ratio: 50
+# solve PnP again from the last good pose when the refinement loses RANSAC's inliers
+pnp_refine_guard: true
+# RGB-D: features with depth needed to start a map
+rgbd_init_min_features: 40
 # Sliding-window bundle adjustment (docs/design/07_sliding_window_ba.md)
 enable_ba: true
 ba_huber_px: 2.0
@@ -82,6 +88,8 @@ align_pnp_threshold_px: 3.0
 align_min_baseline_ratio: 0.03
 align_every: 1
 align_max_keyframes: 60
+# RGB-D: lost maps kept and searched for the whole run (docs/design/16_rgbd_map_archive.md); 0: the previous one only
+max_archived_maps: 8
 # a landmark found in fewer than this share of the keyframes that should see it, in its first keyframes, is dropped
 # (monocular defaults, when this key is absent: orb_features 1000, reuse_new_landmarks 600, this 0.1)
 reuse_cull_found_ratio: 0.25
@@ -90,4 +98,4 @@ loop_closure: true
 loop_every: 3
 loop_min_gap: 40
 loop_min_inliers: 25
-loop_min_shift_m: 0.03
+loop_min_shift_m: 0.10

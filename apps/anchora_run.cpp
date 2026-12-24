@@ -444,6 +444,12 @@ int main(int argc, char** argv) {
                 << " landmark observations anchoring the window\n";
     }
     if (trajectory) std::cout << "trajectory written to " << args.get("trajectory") << "\n";
+    if (mode == Mode::Rgbd && !relative_poses.empty()) {
+      odometry.finishOptimization();
+      const auto in_map = std::count_if(relative_poses.begin(), relative_poses.end(),
+                                        [&](const RelativePose& p) { return odometry.inCurrentMap(p.keyframe); });
+      std::cout << "frames in the final map " << in_map << " (" << 100.0 * static_cast<double>(in_map) / frames << "%)\n";
+    }
     if (args.has("refined-trajectory")) {
       std::ofstream refined(args.get("refined-trajectory"), std::ios::binary);
       if (!refined) throw std::runtime_error("cannot write " + args.get("refined-trajectory"));
@@ -456,6 +462,7 @@ int main(int argc, char** argv) {
         if (!odometry.refinedPose(r.keyframe, r.cam_from_keyframe, &cam_from_world)) continue;
         if (r.segment != segment) {
           refined << "# segment " << r.segment << "\n";
+          if (mode == Mode::Rgbd) refined << "# final map " << odometry.inCurrentMap(r.keyframe) << "\n";
           segment = r.segment;
         }
         writeTumPose(refined, worldFromCam(r.timestamp_ns, cam_from_world));

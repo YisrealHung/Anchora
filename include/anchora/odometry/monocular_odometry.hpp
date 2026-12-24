@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -45,6 +46,17 @@ struct OdometryConfig {
   int max_keyframes = 10;
   double max_reprojection_px = 2.0;
   double min_triangulation_parallax_deg = 1.0;
+  // RGB-D: a point the window optimization moved further away than this many times the median
+  // distance of the map (or behind the camera) is dropped. A point without sensor depth can
+  // drift towards infinity, and one such point breaks the conditioning of PnP for all the
+  // others (docs/design/16_rgbd_map_archive.md). 0 disables it.
+  double max_point_distance_ratio = 50.0;
+  // When the refined PnP pose explains fewer points than RANSAC's consensus, solve again from
+  // the last good pose.
+  bool pnp_refine_guard = true;
+  // RGB-D: features with depth needed to start (or re-anchor) a map. A structured light camera
+  // indoors often has depth on less than half of the image.
+  int rgbd_init_min_features = 40;
   BaConfig ba;
   // Background work (window optimization, landmark updates) runs below normal priority, so
   // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).
@@ -147,6 +159,11 @@ struct OdometryConfig {
   // Attempts every align_every keyframes, for the first align_max_keyframes keyframes of a segment.
   int align_every = 1;
   int align_max_keyframes = 60;
+  // RGB-D: maps that were lost are kept (at most this many) and searched again for as long as the
+  // run goes on, every loop_every keyframes after the first align_max_keyframes; a map that is
+  // recognized is merged with the current one. 0: only the previous map, dropped after
+  // align_max_keyframes (docs/design/16_rgbd_map_archive.md).
+  int max_archived_maps = 8;
   // A landmark found in fewer than this share of the keyframes that should see it, in its first
   // keyframes, is dropped as not repeatable (0 keeps them all).
   double reuse_cull_found_ratio = 0.25;
@@ -163,7 +180,9 @@ struct OdometryConfig {
   int loop_every = 3;
   int loop_min_gap = 40;
   int loop_min_inliers = 25;
-  double loop_min_shift_m = 0.03;
+  // Smaller corrections are not applied: detections only have to agree within 10 cm, so below that
+  // a closure moves the map by its own noise (docs/validation/2026-12-24_rgbd_map_archive.md).
+  double loop_min_shift_m = 0.10;
 };
 
 // The defaults for monocular odometry: more ORB landmarks, and fewer of them dropped for being
@@ -315,6 +334,9 @@ class MonocularOdometry {
   void finishOptimization();
   bool keyframePose(int64_t index, Pose* cam_from_world) const;
   bool refinedPose(int64_t reference_keyframe, const Pose& cam_from_reference, Pose* cam_from_world) const;
+  // Does the keyframe belong to the current map (including the maps merged with it)? Poses of
+  // keyframes in other maps are in frames of their own.
+  bool inCurrentMap(int64_t keyframe) const;
 
  private:
   // A window optimization job: copies of the window, run on the worker thread.
@@ -386,6 +408,8 @@ class MonocularOdometry {
   // Merges a finished optimization; returns true if one was merged.
   bool pollBa(BaStats* stats, bool wait);
   void mergeBa(BaJobResult result);
+  // Drops the points an optimization moved out of any plausible range (max_point_distance_ratio).
+  void dropDivergedPoints(const BaJobResult& result);
   bool shouldInsertKeyframe(const TrackedFrame& frame, const Pose& pose, int tracked) const;
   bool mapRunningLow(int tracked, size_t features) const;
   void insertKeyframe(const TrackedFrame& frame, const Pose& pose, OdometryResult* result);
@@ -435,6 +459,10 @@ class MonocularOdometry {
     Eigen::Vector3d t = Eigen::Vector3d::Zero();
     int matches = 0, inliers = 0;
     std::vector<int64_t> new_ids;  // the new landmarks that agree: the old ones replace them
+    int map = -1;  // index in archive_ of the map found; -1: previous_landmarks_
+    // The match behind it: the current keyframe among the landmarks of an old one.
+    int64_t target_keyframe = -1, current_keyframe = -1;
+    Pose cam_from_old;
   };
   struct LoopDetection {
     bool found = false;
@@ -472,16 +500,20 @@ class MonocularOdometry {
   // --- Segment alignment (docs/design/15_segment_alignment.md). Worker-owned like inactive_.
   // Localizes this keyframe among previous_landmarks_ and, with the keyframes localized before,
   // solves for the new segment's frame in the old map; `found` is false until it is well supported.
-  Alignment alignWithPrevious(const LandmarkJob& job, const KeyframeOrb& orb);
+  struct LocalizedKeyframe {
+    Pose cam_from_old;
+    Pose cam_from_new;
+    int64_t keyframe = 0;
+  };
+  Alignment alignWithPrevious(const LandmarkJob& job, const KeyframeOrb& orb,
+                              const std::unordered_map<int64_t, InactivePoint>& old_landmarks,
+                              cv::Mat* old_descriptors, std::vector<int64_t>* old_ids,
+                              std::vector<LocalizedKeyframe>* localized);
   // From the tracks that go on through a loss; false if too few of the lost map's points are in the new map.
   bool alignByTracks(Alignment* alignment, int* pairs) const;
   // Moves the new map (its keyframes and points) by a similarity transform: X_old = s R X_new + t.
   void moveNewMap(const Alignment& alignment);
   std::unordered_map<int64_t, Eigen::Vector3d> lost_points_;  // triangulated points of the map that was lost
-  struct LocalizedKeyframe {
-    Pose cam_from_old;
-    Pose cam_from_new;
-  };
   std::vector<LocalizedKeyframe> localized_;
   cv::Mat previous_descriptors_;  // one row per previous landmark, in previous_ids_ order
   std::vector<int64_t> previous_ids_;
@@ -489,6 +521,27 @@ class MonocularOdometry {
   // old landmarks back to the search. Main thread, no job running.
   void applyAlignment(const Alignment& alignment, OdometryResult* result);
   std::unordered_map<int64_t, InactivePoint> previous_landmarks_;
+  // --- Map archive (RGB-D, docs/design/16_rgbd_map_archive.md). Worker-owned like inactive_.
+  struct KeyframeRange {
+    int64_t first = 0, last = 0;  // inclusive
+  };
+  // A map that was lost and has not been recognized since, in its own frame.
+  struct ArchivedMap {
+    std::unordered_map<int64_t, InactivePoint> landmarks;
+    std::vector<KeyframeRange> ranges;  // its keyframes, oldest first
+    cv::Mat descriptors;                // one row per landmark, in `ids` order
+    std::vector<int64_t> ids;
+    std::vector<LocalizedKeyframe> localized;
+  };
+  bool archiveEnabled() const {
+    return rgbd_ && reuseEnabled() && config_.align_segments && config_.max_archived_maps > 0;
+  }
+  // Moves the landmarks of the map that was lost into the archive. No job running.
+  void archiveMap();
+  // Joins an archived map with the current one, in the frame of the older of the two.
+  void mergeArchivedMap(const Alignment& alignment, OdometryResult* result);
+  std::vector<ArchivedMap> archive_;
+  std::vector<KeyframeRange> map_ranges_{{0, std::numeric_limits<int64_t>::max()}};  // the current map's keyframes
   // --- RGB-D SE(3) loop closure (worker-owned detection, main-thread pose graph correction).
   struct LoopCandidate {
     int64_t keyframe = -1;

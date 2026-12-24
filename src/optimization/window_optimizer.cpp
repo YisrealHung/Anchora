@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <memory>
 
@@ -90,7 +91,42 @@ struct PositionPrior {
   Eigen::Matrix3d sqrt_information_;
 };
 
-// Linear prior r = J (x - x0) + r0 over a list of 6-dimensional pose blocks.
+// The pose x relative to x0 in the tangent space at x0: [log(R R0^T), t - t0]. Unlike the
+// difference of the rotation vectors it does not jump where a rotation reaches half a turn.
+Vector6d poseDifference(const Vector6d& x, const Vector6d& x0) {
+  Eigen::Matrix3d R, R0;
+  ceres::AngleAxisToRotationMatrix(x.data(), R.data());
+  ceres::AngleAxisToRotationMatrix(x0.data(), R0.data());
+  const Eigen::Matrix3d relative = R * R0.transpose();
+  Vector6d d;
+  ceres::RotationMatrixToAngleAxis(relative.data(), d.data());
+  d.tail<3>() = x.tail<3>() - x0.tail<3>();
+  return d;
+}
+
+Eigen::Matrix3d skew(const Eigen::Vector3d& w) {
+  Eigen::Matrix3d S;
+  S << 0.0, -w.z(), w.y(), w.z(), 0.0, -w.x(), -w.y(), w.x(), 0.0;
+  return S;
+}
+
+// Left Jacobian of SO(3): exp(w + dw) = exp(Jl(w) dw) exp(w). Invertible below a full turn.
+Eigen::Matrix3d leftJacobian(const Eigen::Vector3d& w) {
+  const double a = w.norm();
+  const Eigen::Matrix3d S = skew(w);
+  if (a < 1e-5) return Eigen::Matrix3d::Identity() + 0.5 * S;
+  return Eigen::Matrix3d::Identity() + (1.0 - std::cos(a)) / (a * a) * S + (a - std::sin(a)) / (a * a * a) * S * S;
+}
+
+Eigen::Matrix3d leftJacobianInverse(const Eigen::Vector3d& w) {
+  const double a = w.norm();
+  const Eigen::Matrix3d S = skew(w);
+  if (a < 1e-5) return Eigen::Matrix3d::Identity() - 0.5 * S;
+  const double half = 0.5 * a;
+  return Eigen::Matrix3d::Identity() - 0.5 * S + (1.0 - half * std::cos(half) / std::sin(half)) / (a * a) * S * S;
+}
+
+// Prior r = J d + r0 over a list of pose blocks, d = poseDifference(x, x0) per block.
 class PriorCost : public ceres::CostFunction {
  public:
   explicit PriorCost(const MarginalizationPrior& prior) : prior_(prior) {
@@ -103,14 +139,18 @@ class PriorCost : public ceres::CostFunction {
     Eigen::VectorXd dx(prior_.x0.size());
     for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
       const auto k = static_cast<Eigen::Index>(6 * i);
-      dx.segment<6>(k) = Eigen::Map<const Vector6d>(parameters[i]) - prior_.x0.segment<6>(k);
+      dx.segment<6>(k) = poseDifference(Eigen::Map<const Vector6d>(parameters[i]), prior_.x0.segment<6>(k));
     }
     Eigen::Map<Eigen::VectorXd>(residuals, rows) = prior_.J * dx + prior_.r0;
     if (jacobians) {
       for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
         if (!jacobians[i]) continue;
-        Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 6, Eigen::RowMajor>>(jacobians[i], rows, 6) =
-            prior_.J.middleCols(static_cast<Eigen::Index>(6 * i), 6);
+        const auto k = static_cast<Eigen::Index>(6 * i);
+        Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 6, Eigen::RowMajor>> J(jacobians[i], rows, 6);
+        J = prior_.J.middleCols(k, 6);
+        // The solver's variable is the rotation vector itself: d(difference) / d(omega).
+        const Eigen::Vector3d omega = Eigen::Map<const Eigen::Vector3d>(parameters[i]);
+        J.leftCols<3>() = prior_.J.middleCols(k, 3) * leftJacobianInverse(dx.segment<3>(k)) * leftJacobian(omega);
       }
     }
     return true;
@@ -332,24 +372,31 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
   std::unordered_map<int64_t, Vector6d> poses;
   for (const auto& kf : keyframes) poses[kf.index] = poseToVector(kf.cam_from_world);
 
+  // The system is in the tangent space of the current poses (see poseDifference), which
+  // become the new prior's x0. Jacobians with respect to the rotation vector are converted.
+  std::unordered_map<int64_t, Eigen::Matrix3d> omega_from_tangent;
+  for (const auto& [index, pose] : poses) omega_from_tangent[index] = leftJacobianInverse(pose.head<3>());
+
   // The current prior, evaluated at the current estimate.
   if (!prior_.empty()) {
     Eigen::VectorXd dx(prior_.x0.size());
+    Eigen::MatrixXd J_prior = prior_.J;
     for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
-      dx.segment<6>(static_cast<Eigen::Index>(6 * i)) =
-          poses.at(prior_.keyframes[i]) - prior_.x0.segment<6>(static_cast<Eigen::Index>(6 * i));
+      const auto k = static_cast<Eigen::Index>(6 * i);
+      dx.segment<6>(k) = poseDifference(poses.at(prior_.keyframes[i]), prior_.x0.segment<6>(k));
+      J_prior.middleCols(k, 3) = prior_.J.middleCols(k, 3) * leftJacobianInverse(dx.segment<3>(k));
     }
     const Eigen::VectorXd r = prior_.J * dx + prior_.r0;
     for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
       const auto si = slot.find(prior_.keyframes[i]);
       if (si == slot.end()) continue;
-      const auto Ji = prior_.J.middleCols(static_cast<Eigen::Index>(6 * i), 6);
+      const auto Ji = J_prior.middleCols(static_cast<Eigen::Index>(6 * i), 6);
       b.segment<6>(si->second) += Ji.transpose() * r;
       for (size_t j = 0; j < prior_.keyframes.size(); ++j) {
         const auto sj = slot.find(prior_.keyframes[j]);
         if (sj == slot.end()) continue;
         H.block<6, 6>(si->second, sj->second) +=
-            Ji.transpose() * prior_.J.middleCols(static_cast<Eigen::Index>(6 * j), 6);
+            Ji.transpose() * J_prior.middleCols(static_cast<Eigen::Index>(6 * j), 6);
       }
     }
   }
@@ -373,6 +420,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
       Eigen::Matrix<double, 2, 3, Eigen::RowMajor> J_l;
       double* jacobians[] = {J_p.data(), J_l.data()};
       if (!cost->Evaluate(parameters, r.data(), jacobians)) continue;
+      J_p.leftCols<3>() = (J_p.leftCols<3>() * omega_from_tangent.at(kf.index)).eval();
       // Huber as iteratively reweighted least squares: w = rho'(s).
       const double s = r.squaredNorm();
       const double w = s > delta2 ? std::sqrt(delta2 / s) : 1.0;
@@ -397,6 +445,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
       Eigen::Matrix<double, 1, 3> J_l;
       double* jacobians[] = {J_p.data(), J_l.data()};
       if (!cost->Evaluate(parameters, &r, jacobians)) continue;
+      J_p.leftCols<3>() = (J_p.leftCols<3>() * omega_from_tangent.at(kf.index)).eval();
       const double w = r * r > delta2 ? std::sqrt(delta2 / (r * r)) : 1.0;
       H_ll += w * J_l.transpose() * J_l;
       b_l += w * J_l.transpose() * r;

@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <random>
+#include <utility>
+#include <vector>
 
 namespace anchora {
 namespace {
@@ -120,6 +122,43 @@ TEST(WindowOptimizer, MarginalizationPreservesTheOptimum) {
   optimizer.optimize(w.keyframes, w.map, fixed);
   for (size_t i = 0; i < w.keyframes.size(); ++i) {
     EXPECT_LT(poseDistance(w.keyframes[i].cam_from_world, optimum[i + 1]), 1e-5) << "keyframe " << i + 1;
+  }
+}
+
+TEST(WindowOptimizer, MarginalizationPreservesTheOptimumThroughAHalfTurn) {
+  // The rotation vector jumps from +pi to -pi where the camera has turned by half a turn from
+  // the first view (walking back along a corridor): the prior must not see that as motion.
+  // The world is turned so that keyframe `at` is half a turn (or 1.5 rad, the control) from it:
+  // the perturbation then takes that keyframe across the jump.
+  for (const auto& [turn, at] : std::vector<std::pair<double, size_t>>{{1.5, 2}, {M_PI, 1}, {M_PI, 2}, {M_PI, 3}}) {
+    Window w = makeWindow(0.5, 3);
+    const Eigen::Matrix3d world =
+        Eigen::AngleAxisd(turn, Eigen::Vector3d(0.02, 1.0, -0.03).normalized()).toRotationMatrix() * w.truth[at].R;
+    for (auto& kf : w.keyframes) kf.cam_from_world.R = kf.cam_from_world.R * world.transpose();
+    for (auto& entry : w.map) entry.second.position = world * entry.second.position;
+    const std::unordered_set<int64_t> fixed = {4, 5};
+    WindowOptimizer optimizer(thorough(), kFocal);
+    optimizer.optimize(w.keyframes, w.map, fixed);
+    std::vector<Pose> optimum;
+    for (const auto& kf : w.keyframes) optimum.push_back(kf.cam_from_world);
+
+    // Twice, so that a prior is also folded into the next one.
+    for (int64_t gone = 0; gone < 2; ++gone) {
+      optimizer.marginalizeOldest(w.keyframes, w.map, fixed);
+      w.keyframes.pop_front();
+      perturb(w, fixed, 0.005, 4);
+      optimizer.optimize(w.keyframes, w.map, fixed);
+      for (size_t i = 0; i < w.keyframes.size(); ++i) {
+        const Pose& expected = optimum[i + static_cast<size_t>(gone) + 1];
+        const Pose& actual = w.keyframes[i].cam_from_world;
+        // The second time the first prior is no longer at its linearization point: looser.
+        const double tolerance = gone == 0 ? 1e-5 : 1e-3;
+        EXPECT_LT(Eigen::AngleAxisd(expected.R.transpose() * actual.R).angle(), tolerance)
+            << "turn " << turn << " at " << at << ", keyframe " << w.keyframes[i].index;
+        EXPECT_LT((expected.t - actual.t).norm(), tolerance)
+            << "turn " << turn << " at " << at << ", keyframe " << w.keyframes[i].index;
+      }
+    }
   }
 }
 

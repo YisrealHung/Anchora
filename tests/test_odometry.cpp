@@ -1002,6 +1002,104 @@ TEST(MonocularOdometry, RgbdAlignsNewSegmentWithRotation) {
   EXPECT_GT(without.ate_rmse_m, 5.0 * with.ate_rmse_m);
 }
 
+// RGB-D over the textured wall along `path`, blind where `blind` says so, every segment starting at
+// the origin. The poses are the refined ones at the end, all segments together.
+struct ArchiveRun {
+  int lost = 0, aligned = 0, last_segment = 0;
+  size_t outside = 0;  // poses that are not in the final map
+  double ate_m = 0.0;
+};
+
+ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::function<double(int)>& x,
+                          const std::function<bool(int)>& blind) {
+  TexturedWall wall(51);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  struct Posed {
+    StampedPose truth;
+    int64_t keyframe;
+    Pose cam_from_keyframe;
+  };
+  std::vector<Posed> posed;
+  ArchiveRun run;
+  for (int i = 0; i < frames; ++i) {
+    StampedPose pose;
+    pose.timestamp_ns = stamp(i);
+    pose.p = Eigen::Vector3d(x(i), 0.03 * std::sin(0.04 * i), 0.0);
+    pose.R = Eigen::AngleAxisd(0.1 * std::sin(0.03 * i), Eigen::Vector3d::UnitY()).toRotationMatrix();
+    TrackedFrame f = wall.frame(pose);
+    if (blind(i)) {
+      f.features.clear();
+      f.gray = cv::Mat::zeros(480, 640, CV_8UC1);
+      f.depth_m = cv::Mat::zeros(480, 640, CV_32FC1);
+    }
+    const OdometryResult r = odometry.process(f);
+    run.lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
+    run.aligned += r.aligned ? 1 : 0;
+    run.last_segment = r.segment;
+    if (r.has_pose) posed.push_back({pose, r.reference_keyframe, r.cam_from_reference});
+  }
+  odometry.finishOptimization();
+  TrajectorySegment estimate, truth;
+  for (const Posed& p : posed) {
+    Pose cam_from_world;
+    if (!odometry.refinedPose(p.keyframe, p.cam_from_keyframe, &cam_from_world)) continue;
+    if (!odometry.inCurrentMap(p.keyframe)) ++run.outside;
+    estimate.push_back(worldFromCam(p.truth.timestamp_ns, cam_from_world));
+    truth.push_back(p.truth);
+  }
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  run.ate_m = evaluateSegment(estimate, truth, rigid).ate_rmse_m;
+  return run;
+}
+
+OdometryConfig archiveConfig() {
+  OdometryConfig config = synchronous();
+  config.chain_segments = false;  // nothing but the merge can put the segments in one frame
+  config.relocalize = false;
+  return config;
+}
+
+TEST(MonocularOdometry, RgbdFindsALostMapAgainLongAfterTheLoss) {
+  // The new segment first sees another part of the wall for longer than align_max_keyframes, then
+  // comes back to where the first one was.
+  const auto x = [](int i) { return i < 60 ? -1.2 + 0.01 * i : std::max(-1.1, 3.0 - 0.02 * std::max(0, i - 140)); };
+  const auto blind = [](int i) { return i >= 60 && i < 80; };
+  OdometryConfig config = archiveConfig();
+  config.align_max_keyframes = 5;
+  const ArchiveRun kept = runWithArchive(config, 380, x, blind);
+  config.max_archived_maps = 0;  // the earlier behaviour
+  const ArchiveRun dropped = runWithArchive(config, 380, x, blind);
+  std::printf("[ odometry ] lost map found again: ATE %.4f m, without the archive %.4f m\n", kept.ate_m, dropped.ate_m);
+  EXPECT_EQ(kept.lost, 1);
+  EXPECT_EQ(kept.aligned, 1);
+  EXPECT_EQ(kept.outside, 0u);
+  EXPECT_LT(kept.ate_m, 0.05);
+  EXPECT_EQ(dropped.aligned, 0);
+  EXPECT_GT(dropped.ate_m, 0.5);
+}
+
+TEST(MonocularOdometry, RgbdMergesANewerMapIntoTheOlderFrame) {
+  // Maps A and B do not overlap; the third segment starts on A (and joins it), then reaches B: B is
+  // newer than the current map and has to move into its frame.
+  const auto x = [](int i) {
+    if (i < 70) return -1.2 + 0.008 * i;
+    if (i < 170) return 3.0 + 0.002 * (i - 90);
+    return std::min(3.1, -0.9 + 0.02 * std::max(0, i - 230));
+  };
+  const auto blind = [](int i) { return (i >= 70 && i < 90) || (i >= 170 && i < 190); };
+  const ArchiveRun run = runWithArchive(archiveConfig(), 480, x, blind);
+  std::printf("[ odometry ] three segments in one map: ATE %.4f m\n", run.ate_m);
+  EXPECT_EQ(run.lost, 2);
+  EXPECT_EQ(run.last_segment, 2);
+  EXPECT_EQ(run.aligned, 2);
+  EXPECT_EQ(run.outside, 0u);
+  EXPECT_LT(run.ate_m, 0.05);
+}
+
 TEST(MonocularOdometry, DoesNotAlignWithoutAMatchingScene) {
   // The same run, but the new segment sees a different wall (another texture): nothing to find.
   OdometryConfig config = synchronous();

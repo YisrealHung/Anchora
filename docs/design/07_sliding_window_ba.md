@@ -20,7 +20,7 @@ Ceres Solver 2.2（BSD-3），vcpkg 以 `default-features: false` + `schur` 安�
 ## 變數與參數化
 
 - 關鍵幀位姿：6 維向量 `[ω, t]`，ω 為旋轉向量（angle-axis），表示 cam_from_world。
-  旋轉角度遠小於 π，旋轉向量沒有奇異問題，先驗殘差也可以直接用向量差。
+  旋轉可能到達 π（走廊折返），旋轉向量在那裡會跳號，所以先驗殘差不能直接用向量差，見下方。
 - 地圖點：世界座標 3 維。
 - 地圖點的**宿主（host）**：第一個觀測到它的關鍵幀（`first_keyframe`，三角化時即已決定）。
 
@@ -28,7 +28,7 @@ Ceres Solver 2.2（BSD-3），vcpkg 以 `default-features: false` + `schur` 安�
 
 - **重投影殘差**：r = f · (π(R X + t) − x_obs)，單位為像素，π 為正規化投影。Huber 損失，δ = `huber_px`。
   雅可比以 Ceres 自動微分求得。
-- **邊緣化先驗**：r = J_p (x − x₀) + r₀，x 為先驗涵蓋的關鍵幀位姿，x₀ 為邊緣化當下的線性化點。
+- **邊緣化先驗**：r = J_p d + r₀，d = [log(R R₀ᵀ), t − t₀]，x₀ = [ω₀, t₀] 為邊緣化當下的線性化點（2026-12-24 起，原為 x − x₀）。
 
 ## 規範（gauge）自由度
 

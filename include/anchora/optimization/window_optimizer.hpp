@@ -30,7 +30,8 @@ struct BaConfig {
 };
 
 // Gaussian prior on keyframe poses left by marginalization:
-// cost = 1/2 || J (x - x0) + r0 ||^2, x = [omega, t] (cam_from_world) per keyframe.
+// cost = 1/2 || J d + r0 ||^2 with d = [log(R R0^T), t - t0] per keyframe; x0 holds [omega0, t0]
+// (cam_from_world). d is not a difference of rotation vectors: those jump at half a turn.
 struct MarginalizationPrior {
   std::vector<int64_t> keyframes;  // keyframe indices, 6 columns each in this order
   Eigen::VectorXd x0;
