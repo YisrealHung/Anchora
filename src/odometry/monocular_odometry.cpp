@@ -486,13 +486,28 @@ void MonocularOdometry::startFromDepth(const TrackedFrame& frame, OdometryResult
     segment_pending_ = false;
   }
   seedFromDepth(frame, Pose{});
+  segment_first_keyframe_ = keyframes_.front().index;
   chain(1.0, last_good_pose_, false, result);  // already metric
-  // Inactive points are only comparable within one frame of reference.
-  if (!result->chained) {
-    pollLandmarks(result, true);  // the worker must not hold the landmarks being dropped
-    inactive_.clear();
+  // Inactive points are only comparable within one frame of reference. When segment alignment is
+  // enabled, keep the previous segment's landmarks so the background worker can snap this new
+  // segment back onto the old map in SE(3) (eliminating any chaining offset).
+  if (reuseEnabled()) {
+    pollLandmarks(result, true);  // the worker must not hold the landmarks being moved
+    if (config_.align_segments && !inactive_.empty()) {
+      if (previous_landmarks_.empty()) {
+        previous_landmarks_ = std::move(inactive_);
+      } else {
+        inactive_.clear();
+      }
+      previous_descriptors_ = cv::Mat();
+      previous_ids_.clear();
+      localized_.clear();
+      align_keyframes_ = 0;
+    } else if (!result->chained) {
+      inactive_.clear();
+    }
+    updateLandmarks(frame, keyframes_.back(), result);
   }
-  if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), result);
   if (config_.rgbd_probation) {
     state_ = OdometryState::Probation;
     return;
@@ -1389,13 +1404,16 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(const Landmark
   cv::BFMatcher(cv::NORM_HAMMING).knnMatch(query, previous_descriptors_, nearest, 2);
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> image;
+  std::vector<size_t> matched_kp;
   for (const auto& k : nearest) {
     if (k.empty() || k[0].distance > config_.align_max_hamming) continue;
     if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
     const Eigen::Vector3d& X = previous_landmarks_.at(previous_ids_[static_cast<size_t>(k[0].trainIdx)]).position;
-    const Eigen::Vector2d& n = orb.normalized[keypoint_of[static_cast<size_t>(k[0].queryIdx)]];
+    const size_t kp_idx = keypoint_of[static_cast<size_t>(k[0].queryIdx)];
+    const Eigen::Vector2d& n = orb.normalized[kp_idx];
     object.emplace_back(X.x(), X.y(), X.z());
     image.emplace_back(n.x(), n.y());
+    matched_kp.push_back(kp_idx);
   }
   found.matches = static_cast<int>(object.size());
   if (found.matches < config_.align_min_matches) return found;
@@ -1421,15 +1439,28 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(const Landmark
     for (int c = 0; c < 3; ++c) entry.cam_from_old.R(r, c) = R_mat.at<double>(r, c);
     entry.cam_from_old.t[r] = tvec.at<double>(r);
   }
+  if (rgbd_) {
+    int with_depth = 0, agreeing = 0;
+    for (int i : inliers) {
+      const double z_meas = orb.depth[matched_kp[static_cast<size_t>(i)]];
+      if (z_meas <= 0.0) continue;
+      ++with_depth;
+      const Eigen::Vector3d X(object[static_cast<size_t>(i)].x, object[static_cast<size_t>(i)].y,
+                              object[static_cast<size_t>(i)].z);
+      if (depthAgrees(entry.cam_from_old.apply(X).z(), z_meas)) ++agreeing;
+    }
+    if (with_depth < config_.align_min_inliers / 2 || agreeing < 0.6 * with_depth) return found;
+  }
   entry.cam_from_new = job.cam_from_world;
   found.inliers = static_cast<int>(inliers.size());
   localized_.push_back(entry);
   if (localized_.size() > 40) localized_.erase(localized_.begin());
-  if (localized_.size() < 3) return found;
+  const size_t min_localized = 3;
+  if (localized_.size() < min_localized) return found;
 
-  // The rotation between the frames: the one most localized keyframes agree on.
+  // The rotation R (new -> old) between the frames: R_co * R = R_cn => R = R_co^T * R_cn.
   std::vector<Eigen::Matrix3d> rotations;
-  for (const auto& e : localized_) rotations.push_back(e.cam_from_old.R * e.cam_from_new.R.transpose());
+  for (const auto& e : localized_) rotations.push_back(e.cam_from_old.R.transpose() * e.cam_from_new.R);
   constexpr double kRotationToleranceDeg = 3.0;
   size_t best_index = 0;
   int best_votes = -1;
@@ -1445,31 +1476,34 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(const Landmark
   for (size_t i = 0; i < rotations.size(); ++i) {
     if (rotationAngleDeg(rotations[best_index], rotations[i]) <= kRotationToleranceDeg) agree.push_back(i);
   }
-  if (agree.size() < 3) return found;
+  if (agree.size() < min_localized) return found;
   Eigen::Vector3d mean_rotation = Eigen::Vector3d::Zero();  // mean rotation vector about the best one
   for (size_t i : agree) mean_rotation += logSO3(rotations[best_index].transpose() * rotations[i]);
   const Eigen::Matrix3d R = rotations[best_index] * expSO3(mean_rotation / static_cast<double>(agree.size()));
 
-  // The scale: the distances between the keyframes' centers, in the old map over in the new
-  // segment, for the pairs far enough apart to measure.
+  double scale = 1.0;
   std::vector<double> distances;
-  for (const auto& entry : inactive_) distances.push_back(entry.second.distance);
-  const double min_baseline = config_.align_min_baseline_ratio * median(distances);
-  std::vector<double> ratios;
-  for (size_t a = 0; a < agree.size(); ++a) {
-    for (size_t b = a + 1; b < agree.size(); ++b) {
-      const LocalizedKeyframe& x = localized_[agree[a]];
-      const LocalizedKeyframe& y = localized_[agree[b]];
-      const double new_distance = (x.cam_from_new.centerInA() - y.cam_from_new.centerInA()).norm();
-      if (new_distance < min_baseline) continue;
-      ratios.push_back((x.cam_from_old.centerInA() - y.cam_from_old.centerInA()).norm() / new_distance);
+  for (const auto& e : inactive_) distances.push_back(e.second.distance);
+  if (!rgbd_) {
+    // The scale: the distances between the keyframes' centers, in the old map over in the new
+    // segment, for the pairs far enough apart to measure.
+    const double min_baseline = config_.align_min_baseline_ratio * median(distances);
+    std::vector<double> ratios;
+    for (size_t a = 0; a < agree.size(); ++a) {
+      for (size_t b = a + 1; b < agree.size(); ++b) {
+        const LocalizedKeyframe& x = localized_[agree[a]];
+        const LocalizedKeyframe& y = localized_[agree[b]];
+        const double new_distance = (x.cam_from_new.centerInA() - y.cam_from_new.centerInA()).norm();
+        if (new_distance < min_baseline) continue;
+        ratios.push_back((x.cam_from_old.centerInA() - y.cam_from_old.centerInA()).norm() / new_distance);
+      }
     }
+    if (ratios.size() < 3) return found;
+    scale = median(ratios);
+    int consistent = 0;
+    for (double r : ratios) consistent += (r > scale / 1.2 && r < scale * 1.2) ? 1 : 0;
+    if (consistent < 0.7 * static_cast<double>(ratios.size()) || scale < 0.3 || scale > 3.3) return found;
   }
-  if (ratios.size() < 3) return found;
-  const double scale = median(ratios);
-  int consistent = 0;
-  for (double r : ratios) consistent += (r > scale / 1.2 && r < scale * 1.2) ? 1 : 0;
-  if (consistent < 0.7 * static_cast<double>(ratios.size()) || scale < 0.3 || scale > 3.3) return found;
 
   // The position: the centers must map onto each other.
   Eigen::Vector3d t = Eigen::Vector3d::Zero();
@@ -1482,7 +1516,8 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(const Landmark
     worst = std::max(worst, (localized_[i].cam_from_old.centerInA() -
                              (scale * (R * localized_[i].cam_from_new.centerInA()) + t)).norm());
   }
-  if (worst > 0.5 * median(distances) * scale) return found;  // not one rigid motion
+  const double max_translation_err = rgbd_ ? 0.10 : 0.5 * median(distances) * scale;
+  if (worst > max_translation_err) return found;  // not one rigid motion
   found.found = true;
   found.scale = scale;
   found.R = R;

@@ -934,6 +934,74 @@ TEST(MonocularOdometry, AlignsToTheLostMapThroughTheTracksThatGoOn) {
   EXPECT_GT(without.ate_rmse_m, 3.0 * with.ate_rmse_m);
 }
 
+TEST(MonocularOdometry, RgbdAlignsNewSegmentWithRotation) {
+  auto runRgbd = [](bool align) {
+    OdometryConfig config = synchronous();
+    config.align_segments = align;
+    config.chain_segments = false;  // force the new segment to start at origin, proving SE(3) alignment
+    config.relocalize = false;
+    TexturedWall wall(51);
+    MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+    odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                           std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+    DepthCalibration depth_cal;
+    depth_cal.noise_a = 0.002;
+    depth_cal.noise_b = 0.001;
+    odometry.enableDepth(depth_cal);
+    LongGapRun run;
+    for (int i = 0; i < 250; ++i) {
+      StampedPose pose = outAndBack(i);
+      // Add non-trivial yaw rotation so R_co^T * R_cn != R_co * R_cn^T is exercised.
+      const double yaw = 0.12 * std::sin(2.0 * M_PI * i / 180.0);
+      pose.R = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix() * pose.R;
+      TrackedFrame f = wall.frame(pose);
+      if (i >= 100 && i < 120) {
+        f.features.clear();
+        f.gray = cv::Mat::zeros(480, 640, CV_8UC1);
+        f.depth_m = cv::Mat::zeros(480, 640, CV_32FC1);
+      }
+      const OdometryResult r = odometry.process(f);
+      if (r.event == OdometryEvent::TrackingLost) ++run.lost;
+      if (r.aligned) {
+        ++run.aligned;
+        run.aligned_at = i;
+        run.scale = r.align_scale;
+      }
+      run.last_segment = r.segment;
+      if (r.has_pose) {
+        run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
+        run.truth.push_back(pose);
+        run.frame.push_back(i);
+      }
+    }
+    return run;
+  };
+  const LongGapRun on = runRgbd(true);
+  const LongGapRun off = runRgbd(false);
+  ASSERT_GE(on.lost, 1);
+  ASSERT_EQ(on.aligned, 1);
+  EXPECT_DOUBLE_EQ(on.scale, 1.0);
+  EXPECT_EQ(off.aligned, 0);
+
+  EvaluationOptions se3;
+  se3.with_scale = false;
+  auto evalSe3 = [&](const LongGapRun& run, int from) {
+    TrajectorySegment est, gt;
+    for (size_t k = 0; k < run.frame.size(); ++k) {
+      if (run.frame[k] >= 100 && run.frame[k] < from) continue;
+      est.push_back(run.estimate[k]);
+      gt.push_back(run.truth[k]);
+    }
+    return evaluateSegment(est, gt, se3);
+  };
+  const SegmentEvaluation with = evalSe3(on, on.aligned_at + 1);
+  const SegmentEvaluation without = evalSe3(off, on.aligned_at + 1);
+  std::printf("[ odometry ] rgbd rotated gap: aligned at frame %d, SE(3) ATE %.4f m (unaligned %.4f m)\n",
+              on.aligned_at, with.ate_rmse_m, without.ate_rmse_m);
+  EXPECT_LT(with.ate_rmse_m, 0.03);
+  EXPECT_GT(without.ate_rmse_m, 5.0 * with.ate_rmse_m);
+}
+
 TEST(MonocularOdometry, DoesNotAlignWithoutAMatchingScene) {
   // The same run, but the new segment sees a different wall (another texture): nothing to find.
   OdometryConfig config = synchronous();
