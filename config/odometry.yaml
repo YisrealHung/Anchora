@@ -87,7 +87,7 @@ align_max_keyframes: 60
 reuse_cull_found_ratio: 0.25
 # RGB-D SE(3) loop closure + pose graph optimization
 loop_closure: true
-loop_every: 5
+loop_every: 3
 loop_min_gap: 40
-loop_min_inliers: 30
+loop_min_inliers: 25
 loop_min_shift_m: 0.03

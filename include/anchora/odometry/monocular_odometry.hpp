@@ -160,9 +160,9 @@ struct OdometryConfig {
   double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)
   // RGB-D SE(3) loop closure + pose graph optimization (runs on the background landmark worker).
   bool loop_closure = true;
-  int loop_every = 5;
+  int loop_every = 3;
   int loop_min_gap = 40;
-  int loop_min_inliers = 30;
+  int loop_min_inliers = 25;
   double loop_min_shift_m = 0.03;
 };
 

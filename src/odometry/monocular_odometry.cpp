@@ -1386,7 +1386,7 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
     }
   } else if (rgbd_ && config_.loop_closure && job.keyframe >= loop_cooldown_until_ &&
              job.keyframe - segment_first_keyframe_ >= config_.loop_min_gap &&
-             job.keyframe % std::max(config_.loop_every, 1) == 0 && out.found.size() < 20) {
+             job.keyframe % std::max(config_.loop_every, 1) == 0) {
     out.loop = detectLoop(job, orb);
   }
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -1704,10 +1704,13 @@ void MonocularOdometry::applyAlignment(const Alignment& a, OdometryResult* resul
 MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob& job, const KeyframeOrb& orb) {
   LoopDetection detected;
   const int64_t cutoff = job.keyframe - config_.loop_min_gap;
+  const Eigen::Vector3d cam_center = job.cam_from_world.centerInA();
+  constexpr double kMaxLoopLandmarkDistM = 6.0;
   std::vector<int64_t> old_ids;
   old_ids.reserve(inactive_.size());
   for (const auto& [id, q] : inactive_) {
-    if (q.created_keyframe >= segment_first_keyframe_ && q.created_keyframe <= cutoff) {
+    if (q.created_keyframe >= segment_first_keyframe_ && q.created_keyframe <= cutoff &&
+        (q.position - cam_center).norm() <= kMaxLoopLandmarkDistM) {
       old_ids.push_back(id);
     }
   }
@@ -1733,7 +1736,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   std::vector<size_t> matched_kp;
   std::vector<int64_t> matched_kf;
   for (const auto& k : nearest) {
-    if (k.empty() || k[0].distance > config_.reuse_max_hamming) continue;
+    if (k.empty() || k[0].distance > config_.align_max_hamming) continue;
     if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
     const InactivePoint& lm = inactive_.at(old_ids[static_cast<size_t>(k[0].trainIdx)]);
     const size_t kp_idx = keypoint_of[static_cast<size_t>(k[0].queryIdx)];
@@ -1804,15 +1807,17 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   loop_candidates_.push_back(cand);
   if (loop_candidates_.size() > 10) loop_candidates_.erase(loop_candidates_.begin());
 
-  // Require temporal consistency: another recent detection must agree within 3 deg and 10 cm.
+  // Require temporal consistency: another recent detection must predict the current camera
+  // center within 10 cm and agree on rotation within 3 deg (avoiding origin lever-arm error).
   constexpr double kLoopRotTolDeg = 3.0;
   constexpr double kLoopTransTolM = 0.10;
   bool verified = false;
   for (size_t i = 0; i + 1 < loop_candidates_.size(); ++i) {
     const LoopCandidate& prev = loop_candidates_[i];
     if (job.keyframe - prev.keyframe > 15) continue;
+    const Eigen::Vector3d pred_center = prev.R_corr * cam_center + prev.t_corr;
     if (rotationAngleDeg(prev.R_corr, cand.R_corr) <= kLoopRotTolDeg &&
-        (prev.t_corr - cand.t_corr).norm() <= kLoopTransTolM) {
+        (pred_center - cam_from_old.centerInA()).norm() <= kLoopTransTolM) {
       verified = true;
       break;
     }
