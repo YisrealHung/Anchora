@@ -11,6 +11,7 @@
 #include "anchora/geometry/two_view.hpp"
 #include "anchora/initialization/monocular_initializer.hpp"
 #include "anchora/odometry/map.hpp"
+#include "anchora/optimization/pose_graph.hpp"
 #include "anchora/optimization/window_optimizer.hpp"
 
 #include <Eigen/Core>
@@ -157,6 +158,12 @@ struct OdometryConfig {
   double reuse_radius_px = 15.0;     // search radius around the projection, at pyramid level 0
   int reuse_max_hamming = 50;
   double reuse_max_error_px = 8.0;   // geometric check: projection to keypoint (allows drift)
+  // RGB-D SE(3) loop closure + pose graph optimization (runs on the background landmark worker).
+  bool loop_closure = true;
+  int loop_every = 5;
+  int loop_min_gap = 40;
+  int loop_min_inliers = 30;
+  double loop_min_shift_m = 0.03;
 };
 
 // The defaults for monocular odometry: more ORB landmarks, and fewer of them dropped for being
@@ -227,6 +234,11 @@ struct OdometryResult {
   bool aligned = false;
   double align_scale = 1.0;  // old map units per unit of the new segment
   int align_inliers = 0, align_matches = 0;
+  // RGB-D: a loop was closed this frame via SE(3) pose graph optimization.
+  bool loop_closed = false;
+  int loop_inliers = 0;
+  int loop_keyframes = 0;
+  double loop_shift_m = 0.0;
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -424,9 +436,18 @@ class MonocularOdometry {
     int matches = 0, inliers = 0;
     std::vector<int64_t> new_ids;  // the new landmarks that agree: the old ones replace them
   };
+  struct LoopDetection {
+    bool found = false;
+    int64_t current_keyframe = -1;
+    int64_t target_keyframe = -1;
+    Pose cam_from_old;
+    int inliers = 0;
+    double shift_m = 0.0;
+  };
   struct LandmarkResult {
     int epoch = 0;
     Alignment alignment;
+    LoopDetection loop;
     int inactive = 0, visible = 0, candidates = 0;
     std::vector<ReuseMatch> matches;
     std::vector<FoundLandmark> found;
@@ -468,6 +489,21 @@ class MonocularOdometry {
   // old landmarks back to the search. Main thread, no job running.
   void applyAlignment(const Alignment& alignment, OdometryResult* result);
   std::unordered_map<int64_t, InactivePoint> previous_landmarks_;
+  // --- RGB-D SE(3) loop closure (worker-owned detection, main-thread pose graph correction).
+  struct LoopCandidate {
+    int64_t keyframe = -1;
+    int64_t target_keyframe = -1;
+    Pose cam_from_old;
+    Eigen::Matrix3d R_corr = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_corr = Eigen::Vector3d::Zero();
+    int inliers = 0;
+    double shift_m = 0.0;
+  };
+  LoopDetection detectLoop(const LandmarkJob& job, const KeyframeOrb& orb);
+  void applyLoopClosure(const LoopDetection& loop, OdometryResult* result);
+  std::vector<LoopCandidate> loop_candidates_;
+  std::vector<PoseGraphEdge> loop_edges_;
+  int64_t loop_cooldown_until_ = 0;
   int align_keyframes_ = 0;  // keyframes of the new segment so far
   int landmark_epoch_ = 0;   // changes with every dropped map: older results are stale
   int64_t segment_first_keyframe_ = 0;

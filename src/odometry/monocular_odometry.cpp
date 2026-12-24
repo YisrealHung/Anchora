@@ -152,6 +152,11 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"rotation_threshold_px", [&](const YAML::Node& n) { c.rotation_threshold_px = n.as<double>(); }},
       {"rotation_max_failed_frames", [&](const YAML::Node& n) { c.rotation_max_failed_frames = n.as<int>(); }},
       {"rotation_reference_ratio", [&](const YAML::Node& n) { c.rotation_reference_ratio = n.as<double>(); }},
+      {"loop_closure", [&](const YAML::Node& n) { c.loop_closure = n.as<bool>(); }},
+      {"loop_every", [&](const YAML::Node& n) { c.loop_every = n.as<int>(); }},
+      {"loop_min_gap", [&](const YAML::Node& n) { c.loop_min_gap = n.as<int>(); }},
+      {"loop_min_inliers", [&](const YAML::Node& n) { c.loop_min_inliers = n.as<int>(); }},
+      {"loop_min_shift_m", [&](const YAML::Node& n) { c.loop_min_shift_m = n.as<double>(); }},
   };
   YAML::Node root;
   try {
@@ -244,6 +249,7 @@ void MonocularOdometry::dropMap() {
   optimizer_.reset();
   fixed_keyframes_.clear();
   last_optimized_keyframe_ = -1;
+  loop_candidates_.clear();
 }
 
 void MonocularOdometry::restart(bool keep_continuity) {
@@ -1231,6 +1237,10 @@ void MonocularOdometry::reportLandmarks(LandmarkResult done, OdometryResult* res
       f.anchor.information = a.R * f.anchor.information * a.R.transpose() / (a.scale * a.scale);
     }
   }
+  if (done.loop.found && done.epoch == landmark_epoch_) {
+    applyLoopClosure(done.loop, result);
+    done.found.clear();  // anchors will be re-matched cleanly in the corrected frame
+  }
   for (const FoundLandmark& f : done.found) {
     const auto kf = std::find_if(keyframes_.begin(), keyframes_.end(),
                                  [&](const Keyframe& k) { return k.index == f.keyframe; });
@@ -1374,6 +1384,10 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
     } else if (align_keyframes_ % std::max(config_.align_every, 1) == 0) {
       out.alignment = alignWithPrevious(job, orb);
     }
+  } else if (rgbd_ && config_.loop_closure && job.keyframe >= loop_cooldown_until_ &&
+             job.keyframe - segment_first_keyframe_ >= config_.loop_min_gap &&
+             job.keyframe % std::max(config_.loop_every, 1) == 0 && out.found.size() < 20) {
+    out.loop = detectLoop(job, orb);
   }
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   return out;
@@ -1685,6 +1699,238 @@ void MonocularOdometry::applyAlignment(const Alignment& a, OdometryResult* resul
   result->align_scale = s;
   result->align_inliers = a.inliers;
   result->align_matches = a.matches;
+}
+
+MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob& job, const KeyframeOrb& orb) {
+  LoopDetection detected;
+  const int64_t cutoff = job.keyframe - config_.loop_min_gap;
+  std::vector<int64_t> old_ids;
+  old_ids.reserve(inactive_.size());
+  for (const auto& [id, q] : inactive_) {
+    if (q.created_keyframe >= segment_first_keyframe_ && q.created_keyframe <= cutoff) {
+      old_ids.push_back(id);
+    }
+  }
+  if (static_cast<int>(old_ids.size()) < config_.loop_min_inliers) return detected;
+
+  cv::Mat old_desc(static_cast<int>(old_ids.size()), 32, CV_8U);
+  for (size_t i = 0; i < old_ids.size(); ++i) {
+    std::memcpy(old_desc.ptr<uint8_t>(static_cast<int>(i)), inactive_.at(old_ids[i]).descriptor.data(), 32);
+  }
+  cv::Mat query(0, 32, CV_8U);
+  std::vector<size_t> keypoint_of;
+  for (size_t k = 0; k < orb.keypoints.size(); ++k) {
+    if (!orb.valid[k]) continue;
+    query.push_back(cv::Mat(1, 32, CV_8U, const_cast<uint8_t*>(orb.keypoints[k].descriptor.data())));
+    keypoint_of.push_back(k);
+  }
+  if (query.rows < config_.loop_min_inliers) return detected;
+
+  std::vector<std::vector<cv::DMatch>> nearest;
+  cv::BFMatcher(cv::NORM_HAMMING).knnMatch(query, old_desc, nearest, 2);
+  std::vector<cv::Point3d> object;
+  std::vector<cv::Point2d> image;
+  std::vector<size_t> matched_kp;
+  std::vector<int64_t> matched_kf;
+  for (const auto& k : nearest) {
+    if (k.empty() || k[0].distance > config_.reuse_max_hamming) continue;
+    if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
+    const InactivePoint& lm = inactive_.at(old_ids[static_cast<size_t>(k[0].trainIdx)]);
+    const size_t kp_idx = keypoint_of[static_cast<size_t>(k[0].queryIdx)];
+    const Eigen::Vector2d& n = orb.normalized[kp_idx];
+    object.emplace_back(lm.position.x(), lm.position.y(), lm.position.z());
+    image.emplace_back(n.x(), n.y());
+    matched_kp.push_back(kp_idx);
+    matched_kf.push_back(lm.created_keyframe);
+  }
+  if (static_cast<int>(object.size()) < config_.loop_min_inliers) return detected;
+
+  cv::Mat rvec, tvec;
+  std::vector<int> inliers;
+  if (!solvePnPRansacSafe(object, image, 300, config_.pnp_threshold_px / focal_px_, &rvec, &tvec, &inliers) ||
+      static_cast<int>(inliers.size()) < config_.loop_min_inliers) {
+    return detected;
+  }
+  std::vector<cv::Point3d> inlier_obj;
+  std::vector<cv::Point2d> inlier_img;
+  for (int i : inliers) {
+    inlier_obj.push_back(object[static_cast<size_t>(i)]);
+    inlier_img.push_back(image[static_cast<size_t>(i)]);
+  }
+  cv::solvePnPRefineLM(inlier_obj, inlier_img, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec);
+  cv::Mat R_mat;
+  cv::Rodrigues(rvec, R_mat);
+  Pose cam_from_old;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) cam_from_old.R(r, c) = R_mat.at<double>(r, c);
+    cam_from_old.t[r] = tvec.at<double>(r);
+  }
+
+  int with_depth = 0, agreeing = 0;
+  std::unordered_map<int64_t, int> kf_votes;
+  for (int i : inliers) {
+    ++kf_votes[matched_kf[static_cast<size_t>(i)]];
+    const double z_meas = orb.depth[matched_kp[static_cast<size_t>(i)]];
+    if (z_meas <= 0.0) continue;
+    ++with_depth;
+    const Eigen::Vector3d X(object[static_cast<size_t>(i)].x, object[static_cast<size_t>(i)].y,
+                            object[static_cast<size_t>(i)].z);
+    if (depthAgrees(cam_from_old.apply(X).z(), z_meas)) ++agreeing;
+  }
+  if (with_depth < config_.loop_min_inliers / 2 || agreeing < 0.6 * with_depth) return detected;
+
+  int64_t target_kf = -1;
+  int best_votes = 0;
+  for (const auto& [kf_id, count] : kf_votes) {
+    if (count > best_votes) {
+      best_votes = count;
+      target_kf = kf_id;
+    }
+  }
+  if (target_kf < 0) return detected;
+
+  const Eigen::Matrix3d R_corr = cam_from_old.R.transpose() * job.cam_from_world.R;
+  const Eigen::Vector3d t_corr = cam_from_old.centerInA() - R_corr * job.cam_from_world.centerInA();
+  const double shift_m = (cam_from_old.centerInA() - job.cam_from_world.centerInA()).norm();
+
+  LoopCandidate cand;
+  cand.keyframe = job.keyframe;
+  cand.target_keyframe = target_kf;
+  cand.cam_from_old = cam_from_old;
+  cand.R_corr = R_corr;
+  cand.t_corr = t_corr;
+  cand.inliers = static_cast<int>(inliers.size());
+  cand.shift_m = shift_m;
+  loop_candidates_.push_back(cand);
+  if (loop_candidates_.size() > 10) loop_candidates_.erase(loop_candidates_.begin());
+
+  // Require temporal consistency: another recent detection must agree within 3 deg and 10 cm.
+  constexpr double kLoopRotTolDeg = 3.0;
+  constexpr double kLoopTransTolM = 0.10;
+  bool verified = false;
+  for (size_t i = 0; i + 1 < loop_candidates_.size(); ++i) {
+    const LoopCandidate& prev = loop_candidates_[i];
+    if (job.keyframe - prev.keyframe > 15) continue;
+    if (rotationAngleDeg(prev.R_corr, cand.R_corr) <= kLoopRotTolDeg &&
+        (prev.t_corr - cand.t_corr).norm() <= kLoopTransTolM) {
+      verified = true;
+      break;
+    }
+  }
+  if (!verified || shift_m < config_.loop_min_shift_m) return detected;
+
+  detected.found = true;
+  detected.current_keyframe = job.keyframe;
+  detected.target_keyframe = target_kf;
+  detected.cam_from_old = cam_from_old;
+  detected.inliers = cand.inliers;
+  detected.shift_m = shift_m;
+  loop_candidates_.clear();
+  return detected;
+}
+
+void MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResult* result) {
+  BaStats merged;
+  pollBa(&merged, true);
+  optimizer_.reset();
+
+  // Gather all keyframes in the current segment in chronological order.
+  std::map<int64_t, Pose> old_poses;
+  for (const auto& [index, pose] : retired_keyframes_) {
+    if (index >= segment_first_keyframe_) old_poses[index] = pose;
+  }
+  for (const auto& kf : keyframes_) {
+    if (kf.index >= segment_first_keyframe_) old_poses[kf.index] = kf.cam_from_world;
+  }
+  if (old_poses.size() < 2 || !old_poses.count(loop.target_keyframe) || !old_poses.count(loop.current_keyframe)) {
+    return;
+  }
+
+  auto composePose = [](const Pose& a, const Pose& b) -> Pose { return {a.R * b.R, a.R * b.t + a.t}; };
+  std::unordered_map<int64_t, Pose> opt_poses;
+  std::vector<PoseGraphEdge> edges;
+  int64_t prev_id = -1;
+  Pose prev_pose;
+  for (const auto& [id, pose] : old_poses) {
+    opt_poses[id] = pose;
+    if (prev_id >= 0) {
+      edges.push_back({prev_id, id, composePose(pose, inverse(prev_pose)), 100.0, 100.0, false});
+    }
+    prev_id = id;
+    prev_pose = pose;
+  }
+  for (const auto& e : loop_edges_) {
+    if (opt_poses.count(e.from) && opt_poses.count(e.to)) edges.push_back(e);
+  }
+  const PoseGraphEdge new_loop{
+      loop.target_keyframe, loop.current_keyframe,
+      composePose(loop.cam_from_old, inverse(old_poses.at(loop.target_keyframe))), 200.0, 200.0, true};
+  edges.push_back(new_loop);
+
+  PoseGraphConfig pg_cfg;
+  pg_cfg.num_threads = config_.ba.num_threads;
+  const PoseGraphStats stats = optimizePoseGraph(opt_poses, edges, {old_poses.begin()->first}, pg_cfg);
+  if (stats.nodes < 2) return;
+
+  // Per-keyframe rigid world correction: X_new = R_d * X_old + t_d.
+  struct RigidDelta {
+    Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t = Eigen::Vector3d::Zero();
+  };
+  std::unordered_map<int64_t, RigidDelta> deltas;
+  for (const auto& [id, old_p] : old_poses) {
+    const Pose& new_p = opt_poses.at(id);
+    RigidDelta d;
+    d.R = new_p.R.transpose() * old_p.R;
+    d.t = new_p.centerInA() - d.R * old_p.centerInA();
+    deltas[id] = d;
+  }
+  const int64_t latest_kf = old_poses.rbegin()->first;
+  const RigidDelta& latest_delta = deltas.at(latest_kf);
+
+  for (auto& [index, pose] : retired_keyframes_) {
+    auto it = opt_poses.find(index);
+    if (it != opt_poses.end()) pose = it->second;
+  }
+  for (auto& kf : keyframes_) {
+    auto it = opt_poses.find(kf.index);
+    if (it != opt_poses.end()) kf.cam_from_world = it->second;
+    kf.landmark_observations.clear();
+    kf.landmark_depths.clear();
+  }
+  anchors_.clear();
+
+  for (auto& [id, pt] : map_) {
+    auto it = deltas.find(pt.first_keyframe);
+    const RigidDelta& d = it != deltas.end() ? it->second : latest_delta;
+    pt.position = d.R * pt.position + d.t;
+    pt.information = d.R * pt.information * d.R.transpose();
+  }
+  for (auto& [id, q] : inactive_) {
+    if (q.created_keyframe < segment_first_keyframe_) continue;
+    auto it = deltas.find(q.created_keyframe);
+    if (it == deltas.end()) continue;
+    const RigidDelta& d = it->second;
+    q.position = d.R * q.position + d.t;
+    q.information = d.R * q.information * d.R.transpose();
+    q.normal = d.R * q.normal;
+  }
+
+  auto movePose = [](Pose* p, const RigidDelta& d) {
+    const Eigen::Matrix3d R_new = p->R * d.R.transpose();
+    p->t = -R_new * d.t + p->t;
+    p->R = R_new;
+  };
+  if (has_last_good_) movePose(&last_good_pose_, latest_delta);
+  if (last_posed_.valid) movePose(&last_posed_.cam_from_world, latest_delta);
+  previous_R_wc_ = latest_delta.R * previous_R_wc_;
+
+  loop_edges_.push_back(new_loop);
+  loop_cooldown_until_ = loop.current_keyframe + std::max(config_.loop_min_gap / 2, 10);
+  result->loop_closed = true;
+  result->loop_inliers = loop.inliers;
+  result->loop_keyframes = stats.nodes;
+  result->loop_shift_m = loop.shift_m;
 }
 
 void MonocularOdometry::triangulateKeypoints(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* taken,

@@ -251,6 +251,7 @@ int main(int argc, char** argv) {
     int provisional = 0, upgraded = 0;
     int rotation_posed = 0;  // frames whose pose is from the rotation alone
     int aligned = 0;         // new segments moved onto the previous map
+    int loops_closed = 0;    // SE(3) loop closures (RGB-D)
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
     int written_segment = -1;
@@ -321,6 +322,12 @@ int main(int argc, char** argv) {
           std::cout << "[vo] frame " << frames - 1 << ": segment aligned to the previous map (scale " << result.align_scale
                     << ", " << result.align_inliers << "/" << result.align_matches << " landmark matches), segment "
                     << result.segment << "\n";
+        }
+        if (result.loop_closed) {
+          ++loops_closed;
+          std::cout << "[vo] frame " << frames - 1 << ": loop closed (" << result.loop_inliers << " PnP inliers, "
+                    << result.loop_keyframes << " keyframes, shift " << std::fixed << std::setprecision(3)
+                    << result.loop_shift_m << " m)\n";
         }
         // A chained segment continues in the same frame, so the drawn path continues too.
         if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();
@@ -417,6 +424,7 @@ int main(int argc, char** argv) {
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "  of which rotation only " << rotation_posed << "\n"
               << "segments aligned       " << aligned << "\n"
+              << "loops closed           " << loops_closed << "\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";

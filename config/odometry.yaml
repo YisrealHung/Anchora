@@ -85,3 +85,9 @@ align_max_keyframes: 60
 # a landmark found in fewer than this share of the keyframes that should see it, in its first keyframes, is dropped
 # (monocular defaults, when this key is absent: orb_features 1000, reuse_new_landmarks 600, this 0.1)
 reuse_cull_found_ratio: 0.25
+# RGB-D SE(3) loop closure + pose graph optimization
+loop_closure: true
+loop_every: 5
+loop_min_gap: 40
+loop_min_inliers: 30
+loop_min_shift_m: 0.03
