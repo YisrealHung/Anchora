@@ -169,11 +169,10 @@ int main(int argc, char** argv) {
       std::cout << usage;
       return args.has("help") ? 0 : 1;
     }
-    args.allowOnly({"camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name", "allow-rescale",
-                    "config", "init-config", "odometry-config", "trajectory", "refined-trajectory", "csv", "reuse-log",
-                    "headless",
-                    "max-frames",
-                    "readout-s", "no-motion-prior", "mode", "depth-check", "help"});
+    args.allowOnly({"orbbec", "camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
+                    "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory",
+                    "csv", "reuse-log", "headless", "max-frames", "readout-s", "no-motion-prior", "mode",
+                    "depth-check", "help"});
 
     const Mode mode = parseMode(args.get("mode", "rgbd"));
     if (mode != Mode::Mono && mode != Mode::Rgbd) throw std::runtime_error("anchora_run supports --mode mono or rgbd");

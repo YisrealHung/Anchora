@@ -68,5 +68,34 @@ TEST(Recorder, RoundTripsThroughEurocSource) {
   }
 }
 
+TEST(TumRecorder, RoundTripsRgbDepthAndImu) {
+  const fs::path root = freshDir("anchora_tum_record_test");
+  {
+    TumRecorder recorder(root.string());
+    for (int i = 0; i < 3; ++i) {
+      ImageFrame f;
+      f.timestamp_ns = 1500000000LL + i * 33333000LL;
+      f.image = cv::Mat(30, 40, CV_8UC3, cv::Scalar(10 * i, 20 * i, 30 * i));
+      f.depth = cv::Mat(30, 40, CV_16UC1, cv::Scalar(1000 + i * 250));
+      recorder.write(f);
+    }
+    recorder.writeImu({{1500000000LL, {0.1, 0.2, 0.3}, {0.0, 0.0, 9.81}}});
+    EXPECT_EQ(recorder.count(), 3u);
+    EXPECT_EQ(recorder.depthCount(), 3u);
+    EXPECT_EQ(recorder.imuCount(), 1u);
+  }
+  TumSource source(root.string(), true);
+  ASSERT_EQ(source.size(), 3u);
+  EXPECT_EQ(source.framesWithDepth(), 3u);
+  ImageFrame frame;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(source.next(&frame));
+    EXPECT_EQ(frame.timestamp_ns, 1500000000LL + i * 33333000LL);
+    ASSERT_EQ(frame.depth.type(), CV_16UC1);
+    EXPECT_EQ(frame.depth.at<uint16_t>(0, 0), static_cast<uint16_t>(1000 + i * 250));
+  }
+  EXPECT_TRUE(fs::exists(root / "imu.csv"));
+}
+
 }  // namespace
 }  // namespace anchora
