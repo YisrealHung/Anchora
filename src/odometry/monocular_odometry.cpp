@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <random>
@@ -65,6 +66,21 @@ Keyframe makeKeyframe(int64_t index, const TrackedFrame& frame, const Pose& pose
     if (f.depth_m > 0.0f) kf.depths[f.id] = f.depth_m;
   }
   return kf;
+}
+
+KeyframeObservation observation(int64_t point, const Eigen::Vector2d& normalized, double depth) {
+  return {point, static_cast<float>(normalized.x()), static_cast<float>(normalized.y()), static_cast<float>(depth)};
+}
+
+// The feature tracks a keyframe observed, with their depths.
+std::vector<KeyframeObservation> trackObservations(const Keyframe& kf) {
+  std::vector<KeyframeObservation> out;
+  out.reserve(kf.observations.size());
+  for (const auto& [id, observed] : kf.observations) {
+    const auto depth = kf.depths.find(id);
+    out.push_back(observation(id, observed, depth != kf.depths.end() ? depth->second : 0.0));
+  }
+  return out;
 }
 
 // Point in the camera frame from a normalized observation and its sensor depth (z).
@@ -168,6 +184,10 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"loop_min_inliers", [&](const YAML::Node& n) { c.loop_min_inliers = n.as<int>(); }},
       {"loop_max_drift_chi2", [&](const YAML::Node& n) { c.loop_max_drift_chi2 = n.as<double>(); }},
       {"loop_min_shift_m", [&](const YAML::Node& n) { c.loop_min_shift_m = n.as<double>(); }},
+      {"global_ba", [&](const YAML::Node& n) { c.global_ba = n.as<bool>(); }},
+      {"global_ba_iterations", [&](const YAML::Node& n) { c.global_ba_iterations = n.as<int>(); }},
+      {"global_ba_max_observations", [&](const YAML::Node& n) { c.global_ba_max_observations = n.as<int>(); }},
+      {"global_ba_max_seconds", [&](const YAML::Node& n) { c.global_ba_max_seconds = n.as<double>(); }},
   };
   YAML::Node root;
   try {
@@ -592,6 +612,7 @@ MonocularOdometry::BaJobResult MonocularOdometry::runBaJob(WindowOptimizer& opti
     job.fixed_keyframes.erase(job.keyframes.front().index);
     result.removed_keyframes.push_back(job.keyframes.front().index);
     result.removed_poses.push_back(job.keyframes.front().cam_from_world);
+    if (job.keep_observations) result.removed_cleaned.push_back(std::move(job.keyframes.front()));
     job.keyframes.pop_front();
   }
   result.keyframes = std::move(job.keyframes);
@@ -626,7 +647,13 @@ void MonocularOdometry::mergeBa(BaJobResult result) {
     const int64_t removed = result.removed_keyframes[r];
     while (!keyframes_.empty() && keyframes_.front().index <= removed) {
       // A keyframe leaves with its last optimized pose.
-      if (keyframes_.front().index == removed) keyframes_.front().cam_from_world = result.removed_poses[r];
+      if (keyframes_.front().index == removed) {
+        keyframes_.front().cam_from_world = result.removed_poses[r];
+        if (!result.removed_cleaned.empty()) {
+          keyframes_.front().observations = std::move(result.removed_cleaned[r].observations);
+          keyframes_.front().depths = std::move(result.removed_cleaned[r].depths);
+        }
+      }
       retireKeyframe(keyframes_.front());
       fixed_keyframes_.erase(keyframes_.front().index);
       keyframes_.pop_front();
@@ -680,6 +707,7 @@ void MonocularOdometry::maybeStartBa(OdometryResult* result) {
                   : std::unordered_set<int64_t>{keyframes_[0].index, keyframes_[1].index};
   job.max_keyframes = config_.max_keyframes;
   job.marginalize = config_.ba.enable_marginalization;
+  job.keep_observations = keepObservations();
   // The landmarks the window refers to; the others are no longer needed.
   if (!anchors_.empty()) {
     std::unordered_map<int64_t, LandmarkAnchor> referenced;
@@ -1344,7 +1372,11 @@ bool MonocularOdometry::pollLandmarks(OdometryResult* result, bool wait) {
   if (!landmark_job_.valid()) return false;
   if (!wait && landmark_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
   LandmarkResult done = landmark_job_.get();
-  if (result) reportLandmarks(std::move(done), result);
+  if (result) {
+    reportLandmarks(std::move(done), result);
+  } else {
+    storeObservations(done.keyframe, done.observations);  // valid whatever happens to the map
+  }
   return true;
 }
 
@@ -1358,6 +1390,7 @@ void MonocularOdometry::reportLandmarks(LandmarkResult done, OdometryResult* res
     } else {
       applyAlignment(a, result);
     }
+    storeObservations(done.keyframe, a.observations);  // first, as for a loop below
     // The landmarks found by this update were made in the new segment's frame.
     for (FoundLandmark& f : done.found) {
       if (!current_moves) break;
@@ -1366,8 +1399,14 @@ void MonocularOdometry::reportLandmarks(LandmarkResult done, OdometryResult* res
     }
   }
   if (done.loop.found && done.epoch == landmark_epoch_) {
-    if (applyLoopClosure(done.loop, result)) done.found.clear();  // anchors will be re-matched cleanly in the corrected frame
+    if (applyLoopClosure(done.loop, result)) {
+      done.found.clear();  // anchors will be re-matched cleanly in the corrected frame
+      // First, because the first observation of a landmark in a keyframe counts: the search with the
+      // drifted pose may have put the same landmark on another keypoint.
+      storeObservations(done.loop.current_keyframe, done.loop.observations);
+    }
   }
+  storeObservations(done.keyframe, done.observations);
   for (const FoundLandmark& f : done.found) {
     const auto kf = std::find_if(keyframes_.begin(), keyframes_.end(),
                                  [&](const Keyframe& k) { return k.index == f.keyframe; });
@@ -1389,6 +1428,7 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
   const auto start = std::chrono::steady_clock::now();
   LandmarkResult out;
   out.epoch = job.epoch;
+  out.keyframe = job.keyframe;
   const KeyframeOrb orb = detectKeyframeOrb(job.gray, job.depth_m);
   std::vector<bool> matched(orb.keypoints.size(), false);
   std::vector<Eigen::Vector2d> projected;
@@ -1449,6 +1489,7 @@ MonocularOdometry::LandmarkResult MonocularOdometry::runLandmarkJob(const Landma
     p.created_keyframe = job.keyframe;
     p.last_keyframe = job.keyframe;
     p.last_timestamp_ns = job.timestamp_ns;
+    if (keepObservations()) out.observations.push_back(observation(next_landmark_id_, orb.normalized[k], orb.depth[k]));
     inactive_[next_landmark_id_++] = p;
     ++created;
   };
@@ -1604,11 +1645,12 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> image;
   std::vector<size_t> matched_kp;
-  std::vector<int64_t> matched_created;
+  std::vector<int64_t> matched_created, matched_id;
   for (const auto& k : nearest) {
     if (k.empty() || k[0].distance > config_.align_max_hamming) continue;
     if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
-    const InactivePoint& landmark = old_landmarks.at((*old_ids)[static_cast<size_t>(k[0].trainIdx)]);
+    const int64_t id = (*old_ids)[static_cast<size_t>(k[0].trainIdx)];
+    const InactivePoint& landmark = old_landmarks.at(id);
     const Eigen::Vector3d& X = landmark.position;
     const size_t kp_idx = keypoint_of[static_cast<size_t>(k[0].queryIdx)];
     const Eigen::Vector2d& n = orb.normalized[kp_idx];
@@ -1616,6 +1658,7 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(
     image.emplace_back(n.x(), n.y());
     matched_kp.push_back(kp_idx);
     matched_created.push_back(landmark.created_keyframe);
+    matched_id.push_back(id);
   }
   found.matches = static_cast<int>(object.size());
   if (found.matches < config_.align_min_matches) return found;
@@ -1733,6 +1776,12 @@ MonocularOdometry::Alignment MonocularOdometry::alignWithPrevious(
   }
   found.current_keyframe = job.keyframe;
   found.cam_from_old = entry.cam_from_old;
+  if (keepObservations()) {
+    for (int i : inliers) {
+      const size_t kp = matched_kp[static_cast<size_t>(i)];
+      found.observations.push_back(observation(matched_id[static_cast<size_t>(i)], orb.normalized[kp], orb.depth[kp]));
+    }
+  }
   found.scale = scale;
   found.R = R;
   found.t = t;
@@ -1996,7 +2045,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   std::vector<cv::Point3d> object;
   std::vector<cv::Point2d> image;
   std::vector<size_t> matched_kp;
-  std::vector<int64_t> matched_kf;
+  std::vector<int64_t> matched_kf, matched_id;
   for (const auto& k : nearest) {
     if (k.empty() || k[0].distance > config_.align_max_hamming) continue;
     if (k.size() > 1 && k[0].distance >= 0.8f * k[1].distance) continue;
@@ -2007,6 +2056,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
     image.emplace_back(n.x(), n.y());
     matched_kp.push_back(kp_idx);
     matched_kf.push_back(lm.created_keyframe);
+    matched_id.push_back(old_ids[static_cast<size_t>(k[0].trainIdx)]);
   }
   // What the current pose explains (the places just passed) is no evidence of drift.
   constexpr double kExplainedPx = 10.0;
@@ -2017,6 +2067,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
     image[i] = image[evidence[i]];
     matched_kp[i] = matched_kp[evidence[i]];
     matched_kf[i] = matched_kf[evidence[i]];
+    matched_id[i] = matched_id[evidence[i]];
   }
   object.resize(evidence.size());
   image.resize(evidence.size());
@@ -2107,6 +2158,12 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   detected.cam_from_old = cam_from_old;
   detected.inliers = cand.inliers;
   detected.shift_m = shift_m;
+  if (keepObservations()) {
+    for (int i : inliers) {
+      const size_t kp = matched_kp[static_cast<size_t>(i)];
+      detected.observations.push_back(observation(matched_id[static_cast<size_t>(i)], orb.normalized[kp], orb.depth[kp]));
+    }
+  }
   loop_candidates_.clear();
   return detected;
 }
@@ -2420,6 +2477,7 @@ void MonocularOdometry::searchInactive(const LandmarkJob& job, const KeyframeOrb
       f.depth = orb.depth[k];
       out->found.push_back(f);
     }
+    if (keepObservations()) out->observations.push_back(observation(candidate.id, match.observed, orb.depth[k]));
     (*matched)[k] = true;
     ++point.found;
     point.descriptor = orb.keypoints[k].descriptor;
@@ -2538,11 +2596,94 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
   return true;
 }
 
-void MonocularOdometry::retireKeyframe(const Keyframe& kf) { retired_keyframes_[kf.index] = kf.cam_from_world; }
+void MonocularOdometry::retireKeyframe(const Keyframe& kf) {
+  retired_keyframes_[kf.index] = kf.cam_from_world;
+  if (keepObservations()) storeObservations(kf.index, trackObservations(kf));
+}
+
+void MonocularOdometry::storeObservations(int64_t keyframe, const std::vector<KeyframeObservation>& observations) {
+  if (observations.empty()) return;
+  auto& stored = stored_observations_[keyframe];
+  stored.insert(stored.end(), observations.begin(), observations.end());
+  stored_count_ += observations.size();
+  const auto limit = static_cast<size_t>(std::max(config_.global_ba_max_observations, 0));
+  if (stored_count_ <= limit) return;
+  const auto erase = [&](auto it) {
+    stored_count_ -= it->second.size();
+    return stored_observations_.erase(it);
+  };
+  // First the maps that can never come back: neither the current one nor in the archive.
+  for (auto it = stored_observations_.begin(); it != stored_observations_.end();) {
+    const bool archived = std::any_of(archive_.begin(), archive_.end(), [&](const ArchivedMap& m) {
+      return std::any_of(m.ranges.begin(), m.ranges.end(),
+                         [&](const KeyframeRange& r) { return it->first >= r.first && it->first <= r.last; });
+    });
+    it = archived || inCurrentMap(it->first) ? std::next(it) : erase(it);
+  }
+  // Then thinned out evenly, because a keyframe without observations follows its neighbours: the one
+  // between the closest two goes, the oldest of several.
+  while (stored_count_ > limit && stored_observations_.size() > 2) {
+    auto closest = stored_observations_.end();
+    int64_t gap = std::numeric_limits<int64_t>::max();
+    for (auto it = std::next(stored_observations_.begin()); std::next(it) != stored_observations_.end(); ++it) {
+      const int64_t between = std::next(it)->first - std::prev(it)->first;
+      if (between >= gap) continue;
+      gap = between;
+      closest = it;
+    }
+    erase(closest);
+  }
+}
 
 void MonocularOdometry::finishOptimization() {
   pollBa(nullptr, true);
-  pollLandmarks(nullptr, true);
+  // The last landmark update may hold observations and a loop that the global optimization needs.
+  OdometryResult last;
+  pollLandmarks(keepObservations() ? &last : nullptr, true);
+  if (keepObservations() && global_ba_until_ != next_keyframe_index_) {
+    global_ba_until_ = next_keyframe_index_;
+    runGlobalBa();
+  }
+}
+
+void MonocularOdometry::runGlobalBa() {
+  std::map<int64_t, Pose> poses;
+  for (const auto& [index, pose] : retired_keyframes_) {
+    if (inCurrentMap(index)) poses[index] = pose;
+  }
+  for (const auto& kf : keyframes_) poses[kf.index] = kf.cam_from_world;
+
+  std::vector<GlobalBaObservation> observations;
+  const auto add = [&](int64_t keyframe, const std::vector<KeyframeObservation>& stored) {
+    if (!poses.count(keyframe)) return;  // in another map
+    for (const auto& o : stored) observations.push_back({keyframe, o.point, Eigen::Vector2d(o.x, o.y), o.depth});
+  };
+  for (const auto& [index, stored] : stored_observations_) add(index, stored);
+  for (const auto& kf : keyframes_) add(kf.index, trackObservations(kf));  // not stored yet
+  std::stable_sort(observations.begin(), observations.end(),
+                   [](const auto& a, const auto& b) { return a.keyframe < b.keyframe; });
+
+  GlobalBaConfig config;
+  config.focal_px = focal_px_;
+  config.huber_px = config_.ba.huber_px;
+  config.outlier_px = config_.ba.outlier_px;
+  config.depth_noise_a = config_.ba.depth_noise_a;
+  config.depth_noise_b = config_.ba.depth_noise_b;
+  config.iterations = config_.global_ba_iterations;
+  config.num_threads = config_.ba.num_threads;
+  config.max_seconds = config_.global_ba_max_seconds;
+
+  // Positions from the measurements and today's poses: tracked points are gone from the map by now,
+  // and the landmarks were placed with poses that have been optimized since.
+  GlobalBaResult result;
+  try {
+    result = globalBundleAdjustment(poses, pointsFromDepth(poses, observations), observations, config);
+  } catch (const std::exception& e) {  // out of memory on a very long run: the poses stay as they are
+    result.stats.ran = true;
+    result.stats.termination = e.what();
+  }
+  global_ba_stats_ = result.stats;
+  global_ba_poses_ = std::move(result.poses);  // empty if it failed
 }
 
 bool MonocularOdometry::keyframePose(int64_t index, Pose* cam_from_world) const {
@@ -2564,7 +2705,12 @@ bool MonocularOdometry::refinedPose(int64_t reference_keyframe, const Pose& cam_
     return true;
   }
   Pose reference;
-  if (!keyframePose(reference_keyframe, &reference)) return false;
+  const auto optimized = global_ba_poses_.find(reference_keyframe);
+  if (optimized != global_ba_poses_.end() && global_ba_until_ == next_keyframe_index_) {
+    reference = optimized->second;
+  } else if (!keyframePose(reference_keyframe, &reference)) {
+    return false;
+  }
   *cam_from_world = compose(cam_from_reference, reference);
   return true;
 }

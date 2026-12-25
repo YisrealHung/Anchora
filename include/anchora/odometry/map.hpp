@@ -53,6 +53,14 @@ struct Keyframe {
   std::unordered_map<int64_t, double> landmark_depths;                 // landmark id -> sensor depth (m)
 };
 
+// An observation kept for the global bundle adjustment after its keyframe left the window. Only
+// measurements, nothing in world coordinates: they stay valid when the map is moved.
+struct KeyframeObservation {
+  int64_t point = 0;             // track id or landmark id
+  float x = 0.0f, y = 0.0f;      // normalized coordinates
+  float depth = 0.0f;            // sensor depth (m), 0 = none
+};
+
 // An ORB landmark as the window optimization sees it: a point with a Gaussian prior at the
 // position the older map gives it (information already scaled by the prior weight), or
 // held fixed there.

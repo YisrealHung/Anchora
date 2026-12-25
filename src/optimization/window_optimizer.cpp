@@ -1,6 +1,8 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 #include "anchora/optimization/window_optimizer.hpp"
 
+#include "ba_residuals.hpp"
+
 #include <Eigen/Dense>
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
@@ -17,53 +19,6 @@ namespace anchora {
 namespace {
 
 using Vector6d = Eigen::Matrix<double, 6, 1>;
-
-// Pixel reprojection error of a world point in a keyframe; pose = [angle-axis, t].
-struct ReprojectionError {
-  ReprojectionError(const Eigen::Vector2d& observed, double focal) : observed_(observed), focal_(focal) {}
-
-  template <typename T>
-  bool operator()(const T* pose, const T* point, T* residual) const {
-    T p[3];
-    ceres::AngleAxisRotatePoint(pose, point, p);
-    p[0] += pose[3];
-    p[1] += pose[4];
-    p[2] += pose[5];
-    if (p[2] < T(1e-6)) return false;
-    residual[0] = T(focal_) * (p[0] / p[2] - T(observed_.x()));
-    residual[1] = T(focal_) * (p[1] / p[2] - T(observed_.y()));
-    return true;
-  }
-
-  static ceres::CostFunction* create(const Eigen::Vector2d& observed, double focal) {
-    return new ceres::AutoDiffCostFunction<ReprojectionError, 2, 6, 3>(new ReprojectionError(observed, focal));
-  }
-
-  Eigen::Vector2d observed_;
-  double focal_;
-};
-
-// Depth of a world point in a keyframe against the sensor measurement, in standard
-// deviations of the measurement (the reprojection residual is in pixels, i.e. in
-// standard deviations of a 1 px feature error, so the two add up consistently).
-struct DepthError {
-  DepthError(double measured, double sigma) : measured_(measured), sigma_(sigma) {}
-
-  template <typename T>
-  bool operator()(const T* pose, const T* point, T* residual) const {
-    T p[3];
-    ceres::AngleAxisRotatePoint(pose, point, p);
-    residual[0] = (p[2] + pose[5] - T(measured_)) / T(sigma_);
-    return true;
-  }
-
-  static ceres::CostFunction* create(double measured, double sigma) {
-    return new ceres::AutoDiffCostFunction<DepthError, 1, 6, 3>(new DepthError(measured, sigma));
-  }
-
-  double measured_;
-  double sigma_;
-};
 
 // Gaussian prior on a point: r = U (X - X0) with U^T U the information.
 struct PositionPrior {

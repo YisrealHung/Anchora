@@ -474,6 +474,16 @@ int main(int argc, char** argv) {
       }
       std::cout << "refined trajectory written to " << args.get("refined-trajectory") << "\n";
     }
+    if (odometry.globalBaStats().ran) {
+      const GlobalBaStats& g = odometry.globalBaStats();
+      std::cout << "global BA              " << (g.success ? "applied" : "FAILED, not applied") << " (" << g.termination
+                << "), " << g.iterations << " iterations, cost " << std::setprecision(1) << g.initial_cost << " -> "
+                << g.final_cost << ", " << g.poses << " poses, " << g.points << " points, "
+                << g.observations << " observations (" << g.removed << " removed), " << g.pose_edges
+                << " pose edges, reprojection RMS " << std::setprecision(3) << g.rms_before_px << " -> "
+                << g.rms_after_px << " px, mean depth residual " << 1000.0 * g.depth_bias_before_m << " -> "
+                << 1000.0 * g.depth_bias_after_m << " mm, " << std::setprecision(0) << g.ms << " ms\n";
+    }
     if (depth_check) check.print();
     return 0;
   } catch (const std::exception& e) {

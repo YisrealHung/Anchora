@@ -8,12 +8,15 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 
 namespace anchora {
 namespace {
@@ -628,6 +631,14 @@ StampedPose outAndBack(int i) {
 }
 
 struct ReuseRun {
+  // By keyframe, as kept for the global bundle adjustment at the end of the run.
+  std::map<int64_t, std::vector<KeyframeObservation>> stored;
+  std::vector<int64_t> window;           // keyframes still in the window then
+  int64_t loop_keyframe = -1;            // where the first loop was closed ...
+  int loop_inliers = 0;                  // ... and with how many matches
+  GlobalBaStats global_ba;
+  bool finishing_again_changes = false;  // finishOptimization() a second time
+  TrajectorySegment refined;
   int keyframes = 0, accepted = 0, correct = 0, lost = 0;
   // Accepted for landmarks last seen more than 2 s earlier: found again after leaving the
   // window, not just kept from the previous keyframe.
@@ -652,6 +663,7 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
   std::map<int64_t, StampedPose> truth;  // by timestamp
   int64_t swap_ns = -1;
   ReuseRun run;
+  std::vector<OdometryResult> posed;
   for (int i = 0; i < frames; ++i) {
     const StampedPose pose = path(i);
     truth[pose.timestamp_ns] = pose;
@@ -664,6 +676,11 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
     if (r.has_pose) {
       run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
       run.truth.push_back(pose);
+      posed.push_back(r);
+    }
+    if (r.loop_closed && run.loop_keyframe < 0) {
+      run.loop_keyframe = odometry.keyframes().back().index;
+      run.loop_inliers = r.loop_inliers;
     }
     run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
     run.loops_closed += r.loop_closed ? 1 : 0;
@@ -688,6 +705,21 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
     }
   }
   run.counts = odometry.reuseCounts();
+  odometry.finishOptimization();
+  run.stored = odometry.storedObservations();
+  run.global_ba = odometry.globalBaStats();
+  for (const Keyframe& kf : odometry.keyframes()) run.window.push_back(kf.index);
+  for (const OdometryResult& r : posed) {
+    Pose refined;
+    EXPECT_TRUE(odometry.refinedPose(r.reference_keyframe, r.cam_from_reference, &refined));
+    run.refined.push_back(worldFromCam(r.timestamp_ns, refined));
+  }
+  odometry.finishOptimization();
+  for (size_t k = 0; k < posed.size(); ++k) {
+    Pose again;
+    odometry.refinedPose(posed[k].reference_keyframe, posed[k].cam_from_reference, &again);
+    if (worldFromCam(0, again).p != run.refined[k].p) run.finishing_again_changes = true;
+  }
   return run;
 }
 
@@ -741,6 +773,132 @@ TEST(MonocularOdometry, RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike) {
   EXPECT_EQ(closed, 0);
   EXPECT_GT(rejected, 0);
   EXPECT_LT(ate, 0.05);
+}
+
+constexpr int64_t kFirstLandmarkId = int64_t{1} << 40;
+
+TEST(MonocularOdometry, GlobalBaUsesTheObservationsOfRetiredKeyframes) {
+  OdometryConfig config = synchronous();
+  config.ba.num_threads = 1;  // reproducible bit for bit
+  config.global_ba = false;
+  const ReuseRun off = runWall(config, outAndBack, 240);
+  EXPECT_TRUE(off.stored.empty());
+  EXPECT_FALSE(off.global_ba.ran);
+  config.global_ba = true;
+  const ReuseRun on = runWall(config, outAndBack, 240);
+
+  // Every keyframe that left the window kept its tracks and its landmarks.
+  int retired = 0, both = 0;
+  std::map<int64_t, int> landmark_views;
+  for (const auto& [index, observations] : on.stored) {
+    int tracks = 0, landmarks = 0;
+    for (const KeyframeObservation& o : observations) {
+      ++(o.point >= kFirstLandmarkId ? landmarks : tracks);
+      if (o.point >= kFirstLandmarkId) ++landmark_views[o.point];
+    }
+    if (std::count(on.window.begin(), on.window.end(), index)) continue;
+    ++retired;
+    both += tracks > 50 && landmarks > 50 ? 1 : 0;
+  }
+  const auto seen_again =
+      std::count_if(landmark_views.begin(), landmark_views.end(), [](const auto& e) { return e.second >= 2; });
+  // The run itself is the same; only the refined trajectory is optimized once more.
+  ASSERT_EQ(on.estimate.size(), off.estimate.size());
+  double online_change = 0.0;
+  for (size_t k = 0; k < on.estimate.size(); ++k) {
+    online_change = std::max(online_change, (on.estimate[k].p - off.estimate[k].p).norm());
+  }
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const double with = evaluateSegment(on.refined, on.truth, rigid).ate_rmse_m;
+  const double without = evaluateSegment(off.refined, off.truth, rigid).ate_rmse_m;
+  std::printf("[ odometry ] global BA: %d of %d retired keyframes kept both kinds, %d landmarks seen again, %s, "
+              "refined ATE %.5f m (without %.5f m)\n",
+              both, retired, static_cast<int>(seen_again), on.global_ba.termination.c_str(), with, without);
+  EXPECT_GT(retired, 10);
+  EXPECT_EQ(both, retired);
+  EXPECT_GT(seen_again, 100);
+  EXPECT_EQ(online_change, 0.0);
+  EXPECT_TRUE(on.global_ba.success);
+  EXPECT_LT(with, without);
+  EXPECT_FALSE(on.finishing_again_changes);
+}
+
+TEST(MonocularOdometry, GlobalBaKeepsTheMatchesOfAClosedLoop) {
+  // The lookalike wall without the drift check closes a (false) loop: what counts here is that the
+  // matches behind it became observations of the keyframe that closed it.
+  const auto along = [](int i) {
+    StampedPose p;
+    p.timestamp_ns = stamp(i);
+    p.p = Eigen::Vector3d(-1.0 + std::min(0.5 * i / kFps, 4.0), 0.03 * std::sin(1.1 * i / kFps), 0.0);
+    return p;
+  };
+  OdometryConfig config = synchronous();
+  config.loop_min_gap = 15;
+  config.loop_max_drift_chi2 = 0.0;
+  config.global_ba = true;
+  const ReuseRun run = runWall(config, along, 300, -1, true);
+  ASSERT_GE(run.loop_keyframe, 0);
+  std::unordered_set<int64_t> old;
+  for (const auto& [index, observations] : run.stored) {
+    if (index > run.loop_keyframe - config.loop_min_gap) continue;
+    for (const KeyframeObservation& o : observations) old.insert(o.point);
+  }
+  int across = 0;
+  for (const KeyframeObservation& o : run.stored.at(run.loop_keyframe)) {
+    across += o.point >= kFirstLandmarkId && old.count(o.point) ? 1 : 0;
+  }
+  std::printf("[ odometry ] closing keyframe %d observes %d landmarks from before the loop, %d matches closed it\n",
+              static_cast<int>(run.loop_keyframe), across, run.loop_inliers);
+  EXPECT_GE(across, run.loop_inliers);
+}
+
+TEST(MonocularOdometry, GlobalBaObservationsStayWithinTheLimit) {
+  OdometryConfig config = synchronous();
+  config.global_ba = true;
+  config.global_ba_max_observations = 5000;
+  const ReuseRun run = runWall(config, outAndBack, 240);
+  size_t stored = 0;
+  for (const auto& entry : run.stored) stored += entry.second.size();
+  std::printf("[ odometry ] limited to 5000 observations: %zu kept, %d poses, %s\n", stored, run.global_ba.poses,
+              run.global_ba.termination.c_str());
+  EXPECT_LE(stored, 5000u);
+  EXPECT_GT(stored, 2500u);
+  EXPECT_TRUE(run.global_ba.success);  // keyframes without observations follow their neighbours
+}
+
+TEST(MonocularOdometry, GlobalBaThinsOutTheObservationsEvenly) {
+  OdometryConfig config = synchronous();
+  config.global_ba = true;
+  const auto count = [](const ReuseRun& run) {
+    size_t n = 0;
+    for (const auto& entry : run.stored) n += entry.second.size();
+    return n;
+  };
+  const ReuseRun all = runWall(config, outAndBack, 240);
+  config.global_ba_max_observations = static_cast<int>(0.6 * static_cast<double>(count(all)));
+  const ReuseRun thinned = runWall(config, outAndBack, 240);
+  int64_t longest = 0, last = 0;  // keyframes in a row that lost their observations
+  for (const auto& entry : thinned.stored) {
+    longest = std::max(longest, entry.first - last - 1);
+    last = entry.first;
+  }
+  std::printf("[ odometry ] thinned out from %zu to %zu observations: %zu of %zu keyframes, at most %d in a row without\n",
+              count(all), count(thinned), thinned.stored.size(), all.stored.size(), static_cast<int>(longest));
+  EXPECT_LE(count(thinned), static_cast<size_t>(config.global_ba_max_observations));
+  EXPECT_LT(thinned.stored.size(), all.stored.size());
+  EXPECT_LE(longest, 2);
+}
+
+TEST(MonocularOdometry, GlobalBaSettingsAreReadFromTheFile) {
+  const std::string path = ::testing::TempDir() + "global_ba.yaml";
+  std::ofstream(path) << "global_ba: true\nglobal_ba_iterations: 7\n"
+                         "global_ba_max_observations: 9\nglobal_ba_max_seconds: 1.5\n";
+  const OdometryConfig config = loadOdometryConfig(path);
+  EXPECT_TRUE(config.global_ba);
+  EXPECT_EQ(config.global_ba_iterations, 7);
+  EXPECT_EQ(config.global_ba_max_observations, 9);
+  EXPECT_EQ(config.global_ba_max_seconds, 1.5);
 }
 
 TEST(MonocularOdometry, MapReuseDoesNotDuplicateLandmarksOfAStaticView) {
@@ -891,6 +1049,7 @@ TEST(MonocularOdometry, RefinedTrajectoryFollowsTheKeyframes) {
   // Without optimization the keyframes never move: the refined trajectory is the online one.
   OdometryConfig no_ba = synchronous();
   no_ba.ba.enable_ba = false;
+  no_ba.global_ba = false;
   const OnlineAndRefined fixed = runOnlineAndRefined(no_ba);
   ASSERT_EQ(fixed.online.size(), fixed.refined.size());
   double largest = 0.0;
@@ -1073,6 +1232,11 @@ struct ArchiveRun {
   int lost = 0, aligned = 0, last_segment = 0;
   size_t outside = 0;  // poses that are not in the final map
   double ate_m = 0.0;
+  int64_t last_before_loss = -1, aligned_keyframe = -1;  // the first ones
+  std::map<int64_t, std::vector<KeyframeObservation>> stored;
+  GlobalBaStats global_ba;
+  TrajectorySegment refined;
+  std::vector<bool> in_map;
 };
 
 ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::function<double(int)>& x,
@@ -1106,6 +1270,8 @@ ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::f
     const OdometryResult r = odometry.process(f);
     run.lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
     run.aligned += r.aligned ? 1 : 0;
+    if (r.aligned && run.aligned_keyframe < 0) run.aligned_keyframe = r.reference_keyframe;
+    if (r.has_pose && run.lost == 0) run.last_before_loss = r.reference_keyframe;
     run.last_segment = r.segment;
     if (r.has_pose) posed.push_back({pose, r.reference_keyframe, r.cam_from_reference});
   }
@@ -1115,12 +1281,16 @@ ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::f
     Pose cam_from_world;
     if (!odometry.refinedPose(p.keyframe, p.cam_from_keyframe, &cam_from_world)) continue;
     if (!odometry.inCurrentMap(p.keyframe)) ++run.outside;
+    run.in_map.push_back(odometry.inCurrentMap(p.keyframe));
     estimate.push_back(worldFromCam(p.truth.timestamp_ns, cam_from_world));
     truth.push_back(p.truth);
   }
   EvaluationOptions rigid;
   rigid.with_scale = false;
   run.ate_m = evaluateSegment(estimate, truth, rigid).ate_rmse_m;
+  run.refined = estimate;
+  run.stored = odometry.storedObservations();
+  run.global_ba = odometry.globalBaStats();
   return run;
 }
 
@@ -1187,6 +1357,82 @@ TEST(MonocularOdometry, RgbdMergesANewerMapIntoTheOlderFrame) {
   EXPECT_EQ(run.aligned, 2);
   EXPECT_EQ(run.outside, 0u);
   EXPECT_LT(run.ate_m, 0.05);
+}
+
+TEST(MonocularOdometry, GlobalBaTiesMergedMapsAndLeavesTheOthersAlone) {
+  // As above: the first map is found again among others that stay lost.
+  const auto x = [](int i) { return i < 60 ? -1.2 + 0.01 * i : std::max(-1.1, 3.0 - 0.02 * std::max(0, i - 140)); };
+  const auto blind = [](int i) { return i >= 60 && i < 80; };
+  OdometryConfig config = archiveConfig();
+  config.align_max_keyframes = 5;
+  config.global_ba = true;
+  const ArchiveRun merged = runWithArchive(config, 380, x, blind);
+  ASSERT_EQ(merged.aligned, 1);
+  // The keyframe that found the lost map observes its landmarks.
+  std::unordered_set<int64_t> old;
+  for (const auto& [index, observations] : merged.stored) {
+    if (index > merged.last_before_loss) continue;
+    for (const KeyframeObservation& o : observations) old.insert(o.point);
+  }
+  int64_t first = -1;
+  int across = 0;
+  for (const auto& [index, observations] : merged.stored) {
+    if (index <= merged.last_before_loss) continue;
+    across = static_cast<int>(std::count_if(observations.begin(), observations.end(), [&](const KeyframeObservation& o) {
+      return o.point >= kFirstLandmarkId && old.count(o.point) > 0;
+    }));
+    if (across == 0) continue;
+    first = index;
+    break;
+  }
+  std::printf("[ odometry ] global BA over merged maps: %d old landmarks in keyframe %d, merged at %d, ATE %.4f m, %s\n",
+              across, static_cast<int>(first), static_cast<int>(merged.aligned_keyframe), merged.ate_m,
+              merged.global_ba.termination.c_str());
+  EXPECT_LE(first, merged.aligned_keyframe);
+  EXPECT_GE(across, config.align_min_inliers);
+  EXPECT_TRUE(merged.global_ba.success);
+  EXPECT_EQ(merged.outside, 0u);
+  EXPECT_LT(merged.ate_m, 0.05);
+
+  // The camera never comes back: two maps, and only the last one is optimized.
+  config.ba.num_threads = 1;  // reproducible bit for bit
+  const ArchiveRun on = runWithArchive(config, 150, x, blind);
+  config.global_ba = false;
+  const ArchiveRun off = runWithArchive(config, 150, x, blind);
+  ASSERT_TRUE(on.global_ba.success);
+  ASSERT_EQ(on.refined.size(), off.refined.size());
+  ASSERT_GT(on.outside, 0u);
+  double inside = 0.0, outside = 0.0;
+  for (size_t k = 0; k < on.refined.size(); ++k) {
+    double& change = on.in_map[k] ? inside : outside;
+    change = std::max(change, (on.refined[k].p - off.refined[k].p).norm());
+  }
+  EXPECT_EQ(outside, 0.0);
+  EXPECT_GT(inside, 0.0);
+}
+
+TEST(MonocularOdometry, GlobalBaGetsTheLandmarksOfTheLastKeyframe) {
+  // The run ends while the background still works on the last keyframe.
+  OdometryConfig config;
+  config.reuse_mode = "rgbd";
+  config.global_ba = true;
+  TexturedWall wall(51);
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  odometry.enableDepth(kinectNoise());
+  odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  int64_t last = -1;
+  for (int i = 0; i < 240 && last < 0; ++i) {
+    const OdometryResult r = odometry.process(wall.frame(outAndBack(i)));
+    if (i >= 60 && r.keyframe_inserted) last = odometry.keyframes().back().index;
+    std::this_thread::sleep_for(std::chrono::milliseconds(last < 0 ? 40 : 0));
+  }
+  ASSERT_GE(last, 0);
+  odometry.finishOptimization();
+  ASSERT_TRUE(odometry.storedObservations().count(last));
+  const auto& stored = odometry.storedObservations().at(last);
+  EXPECT_TRUE(std::any_of(stored.begin(), stored.end(), [](const auto& o) { return o.point >= kFirstLandmarkId; }));
+  EXPECT_TRUE(odometry.globalBaStats().success);
 }
 
 TEST(MonocularOdometry, DoesNotAlignWithoutAMatchingScene) {

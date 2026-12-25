@@ -11,6 +11,7 @@
 #include "anchora/geometry/two_view.hpp"
 #include "anchora/initialization/monocular_initializer.hpp"
 #include "anchora/odometry/map.hpp"
+#include "anchora/optimization/global_ba.hpp"
 #include "anchora/optimization/pose_graph.hpp"
 #include "anchora/optimization/window_optimizer.hpp"
 
@@ -21,6 +22,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -192,6 +194,14 @@ struct OdometryConfig {
   // Smaller corrections are not applied: detections only have to agree within 10 cm, so below that
   // a closure moves the map by its own noise (docs/validation/2026-12-24_rgbd_map_archive.md).
   double loop_min_shift_m = 0.10;
+  // RGB-D: finishOptimization() runs one bundle adjustment over every keyframe of the current map.
+  // It changes the refined trajectory only. The observations of all keyframes are kept for it.
+  bool global_ba = true;
+  int global_ba_iterations = 5;
+  // Above this many stored observations, keyframes evenly spread over the run lose theirs.
+  int global_ba_max_observations = 1500000;
+  // The solver stops after this time and keeps what it has.
+  double global_ba_max_seconds = 60.0;
 };
 
 // The defaults for monocular odometry: more ORB landmarks, and fewer of them dropped for being
@@ -344,7 +354,12 @@ class MonocularOdometry {
   // reference_keyframe, cam_from_reference) and that keyframe's latest pose, i.e. the pose
   // it had when it left the window, after every optimization it took part in. Call
   // finishOptimization() first so that a running optimization is merged.
+  // With global_ba it also runs the global bundle adjustment, once for the keyframes there are. Only
+  // refinedPose() uses the result, until the next keyframe: tracking and the map stay as they are.
   void finishOptimization();
+  const GlobalBaStats& globalBaStats() const { return global_ba_stats_; }
+  // By keyframe: the observations kept for the global bundle adjustment (empty without global_ba).
+  const std::map<int64_t, std::vector<KeyframeObservation>>& storedObservations() const { return stored_observations_; }
   bool keyframePose(int64_t index, Pose* cam_from_world) const;
   bool refinedPose(int64_t reference_keyframe, const Pose& cam_from_reference, Pose* cam_from_world) const;
   // Does the keyframe belong to the current map (including the maps merged with it)? Poses of
@@ -360,6 +375,7 @@ class MonocularOdometry {
     std::unordered_set<int64_t> fixed_keyframes;  // initialization keyframes, for marginalization
     int max_keyframes = 0;
     bool marginalize = true;
+    bool keep_observations = false;
     std::unordered_map<int64_t, LandmarkAnchor> anchors;
   };
   struct BaJobResult {
@@ -367,6 +383,7 @@ class MonocularOdometry {
     std::unordered_map<int64_t, MapPoint> map;
     std::vector<int64_t> removed_keyframes;  // marginalized or dropped, oldest first
     std::vector<Pose> removed_poses;          // their optimized poses
+    std::vector<Keyframe> removed_cleaned;    // with global_ba: the same without rejected observations
     BaStats stats;
   };
   static BaJobResult runBaJob(WindowOptimizer& optimizer, BaJob job);
@@ -476,6 +493,7 @@ class MonocularOdometry {
     // The match behind it: the current keyframe among the landmarks of an old one.
     int64_t target_keyframe = -1, current_keyframe = -1;
     Pose cam_from_old;
+    std::vector<KeyframeObservation> observations;  // with global_ba: the old landmarks behind it
   };
   struct LoopDetection {
     bool found = false;
@@ -484,9 +502,13 @@ class MonocularOdometry {
     Pose cam_from_old;
     int inliers = 0;
     double shift_m = 0.0;
+    std::vector<KeyframeObservation> observations;  // with global_ba: the old landmarks behind it
   };
   struct LandmarkResult {
     int epoch = 0;
+    int64_t keyframe = 0;
+    // With global_ba: every landmark matched or created in the keyframe.
+    std::vector<KeyframeObservation> observations;
     Alignment alignment;
     LoopDetection loop;
     int inactive = 0, visible = 0, candidates = 0;
@@ -605,6 +627,16 @@ class MonocularOdometry {
   // Keeps a keyframe's pose as it leaves the window (or the map is dropped).
   void retireKeyframe(const Keyframe& kf);
   std::unordered_map<int64_t, Pose> retired_keyframes_;
+
+  // --- Global bundle adjustment (RGB-D).
+  bool keepObservations() const { return config_.global_ba && rgbd_; }
+  void storeObservations(int64_t keyframe, const std::vector<KeyframeObservation>& observations);
+  void runGlobalBa();
+  std::map<int64_t, std::vector<KeyframeObservation>> stored_observations_;  // this thread only
+  size_t stored_count_ = 0;
+  int64_t global_ba_until_ = 0;  // next_keyframe_index_ when it ran
+  std::map<int64_t, Pose> global_ba_poses_;  // valid while global_ba_until_ is next_keyframe_index_
+  GlobalBaStats global_ba_stats_;
 
   OdometryConfig config_;
   double focal_px_;
