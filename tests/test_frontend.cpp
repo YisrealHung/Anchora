@@ -154,6 +154,48 @@ TEST(CpuKltTracker, DropsTracksInAnOccludedRegion) {
   EXPECT_LE(survived, static_cast<int>(0.2 * inside));
 }
 
+// Small near objects in front of a static background: everything within 6 px of an object's center
+// moves by 3 px, the rest of the KLT window does not move at all.
+double foregroundFlow(int refine_window) {
+  constexpr int kRadius = 6;
+  constexpr float kShift = 3.0f;
+  cv::Mat first = texture(640, 480, 21) * 0.5 + 60;
+  cv::Mat second = first.clone();
+  std::vector<cv::Point2f> centers;
+  for (int y = 60; y < 440; y += 60) {
+    for (int x = 60; x < 600; x += 60) {
+      for (const auto& [image, dx] : {std::make_pair(&first, 0), std::make_pair(&second, static_cast<int>(kShift))}) {
+        cv::circle(*image, cv::Point(x + dx, y), kRadius, cv::Scalar(20), cv::FILLED, cv::LINE_AA);
+        cv::circle(*image, cv::Point(x + dx, y), 2, cv::Scalar(240), cv::FILLED, cv::LINE_AA);
+      }
+      centers.emplace_back(static_cast<float>(x), static_cast<float>(y));
+    }
+  }
+  FrontendConfig config;
+  config.klt_refine_window = refine_window;
+  config.ransac_threshold_px = 100.0;  // the scene is not rigid
+  CpuKltTracker tracker(config, nullptr);
+  const auto before = byId(tracker.track({0, first}));
+  const auto after = byId(tracker.track({33'000'000, second}));
+  std::vector<double> flow;
+  for (const auto& [id, p] : before) {
+    const bool on_object = std::any_of(centers.begin(), centers.end(),
+                                       [&, q = p](const cv::Point2f& c) { return cv::norm(q - c) < 4.0; });
+    if (on_object && after.count(id)) flow.push_back(after.at(id).x - p.x);
+  }
+  EXPECT_GE(flow.size(), 15u);
+  if (flow.empty()) return 0.0;
+  std::sort(flow.begin(), flow.end());
+  std::printf("[ klt ] refine window %d: median flow %.3f of %.1f px (%zu tracks)\n", refine_window,
+              flow[flow.size() / 2], kShift, flow.size());
+  return flow[flow.size() / 2] / kShift;
+}
+
+TEST(CpuKltTracker, RefinementRemovesThePullOfTheBackground) {
+  EXPECT_LT(foregroundFlow(0), 0.99);  // the effect is there without it
+  EXPECT_NEAR(foregroundFlow(FrontendConfig{}.klt_refine_window), 1.0, 0.005);
+}
+
 TEST(CpuKltTracker, StaticSceneSkipsRansac) {
   const cv::Mat image = texture(640, 480, 7);
   CpuKltTracker tracker(FrontendConfig{}, pinhole());

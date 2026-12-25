@@ -19,6 +19,11 @@ struct FrontendConfig {
 
   // KLT
   int klt_window = 21;
+  // Second pass at full resolution with this smaller window, starting from the first pass's result:
+  // removes the pull of the background on features at depth edges. 0 disables it.
+  int klt_refine_window = 9;
+  // Tracks on which the two windows disagree are dropped only if at least this many others remain.
+  int klt_refine_min_tracks = 140;
   int klt_levels = 3;
   int klt_iterations = 30;
   double klt_epsilon = 0.01;

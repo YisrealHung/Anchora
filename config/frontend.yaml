@@ -8,6 +8,10 @@ quality_level: 0.01
 min_response: 1.0e-5
 border_px: 8
 klt_window: 21
+# second pass with a small window against the pull of the background; 0: off (monocular default)
+klt_refine_window: 9
+# tracks on which the two windows disagree are dropped only if this many others remain
+klt_refine_min_tracks: 140
 klt_levels: 3
 klt_iterations: 30
 klt_epsilon: 0.01

@@ -80,6 +80,8 @@ class IFeatureTracker {
 | min_response | 1e-5 | 絕對下限 |
 | border_px | 8 | 邊界內縮 |
 | klt_window | 21（單目 41） | LK 視窗邊長 |
+| klt_refine_window | 9（單目 0 = 關閉） | 第二次 LK 的小視窗，消除背景對深度邊緣特徵的拉扯（`docs/validation/2026-12-25_klt_window_bias.md`） |
+| klt_refine_min_tracks | 140 | 剩下的一致軌跡不少於此數時，才剔除大小視窗結果不一致的軌跡 |
 | klt_levels | 3（單目 4） | 金字塔層數（不含原圖） |
 | klt_iterations / klt_epsilon | 30 / 0.01 | LK 收斂條件 |
 | fb_threshold_px | 1.0（單目 2.0） | 前後向誤差上限 |

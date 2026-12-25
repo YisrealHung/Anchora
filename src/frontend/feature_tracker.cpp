@@ -27,6 +27,27 @@ double median(std::vector<double> values) {
   return *middle;
 }
 
+// The window around a feature often covers surfaces at different depths, which move differently
+// in the image. KLT assumes one motion for the whole window, so the background pulls the feature
+// back, and the camera seems to move less than it does (docs/validation/2026-12-25_klt_window_bias.md).
+// The large window is still needed to find the feature; a small one then settles its position.
+void refineTracks(const std::vector<cv::Mat>& previous_pyramid, const std::vector<cv::Mat>& pyramid, int window,
+                  const std::vector<cv::Point2f>& previous_points, const std::vector<uchar>& status,
+                  double max_correction_px, std::vector<cv::Point2f>* current_points) {
+  std::vector<cv::Point2f> fine = *current_points;
+  std::vector<uchar> fine_status;
+  std::vector<float> error;
+  cv::calcOpticalFlowPyrLK(previous_pyramid, pyramid, previous_points, fine, fine_status, error,
+                           cv::Size(window, window), 0,
+                           cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.003),
+                           cv::OPTFLOW_USE_INITIAL_FLOW);
+  for (size_t i = 0; i < fine.size(); ++i) {
+    if (status[i] && fine_status[i] && cv::norm(fine[i] - (*current_points)[i]) <= max_correction_px) {
+      (*current_points)[i] = fine[i];
+    }
+  }
+}
+
 }  // namespace
 
 CpuKltTracker::CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera)
@@ -126,14 +147,39 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
     // The backward pass must not start at the original positions (that would bias the
     // forward-backward check toward passing): it starts from the tracked positions, moved
     // back by the inverse rotation when a prior exists.
-    back_points = current_points;
-    if (flags == cv::OPTFLOW_USE_INITIAL_FLOW) {
-      for (size_t i = 0; i < current_points.size(); ++i) {
-        if (!predict(current_points[i], -dt, &back_points[i])) back_points[i] = current_points[i];
+    const auto trackBack = [&]() {
+      back_points = current_points;
+      if (flags == cv::OPTFLOW_USE_INITIAL_FLOW) {
+        for (size_t i = 0; i < current_points.size(); ++i) {
+          if (!predict(current_points[i], -dt, &back_points[i])) back_points[i] = current_points[i];
+        }
       }
+      cv::calcOpticalFlowPyrLK(pyramid, previous_pyramid_, current_points, back_points, back_status, error, window,
+                               config_.klt_levels, criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+    };
+    if (config_.klt_refine_window > 0) {
+      // Refined first, then checked with the large window: a track on which the two windows disagree
+      // sits on a depth edge and is dropped. Blurred frames have few tracks and the small window is
+      // less reliable there; then every track the large window follows is kept.
+      constexpr double kMaxCorrectionPx = 2.0, kMaxCorrectionFewTracksPx = 1.0;
+      const std::vector<cv::Point2f> coarse = current_points;
+      refineTracks(previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status, kMaxCorrectionPx,
+                   &current_points);
+      trackBack();
+      int consistent = 0;
+      for (size_t i = 0; i < current_points.size(); ++i) {
+        consistent += (status[i] && back_status[i] &&
+                       cv::norm(back_points[i] - previous_points[i]) <= config_.fb_threshold_px) ? 1 : 0;
+      }
+      if (consistent < config_.klt_refine_min_tracks) {
+        current_points = coarse;
+        trackBack();
+        refineTracks(previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status,
+                     kMaxCorrectionFewTracksPx, &current_points);
+      }
+    } else {
+      trackBack();
     }
-    cv::calcOpticalFlowPyrLK(pyramid, previous_pyramid_, current_points, back_points, back_status, error, window,
-                             config_.klt_levels, criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
 
     const float border = static_cast<float>(config_.border_px);
     std::vector<double> flow;

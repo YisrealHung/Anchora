@@ -17,7 +17,9 @@ cameras:
 # sigma(z) = 0.0012 + 0.0019 (z - 0.4)^2  ~  0.0012 + 0.0016 z^2 over 0.5-4 m.
 depth:
   registered_to: color
-  scale: 0.0002
+  # 1/5208, not the documented 1/5000: depths would be 4% larger and the trajectory too long; with 1/5208
+  # its scale is within 0.5% of the ground truth. The TUM2 settings of ORB-SLAM3 use the same factor.
+  scale: 0.000192012
   range: [0.5, 4.0]
   noise: { a: 0.0012, b: 0.0016 }
   source: tum_rgbd_website
