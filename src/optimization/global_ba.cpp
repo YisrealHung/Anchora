@@ -29,6 +29,17 @@ constexpr double kEdgeSigmaM = 0.05, kEdgeSigmaDeg = 2.0;
 // Enough to undo most of the bending, so that errors tell outliers from drift.
 constexpr int kFirstRoundIterations = 5;
 
+class CancelCallback : public ceres::IterationCallback {
+ public:
+  explicit CancelCallback(const std::atomic<bool>* cancel) : cancel_(cancel) {}
+  ceres::CallbackReturnType operator()(const ceres::IterationSummary&) override {
+    return cancel_ && *cancel_ ? ceres::SOLVER_ABORT : ceres::SOLVER_CONTINUE;
+  }
+
+ private:
+  const std::atomic<bool>* cancel_;
+};
+
 struct State {
   std::map<int64_t, Vector6d> poses;
   std::map<int64_t, Eigen::Vector3d> points;
@@ -135,7 +146,7 @@ void measure(const State& state, const std::vector<GlobalBaObservation>& observa
 GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
                                       const std::map<int64_t, Eigen::Vector3d>& points,
                                       const std::vector<GlobalBaObservation>& observations,
-                                      const GlobalBaConfig& config) {
+                                      const GlobalBaConfig& config, const std::atomic<bool>* cancel) {
   const auto start = std::chrono::steady_clock::now();
   GlobalBaResult result;
   GlobalBaStats& stats = result.stats;
@@ -159,6 +170,8 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
     }
     used.push_back(o);
   }
+  const auto stopped = [&]() { return cancel && *cancel; };
+  if (stopped()) return fail("cancelled");
   dropSingleViews(&used);
   stats.poses = static_cast<int>(poses.size());
   if (poses.size() < 2 || used.empty()) return fail("too few observations");
@@ -179,6 +192,8 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
   options.num_threads = std::max(config.num_threads, 1);
   options.function_tolerance = 1e-7;
   options.logging_type = ceres::SILENT;
+  CancelCallback cancelled(cancel);
+  options.callbacks.push_back(&cancelled);
 
   for (const bool last : {false, true}) {
     if (last) {
@@ -189,6 +204,7 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
     ceres::Problem problem;
     options.linear_solver_ordering = std::make_shared<ceres::ParameterBlockOrdering>();
     stats.pose_edges = buildProblem(poses, used, config, &state, &problem, options.linear_solver_ordering.get());
+    if (stopped()) return fail("cancelled");
     options.max_num_iterations = last ? config.iterations : kFirstRoundIterations;
     const double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     options.max_solver_time_in_seconds = std::max(config.max_seconds - spent, 1.0);
@@ -196,6 +212,7 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
     ceres::Solve(options, &problem, &summary);
     stats.iterations += static_cast<int>(summary.iterations.size());
     stats.termination = ceres::TerminationTypeToString(summary.termination_type);
+    if (stopped()) return fail("cancelled");
     if (!summary.IsSolutionUsable()) return fail(stats.termination);
     if (!last) continue;
 

@@ -17,6 +17,7 @@
 
 #include <Eigen/Core>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -197,6 +198,10 @@ struct OdometryConfig {
   // RGB-D: finishOptimization() runs one bundle adjustment over every keyframe of the current map.
   // It changes the refined trajectory only. The observations of all keyframes are kept for it.
   bool global_ba = true;
+  // RGB-D: the same in the background, a few keyframes after a loop was closed or a map was joined; the
+  // result moves the map that is in use, and with it the poses from then on. One that has not finished
+  // when the run ends is dropped: keep global_ba on for the refined trajectory.
+  bool global_ba_online = true;
   int global_ba_iterations = 5;
   // Above this many stored observations, keyframes evenly spread over the run lose theirs.
   int global_ba_max_observations = 1500000;
@@ -281,6 +286,10 @@ struct OdometryResult {
   // earlier loop.
   bool loop_rejected = false;
   double loop_drift_chi2 = 0.0;  // of the closed or rejected loop
+  // A background global bundle adjustment ended this frame: taken into the map, or why it was not.
+  bool global_ba_applied = false;
+  std::string global_ba_discarded;
+  double global_ba_shift_m = 0.0;  // how far it moved the newest keyframe
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -358,6 +367,8 @@ class MonocularOdometry {
   // refinedPose() uses the result, until the next keyframe: tracking and the map stay as they are.
   void finishOptimization();
   const GlobalBaStats& globalBaStats() const { return global_ba_stats_; }
+  // A background global bundle adjustment has started and was not collected yet.
+  bool globalBaRunning() const { return global_ba_job_.valid(); }
   // By keyframe: the observations kept for the global bundle adjustment (empty without global_ba).
   const std::map<int64_t, std::vector<KeyframeObservation>>& storedObservations() const { return stored_observations_; }
   bool keyframePose(int64_t index, Pose* cam_from_world) const;
@@ -589,6 +600,12 @@ class MonocularOdometry {
     double shift_m = 0.0;
   };
   LoopDetection detectLoop(const LandmarkJob& job, const KeyframeOrb& orb);
+  // The poses of all keyframes of the current map, merged maps included.
+  std::map<int64_t, Pose> mapPoses() const;
+  // Moves the current map with its keyframes: each landmark with the keyframe that created it, the last
+  // pose with the newest one. No job running. With `rigid_from`, the keyframes from there on (the window
+  // among them) move as one piece: so do all points in use, and what the window knows stays valid.
+  void moveMap(const std::map<int64_t, Pose>& from, const std::map<int64_t, Pose>& to, int64_t rigid_from);
   // False if the loop was rejected; nothing has changed then.
   bool applyLoopClosure(const LoopDetection& loop, OdometryResult* result);
   std::vector<LoopCandidate> loop_candidates_;
@@ -629,9 +646,30 @@ class MonocularOdometry {
   std::unordered_map<int64_t, Pose> retired_keyframes_;
 
   // --- Global bundle adjustment (RGB-D).
-  bool keepObservations() const { return config_.global_ba && rgbd_; }
+  bool keepObservations() const { return (config_.global_ba || config_.global_ba_online) && rgbd_; }
   void storeObservations(int64_t keyframe, const std::vector<KeyframeObservation>& observations);
-  void runGlobalBa();
+  // Copies of what it needs, so that it can run on another thread.
+  struct GlobalBaJob {
+    std::map<int64_t, Pose> poses;
+    std::map<int64_t, std::vector<KeyframeObservation>> observations;
+    GlobalBaConfig config;
+    int64_t window_begin = 0;  // the oldest keyframe of the window then
+  };
+  GlobalBaJob globalBaJob() const;
+  static GlobalBaResult solveGlobalBa(const GlobalBaJob& job, const std::atomic<bool>* cancel);
+  // Background: takes a finished one into the map, starts one that is due.
+  void updateGlobalBa(OdometryResult* result);
+  // One is due or finished: no window optimization is started until it had its turn.
+  bool globalBaWaits() const;
+  void applyGlobalBa(const GlobalBaResult& done, OdometryResult* result);
+  // Moves the map by the result. Returns why it could not, or nothing.
+  std::string takeGlobalBa(const GlobalBaResult& done, double* shift_m);
+  // The map has changed: a running one is worthless. The next one starts at `next_keyframe` (-1: none).
+  void restartGlobalBa(int64_t next_keyframe);
+  std::future<GlobalBaResult> global_ba_job_;
+  std::atomic<bool> global_ba_cancel_{false};
+  int64_t global_ba_window_begin_ = 0;  // GlobalBaJob::window_begin of the running one
+  int64_t global_ba_due_ = -1;
   std::map<int64_t, std::vector<KeyframeObservation>> stored_observations_;  // this thread only
   size_t stored_count_ = 0;
   int64_t global_ba_until_ = 0;  // next_keyframe_index_ when it ran

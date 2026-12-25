@@ -19,6 +19,7 @@
 #include <iterator>
 #include <numeric>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 
 using namespace anchora;
@@ -46,6 +47,7 @@ Output:
   --reuse-log FILE        map reuse matches at keyframes (reuse_mode in odometry.yaml)
   --headless              no window; print a summary at the end
   --max-frames N          stop after N frames
+  --realtime              no faster than recorded: the background gets the time that it has with a camera
 Keys: Q quit, SPACE pause, R reset.
 )";
 
@@ -171,7 +173,7 @@ int main(int argc, char** argv) {
     }
     args.allowOnly({"orbbec", "camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
                     "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory",
-                    "csv", "reuse-log", "headless", "max-frames", "readout-s", "no-motion-prior", "mode",
+                    "csv", "reuse-log", "headless", "max-frames", "realtime", "readout-s", "no-motion-prior", "mode",
                     "depth-check", "help"});
 
     const Mode mode = parseMode(args.get("mode", "rgbd"));
@@ -251,6 +253,7 @@ int main(int argc, char** argv) {
     int provisional = 0, upgraded = 0;
     int rotation_posed = 0;  // frames whose pose is from the rotation alone
     int aligned = 0;         // new segments moved onto the previous map
+    int global_ba_applied = 0;  // in the background, while the map was in use
     int loops_closed = 0;    // SE(3) loop closures (RGB-D)
     std::vector<double> ms_total;
     std::vector<Eigen::Vector3d> path;
@@ -259,9 +262,17 @@ int main(int argc, char** argv) {
     ImageFrame frame;
     TrackedFrame tracked;
     OdometryResult result;
+    const bool realtime = args.has("realtime");
+    std::chrono::steady_clock::time_point first_at;
+    int64_t first_ns = -1;
 
     while (paused || source->next(&frame)) {
       if (!paused) {
+        if (first_ns < 0) {
+          first_ns = frame.timestamp_ns;
+          first_at = std::chrono::steady_clock::now();
+        }
+        if (realtime) std::this_thread::sleep_until(first_at + std::chrono::nanoseconds(frame.timestamp_ns - first_ns));
         if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior());
         tracked = tracker.track(frame);
         const auto depth_start = std::chrono::steady_clock::now();
@@ -317,6 +328,14 @@ int main(int argc, char** argv) {
         provisional += result.provisional_points;
         upgraded += result.upgraded_points;
         if (result.rotation_only) ++rotation_posed;
+        if (result.global_ba_applied) {
+          ++global_ba_applied;
+          std::cout << "[vo] frame " << frames - 1 << ": global BA taken into the map (moved by " << std::fixed
+                    << std::setprecision(3) << result.global_ba_shift_m << " m, merge " << result.ms_merge << " ms)\n";
+        }
+        if (!result.global_ba_discarded.empty()) {
+          std::cout << "[vo] frame " << frames - 1 << ": global BA discarded: " << result.global_ba_discarded << "\n";
+        }
         if (result.aligned) {
           ++aligned;
           std::cout << "[vo] frame " << frames - 1 << ": segment aligned to the previous map (scale " << result.align_scale
@@ -429,6 +448,7 @@ int main(int argc, char** argv) {
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "  of which rotation only " << rotation_posed << "\n"
               << "segments aligned       " << aligned << "\n"
+              << "global BA in the map   " << global_ba_applied << "\n"
               << "loops closed           " << loops_closed << "\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"

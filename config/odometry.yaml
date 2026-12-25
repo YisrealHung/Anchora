@@ -105,6 +105,8 @@ loop_max_drift_chi2: 22.5
 loop_min_shift_m: 0.10
 # RGB-D: one bundle adjustment over every keyframe of the final map at the end of the run (refined trajectory only)
 global_ba: true
+# RGB-D: the same in the background, 5 keyframes after a loop was closed or a map was joined; moves the map in use
+global_ba_online: true
 global_ba_iterations: 5
 # stored observations (24 bytes each); above it, keyframes evenly spread over the run lose theirs
 global_ba_max_observations: 1500000

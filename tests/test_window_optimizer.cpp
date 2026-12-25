@@ -162,6 +162,32 @@ TEST(WindowOptimizer, MarginalizationPreservesTheOptimumThroughAHalfTurn) {
   }
 }
 
+TEST(WindowOptimizer, MarginalizationPreservesTheOptimumWhenTheWorldMoves) {
+  Window w = makeWindow(0.5, 3);
+  const std::unordered_set<int64_t> fixed = {4, 5};
+  WindowOptimizer optimizer(thorough(), kFocal);
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  optimizer.marginalizeOldest(w.keyframes, w.map, fixed);
+  w.keyframes.pop_front();
+
+  const Eigen::Matrix3d R = Eigen::AngleAxisd(0.4, Eigen::Vector3d(0.3, 1.0, -0.2).normalized()).toRotationMatrix();
+  const Eigen::Vector3d t(2.0, -1.0, 3.0);
+  for (auto& kf : w.keyframes) {
+    kf.cam_from_world.R = kf.cam_from_world.R * R.transpose();
+    kf.cam_from_world.t -= kf.cam_from_world.R * t;
+  }
+  for (auto& entry : w.map) entry.second.position = R * entry.second.position + t;
+  optimizer.moveWorld(R, t);
+  std::vector<Pose> optimum;
+  for (const auto& kf : w.keyframes) optimum.push_back(kf.cam_from_world);
+
+  perturb(w, fixed, 0.005, 4);
+  optimizer.optimize(w.keyframes, w.map, fixed);
+  for (size_t i = 0; i < w.keyframes.size(); ++i) {
+    EXPECT_LT(poseDistance(w.keyframes[i].cam_from_world, optimum[i]), 1e-5) << "keyframe " << i + 1;
+  }
+}
+
 TEST(WindowOptimizer, WithoutThePriorTheOptimumMoves) {
   // Control for the test above: dropping keyframe 0 instead of marginalizing it loses
   // information, so the remaining poses settle somewhere else.

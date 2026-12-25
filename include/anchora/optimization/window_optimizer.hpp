@@ -76,6 +76,8 @@ class WindowOptimizer {
                          const std::unordered_set<int64_t>& fixed);
 
   void reset() { prior_ = MarginalizationPrior{}; }
+  // The world has moved as a whole, X_new = R X_old + t, and the keyframes with it: so does the prior.
+  void moveWorld(const Eigen::Matrix3d& R, const Eigen::Vector3d& t);
   void setConfig(const BaConfig& config) { config_ = config; }
   const MarginalizationPrior& prior() const { return prior_; }
 

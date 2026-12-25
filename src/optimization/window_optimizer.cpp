@@ -285,6 +285,20 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   return stats;
 }
 
+void WindowOptimizer::moveWorld(const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
+  for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
+    const auto k = static_cast<Eigen::Index>(6 * i);
+    Pose pose = vectorToPose(prior_.x0.segment<6>(k));
+    const Eigen::Vector3d a = pose.R * R.transpose() * t;  // the camera translation loses R_new t
+    pose = Pose{pose.R * R.transpose(), pose.t - a};
+    prior_.x0.segment<6>(k) = poseToVector(pose);
+    // A rotation w about the new x0 turns that part along: t_old - t0_old = t_new - t0_new + w x a.
+    Eigen::Matrix3d a_cross;
+    a_cross << 0.0, -a.z(), a.y(), a.z(), 0.0, -a.x(), -a.y(), a.x(), 0.0;
+    prior_.J.middleCols(k, 3) -= prior_.J.middleCols(k + 3, 3) * a_cross;
+  }
+}
+
 void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
                                         std::unordered_map<int64_t, MapPoint>& map,
                                         const std::unordered_set<int64_t>& fixed) {

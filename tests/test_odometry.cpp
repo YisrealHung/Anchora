@@ -647,6 +647,7 @@ struct ReuseRun {
   int stale = 0;
   size_t max_inactive = 0;
   int loops_closed = 0, loops_rejected = 0;
+  int online_ended = 0;  // background global bundle adjustments, applied or not
   MonocularOdometry::ReuseCounts counts;
   TrajectorySegment estimate, truth;
 };
@@ -684,6 +685,7 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
     }
     run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
     run.loops_closed += r.loop_closed ? 1 : 0;
+    run.online_ended += r.global_ba_applied || !r.global_ba_discarded.empty() ? 1 : 0;
     run.loops_rejected += r.loop_rejected ? 1 : 0;
     if (!r.reuse_ran) continue;
     ++run.keyframes;
@@ -780,7 +782,7 @@ constexpr int64_t kFirstLandmarkId = int64_t{1} << 40;
 TEST(MonocularOdometry, GlobalBaUsesTheObservationsOfRetiredKeyframes) {
   OdometryConfig config = synchronous();
   config.ba.num_threads = 1;  // reproducible bit for bit
-  config.global_ba = false;
+  config.global_ba = config.global_ba_online = false;
   const ReuseRun off = runWall(config, outAndBack, 240);
   EXPECT_TRUE(off.stored.empty());
   EXPECT_FALSE(off.global_ba.ran);
@@ -893,8 +895,9 @@ TEST(MonocularOdometry, GlobalBaThinsOutTheObservationsEvenly) {
 TEST(MonocularOdometry, GlobalBaSettingsAreReadFromTheFile) {
   const std::string path = ::testing::TempDir() + "global_ba.yaml";
   std::ofstream(path) << "global_ba: true\nglobal_ba_iterations: 7\n"
-                         "global_ba_max_observations: 9\nglobal_ba_max_seconds: 1.5\n";
+                         "global_ba_max_observations: 9\nglobal_ba_max_seconds: 1.5\nglobal_ba_online: false\n";
   const OdometryConfig config = loadOdometryConfig(path);
+  EXPECT_FALSE(config.global_ba_online);
   EXPECT_TRUE(config.global_ba);
   EXPECT_EQ(config.global_ba_iterations, 7);
   EXPECT_EQ(config.global_ba_max_observations, 9);
@@ -1230,6 +1233,8 @@ TEST(MonocularOdometry, RgbdAlignsNewSegmentWithRotation) {
 // the origin. The poses are the refined ones at the end, all segments together.
 struct ArchiveRun {
   int lost = 0, aligned = 0, last_segment = 0;
+  int online_applied = 0;  // after the last map was joined
+  int64_t joined_at = -1, online_applied_at = -1;  // the last ones
   size_t outside = 0;  // poses that are not in the final map
   double ate_m = 0.0;
   int64_t last_before_loss = -1, aligned_keyframe = -1;  // the first ones
@@ -1270,6 +1275,9 @@ ArchiveRun runWithArchive(const OdometryConfig& config, int frames, const std::f
     const OdometryResult r = odometry.process(f);
     run.lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
     run.aligned += r.aligned ? 1 : 0;
+    run.online_applied = r.aligned ? 0 : run.online_applied + (r.global_ba_applied ? 1 : 0);
+    if (r.aligned) run.joined_at = r.reference_keyframe;
+    if (r.global_ba_applied) run.online_applied_at = r.reference_keyframe;
     if (r.aligned && run.aligned_keyframe < 0) run.aligned_keyframe = r.reference_keyframe;
     if (r.has_pose && run.lost == 0) run.last_before_loss = r.reference_keyframe;
     run.last_segment = r.segment;
@@ -1409,6 +1417,338 @@ TEST(MonocularOdometry, GlobalBaTiesMergedMapsAndLeavesTheOthersAlone) {
   }
   EXPECT_EQ(outside, 0.0);
   EXPECT_GT(inside, 0.0);
+}
+
+// The map in use around a background global bundle adjustment: a lost map is found again and joined.
+struct OnlineBaRun {
+  int applied = 0, discarded = 0, added_meanwhile = 0;
+  int aligned = 0, window_ba_after = 0;  // maps joined; window optimizations since then
+  int compared = 0;                      // times that the window could be compared exactly
+  double window_change = 0.0;             // of poses relative to the newest keyframe, by applying it
+  double window_change_with_ba = 0.0, point_change_with_ba_px = 0.0;
+  double pose_jump = 0.0;                 // of the camera relative to the newest keyframe, over that frame
+  double point_change_px = 0.0;           // of the tracked points in the newest keyframe
+  double error_before_px = 0.0, error_after_px = 0.0;  // landmarks in all keyframes, median
+  double moved_m = 0.0;
+  double ate_m = 0.0;  // all poses, following their keyframes; no optimization at the end
+};
+
+double landmarkErrorPx(const MonocularOdometry& odometry) {
+  std::vector<double> errors;
+  for (const auto& [index, observations] : odometry.storedObservations()) {
+    Pose pose;
+    if (!odometry.inCurrentMap(index) || !odometry.keyframePose(index, &pose)) continue;
+    for (const KeyframeObservation& o : observations) {
+      const auto it = odometry.inactiveMap().find(o.point);
+      if (it == odometry.inactiveMap().end()) continue;
+      const Eigen::Vector3d X = pose.R * it->second.position + pose.t;
+      errors.push_back((X.head<2>() / X.z() - Eigen::Vector2d(o.x, o.y)).norm() * kFocal);
+    }
+  }
+  if (errors.empty()) return 0.0;
+  std::nth_element(errors.begin(), errors.begin() + static_cast<long>(errors.size() / 2), errors.end());
+  return errors[errors.size() / 2];
+}
+
+// Blind from frame 60 to 79, then far away, then back at the start: the first map is found again. There
+// the camera goes on moving to and fro.
+struct OnlineBaScene {
+  explicit OnlineBaScene(const OdometryConfig& config)
+      : odometry(std::make_unique<MonocularOdometry>(config, InitializerConfig{}, kFocal)) {
+    odometry->enableDepth(kinectNoise());
+    odometry->setCamera(std::make_shared<PinholeDistortion>(
+        640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0), std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}));
+  }
+  static StampedPose pose(int i) {
+    StampedPose p;
+    p.timestamp_ns = stamp(i);
+    const double x = i < 60 ? -1.2 + 0.01 * i : 3.0 - 0.02 * std::max(0, i - 140);
+    p.p = Eigen::Vector3d(i < 345 ? x : -0.7 - 0.4 * std::cos(0.05 * (i - 345)), 0.03 * std::sin(0.04 * i), 0.0);
+    p.R = Eigen::AngleAxisd(0.1 * std::sin(0.03 * i), Eigen::Vector3d::UnitY()).toRotationMatrix();
+    return p;
+  }
+  TrackedFrame frame(int i, bool blind = false) {
+    TrackedFrame f = wall.frame(pose(i));
+    if (blind || (i >= 60 && i < 80)) {
+      f.features.clear();
+      f.gray = cv::Mat::zeros(480, 640, CV_8UC1);
+      f.depth_m = cv::Mat::zeros(480, 640, CV_32FC1);
+    }
+    return f;
+  }
+  OdometryResult step(int i, bool blind = false) { return odometry->process(frame(i, blind)); }
+  // Until a background global bundle adjustment runs; returns the next frame.
+  int runUntilGlobalBa() {
+    int i = 0;
+    for (; i < 600 && !odometry->globalBaRunning(); ++i) {
+      step(i);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));  // the background has to keep up
+    }
+    EXPECT_TRUE(odometry->globalBaRunning());
+    return i;
+  }
+
+  TexturedWall wall{51};
+  std::unique_ptr<MonocularOdometry> odometry;
+};
+
+OnlineBaRun runOnlineBa(const OdometryConfig& config) {
+  OnlineBaScene scene(config);
+  MonocularOdometry& odometry = *scene.odometry;
+  const auto relative = [](const Pose& a, const Pose& b) {  // a from b
+    return Pose{a.R * b.R.transpose(), a.t - a.R * b.R.transpose() * b.t};
+  };
+  OnlineBaRun run;
+  std::vector<std::pair<StampedPose, OdometryResult>> posed;
+  int64_t started_at = -1;
+  // In the background: slowly until the maps are joined, then as fast as possible, until it is done.
+  for (int i = 0; i < 380 || (odometry.globalBaRunning() && i < 3000); ++i) {
+    if (!config.synchronous_ba && run.aligned == 0) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const StampedPose pose = OnlineBaScene::pose(i);
+    const TrackedFrame f = scene.frame(i);
+    const std::deque<Keyframe> window = odometry.keyframes();
+    const auto points = odometry.map();
+    const double error = config.synchronous_ba ? landmarkErrorPx(odometry) : 0.0;
+    const OdometryResult r = odometry.process(f);
+    if (r.has_pose) posed.push_back({pose, r});
+    if (odometry.globalBaRunning() && started_at < 0) started_at = odometry.keyframes().back().index;
+    run.aligned += r.aligned ? 1 : 0;
+    run.window_ba_after += run.aligned > 0 && r.ba_ran ? 1 : 0;
+    run.discarded += r.global_ba_discarded.empty() ? 0 : 1;
+    if (!r.global_ba_applied) continue;
+    ++run.applied;
+    run.moved_m = std::max(run.moved_m, r.global_ba_shift_m);
+    if (started_at >= 0) run.added_meanwhile += static_cast<int>(window.back().index - started_at);
+    started_at = -1;
+    if (config.synchronous_ba) {
+      run.error_before_px = error;
+      run.error_after_px = landmarkErrorPx(odometry);
+    }
+    run.compared += r.ba_ran ? 0 : 1;
+    // A window optimization collected in the same frame moves things a little as well.
+    double& window_change = r.ba_ran ? run.window_change_with_ba : run.window_change;
+    double& point_change_px = r.ba_ran ? run.point_change_with_ba_px : run.point_change_px;
+    const Keyframe& newest = window.back();
+    Pose now;
+    EXPECT_TRUE(odometry.keyframePose(newest.index, &now));
+    for (const Keyframe& kf : window) {
+      Pose moved;
+      EXPECT_TRUE(odometry.keyframePose(kf.index, &moved));
+      const Pose was = relative(kf.cam_from_world, newest.cam_from_world), is = relative(moved, now);
+      window_change = std::max({window_change, (was.t - is.t).norm(), (was.R - is.R).norm()});
+    }
+    for (const auto& [id, point] : odometry.map()) {
+      const auto then = points.find(id);
+      if (then == points.end()) continue;  // new in this frame
+      const Eigen::Vector3d was = newest.cam_from_world.R * then->second.position + newest.cam_from_world.t;
+      const Eigen::Vector3d is = now.R * point.position + now.t;
+      point_change_px = std::max(point_change_px, (was.head<2>() / was.z() - is.head<2>() / is.z()).norm() * kFocal);
+    }
+    const OdometryResult& previous = posed[posed.size() - 2].second;
+    const Pose before = relative(previous.cam_from_world, newest.cam_from_world);
+    const Pose after = relative(r.cam_from_world, now);
+    run.pose_jump = std::max(run.pose_jump, (before.centerInA() - after.centerInA()).norm());
+  }
+  odometry.finishOptimization();
+  EXPECT_FALSE(odometry.globalBaStats().ran);  // none at the end: this is about the map in use
+  TrajectorySegment estimate, truth;
+  for (const auto& [pose, r] : posed) {
+    Pose refined;
+    if (!odometry.refinedPose(r.reference_keyframe, r.cam_from_reference, &refined)) continue;
+    estimate.push_back(worldFromCam(pose.timestamp_ns, refined));
+    truth.push_back(pose);
+  }
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  run.ate_m = evaluateSegment(estimate, truth, rigid).ate_rmse_m;
+  return run;
+}
+
+OdometryConfig onlineBaConfig() {
+  OdometryConfig config = archiveConfig();
+  config.align_max_keyframes = 5;
+  config.global_ba = false;
+  config.global_ba_online = true;
+  config.ba.num_threads = 1;  // reproducible bit for bit
+  return config;
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaImprovesTheMapInUse) {
+  OdometryConfig config = onlineBaConfig();
+  const OnlineBaRun on = runOnlineBa(config);
+  config.global_ba_online = false;
+  const OnlineBaRun off = runOnlineBa(config);
+  std::printf("[ odometry ] online global BA: applied %d times, moved by %.4f m; landmarks %.3f -> %.3f px; window changed "
+              "by %.1e, tracked points by %.1e px, camera step %.4f m; ATE %.5f m (without %.5f m)\n",
+              on.applied, on.moved_m, on.error_before_px, on.error_after_px, on.window_change, on.point_change_px,
+              on.pose_jump, on.ate_m, off.ate_m);
+  EXPECT_EQ(off.applied, 0);
+  EXPECT_EQ(on.applied, on.aligned);
+  EXPECT_EQ(on.discarded, 0);
+  EXPECT_GT(on.moved_m, 1e-4);
+  EXPECT_LT(on.error_after_px, on.error_before_px);
+  EXPECT_GE(on.compared, 1);
+  EXPECT_LT(on.window_change, 1e-9);
+  EXPECT_LT(on.point_change_px, 1e-6);
+  EXPECT_LT(on.pose_jump, 0.03);  // the camera moves 2 cm per frame
+  EXPECT_LT(on.ate_m, off.ate_m);
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaInTheBackgroundKeepsTheWindowTogether) {
+  OdometryConfig config = onlineBaConfig();
+  config.synchronous_ba = false;
+  const OnlineBaRun run = runOnlineBa(config);
+  std::printf("[ odometry ] in the background: applied %d times, %d discarded, %d keyframes added meanwhile, moved by "
+              "%.4f m, window changed by %.1e / %.4f m, tracked points by %.1e / %.2f px, camera step %.4f m\n",
+              run.applied, run.discarded, run.added_meanwhile, run.moved_m, run.window_change,
+              run.window_change_with_ba, run.point_change_px, run.point_change_with_ba_px, run.pose_jump);
+  ASSERT_GE(run.aligned, 1);
+  EXPECT_GE(run.applied, 1);  // also when the frames come faster than the background gets idle
+  EXPECT_LT(run.window_change, 1e-9);
+  EXPECT_LT(run.point_change_px, 1e-6);
+  EXPECT_LT(run.pose_jump, 0.03);
+  EXPECT_LT(run.ate_m, 0.05);
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaOfAMapThatIsGoneIsDiscarded) {
+  // Reset while it runs, or destroyed: no result from the old map, and no waiting for the end.
+  OdometryConfig config = onlineBaConfig();
+  config.synchronous_ba = false;
+  for (const bool destroy : {false, true}) {
+    OnlineBaScene scene(config);
+    auto& odometry = scene.odometry;
+    int i = scene.runUntilGlobalBa();
+    if (destroy) {
+      const auto start = std::chrono::steady_clock::now();
+      odometry.reset();
+      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      std::printf("[ odometry ] destroyed while a global BA was running: %.2f s\n", s);
+      EXPECT_LT(s, 2.0);
+      continue;
+    }
+    odometry->reset();
+    const int64_t last = i;
+    int applied = 0;
+    std::string discarded;
+    std::map<int64_t, Pose> poses;
+    for (int64_t k = 0; k < 1000; ++k) {
+      Pose pose;
+      if (odometry->keyframePose(k, &pose)) poses[k] = pose;
+    }
+    for (; i < last + 200 && (odometry->globalBaRunning() || i < last + 5); ++i) {
+      const OdometryResult r = scene.step(i);
+      applied += r.global_ba_applied ? 1 : 0;
+      discarded += r.global_ba_discarded;
+    }
+    std::printf("[ odometry ] reset while a global BA was running: \"%s\"\n", discarded.c_str());
+    EXPECT_EQ(applied, 0);
+    EXPECT_EQ(discarded, "the map has changed");
+    for (const auto& [k, pose] : poses) {
+      Pose now;
+      ASSERT_TRUE(odometry->keyframePose(k, &now));
+      EXPECT_EQ(now.t, pose.t);
+    }
+  }
+}
+
+TEST(MonocularOdometry, WithoutTheOnlineGlobalBaTheWindowIsOptimizedOnAfterAMerge) {
+  OdometryConfig config = onlineBaConfig();
+  config.synchronous_ba = false;
+  config.global_ba_online = false;
+  const OnlineBaRun run = runOnlineBa(config);
+  std::printf("[ odometry ] switched off, in the background: %d maps joined, %d window optimizations since\n", run.aligned,
+              run.window_ba_after);
+  ASSERT_GE(run.aligned, 1);
+  EXPECT_EQ(run.applied + run.discarded, 0);
+  EXPECT_GE(run.window_ba_after, 3);
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaFollowsALoop) {
+  // The (false) loop of GlobalBaKeepsTheMatchesOfAClosedLoop: whether the result is taken does not matter.
+  const auto along = [](int i) {
+    StampedPose p;
+    p.timestamp_ns = stamp(i);
+    p.p = Eigen::Vector3d(-1.0 + std::min(0.5 * i / kFps, 4.0), 0.03 * std::sin(1.1 * i / kFps), 0.0);
+    return p;
+  };
+  OdometryConfig config = synchronous();
+  config.loop_min_gap = 15;
+  config.loop_max_drift_chi2 = 0.0;
+  config.global_ba = false;
+  config.global_ba_online = true;
+  const ReuseRun run = runWall(config, along, 300, -1, true);
+  std::printf("[ odometry ] %d loops closed, %d online global BAs\n", run.loops_closed, run.online_ended);
+  ASSERT_GE(run.loops_closed, 1);
+  EXPECT_GE(run.online_ended, 1);
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaFollowsAMergeWithANewerMap) {
+  // As in RgbdMergesANewerMapIntoTheOlderFrame: the second time the archived map is the one that moves.
+  const auto x = [](int i) {
+    if (i < 70) return -1.2 + 0.008 * i;
+    if (i < 170) return 3.0 + 0.002 * (i - 90);
+    return i < 460 ? std::min(3.1, -0.9 + 0.02 * std::max(0, i - 230)) : 3.1 - 0.01 * (i - 460);
+  };
+  const auto blind = [](int i) { return (i >= 70 && i < 90) || (i >= 170 && i < 190); };
+  OdometryConfig config = archiveConfig();
+  config.global_ba = false;
+  config.global_ba_online = true;
+  const ArchiveRun run = runWithArchive(config, 560, x, blind);
+  std::printf("[ odometry ] online global BA after a newer map was joined: %d applied, ATE %.4f m\n", run.online_applied,
+              run.ate_m);
+  EXPECT_EQ(run.aligned, 2);
+  EXPECT_GE(run.online_applied, 1);
+  EXPECT_GE(run.online_applied_at, run.joined_at + 5);  // not the one that the first merge had asked for
+  EXPECT_EQ(run.outside, 0u);
+  EXPECT_LT(run.ate_m, 0.05);
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaIsDiscardedWhenANewMapStarts) {
+  OdometryConfig config = onlineBaConfig();
+  config.synchronous_ba = false;
+  OnlineBaScene scene(config);
+  const int from = scene.runUntilGlobalBa();
+  bool lost = false;
+  int applied = 0;
+  std::string discarded;
+  for (int i = from; i < from + 200 && (discarded.empty() || i < from + 10); ++i) {
+    const OdometryResult r = scene.step(i, i < from + 2);
+    lost = lost || r.event == OdometryEvent::TrackingLost;
+    applied += r.global_ba_applied ? 1 : 0;
+    if (discarded.empty()) discarded = r.global_ba_discarded;
+  }
+  EXPECT_TRUE(lost);
+  EXPECT_EQ(applied, 0);
+  EXPECT_EQ(discarded, "the map has changed");
+}
+
+TEST(MonocularOdometry, OnlineGlobalBaStartsAgainAfterARelocalization) {
+  // Lost and found again while it runs: the new window hangs on the old landmarks, not on the window that
+  // the result would move it with.
+  OdometryConfig config = onlineBaConfig();
+  config.synchronous_ba = false;
+  config.relocalize = true;
+  config.relocalize_max_frames = 30;
+  OnlineBaScene scene(config);
+  const int from = scene.runUntilGlobalBa();
+  bool relocalized = false, running = false;
+  std::vector<std::string> outcomes;
+  for (int i = from; i < from + 1500 && outcomes.size() < 2; ++i) {
+    if (relocalized) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const OdometryResult r = scene.step(i, i < from + 2);
+    if (r.event == OdometryEvent::Relocalized) {
+      relocalized = true;
+      running = outcomes.empty();
+    }
+    if (r.global_ba_applied) outcomes.push_back("applied");
+    if (!r.global_ba_discarded.empty()) outcomes.push_back(r.global_ba_discarded);
+  }
+  std::printf("[ odometry ] relocalized %s a global BA was running:", running ? "while" : "NOT while");
+  for (const std::string& o : outcomes) std::printf(" \"%s\"", o.c_str());
+  std::printf("\n");
+  ASSERT_TRUE(relocalized);
+  ASSERT_TRUE(running);
+  EXPECT_EQ(outcomes, (std::vector<std::string>{"the map has changed", "applied"}));
 }
 
 TEST(MonocularOdometry, GlobalBaGetsTheLandmarksOfTheLastKeyframe) {

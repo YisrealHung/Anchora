@@ -7,6 +7,7 @@
 
 #include <Eigen/Core>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -57,10 +58,11 @@ struct GlobalBaResult {
 
 // Optimizes keyframe poses (index -> cam_from_world) and points (world) together. The oldest keyframe
 // is fixed; depth gives the scale. Of several observations of a point in one keyframe the first counts.
+// Setting `cancel` (optional) from another thread ends it at the next iteration, without success.
 GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
                                       const std::map<int64_t, Eigen::Vector3d>& points,
                                       const std::vector<GlobalBaObservation>& observations,
-                                      const GlobalBaConfig& config);
+                                      const GlobalBaConfig& config, const std::atomic<bool>* cancel = nullptr);
 
 // World positions from each point's first observation with depth (points without one are left out).
 std::map<int64_t, Eigen::Vector3d> pointsFromDepth(const std::map<int64_t, Pose>& poses,

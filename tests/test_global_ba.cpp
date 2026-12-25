@@ -111,6 +111,19 @@ TEST(GlobalBa, StraightensABentLoop) {
   EXPECT_EQ(result.poses.at(0).t, bent.at(0).t);  // fixed
 }
 
+TEST(GlobalBa, EndsWhenCancelled) {
+  const Scene scene = makeScene(kLoop);
+  const std::map<int64_t, Pose> bent = bentLoop();
+  const std::atomic<bool> cancel{true};
+  const GlobalBaResult result = globalBundleAdjustment(bent, pointsFromDepth(bent, scene.observations),
+                                                       scene.observations, config(), &cancel);
+  std::printf("[ global_ba ] cancelled: %s after %d iterations\n", result.stats.termination.c_str(),
+              result.stats.iterations);
+  EXPECT_FALSE(result.stats.success);
+  EXPECT_LE(result.stats.iterations, 1);
+  EXPECT_TRUE(result.poses.empty());
+}
+
 TEST(GlobalBa, SurvivesAPointBehindTheCamera) {
   Scene scene = makeScene(kLoop);
   const std::map<int64_t, Pose> bent = bentLoop();
