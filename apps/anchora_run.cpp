@@ -327,7 +327,12 @@ int main(int argc, char** argv) {
           ++loops_closed;
           std::cout << "[vo] frame " << frames - 1 << ": loop closed (" << result.loop_inliers << " PnP inliers, "
                     << result.loop_keyframes << " keyframes, shift " << std::fixed << std::setprecision(3)
-                    << result.loop_shift_m << " m)\n";
+                    << result.loop_shift_m << " m, drift chi2 " << result.loop_drift_chi2 << ")\n";
+        }
+        if (result.loop_rejected) {
+          std::cout << "[vo] frame " << frames - 1 << ": loop rejected (" << result.loop_inliers
+                    << " PnP inliers, shift " << std::fixed << std::setprecision(3) << result.loop_shift_m
+                    << " m, drift chi2 " << result.loop_drift_chi2 << ")\n";
         }
         // A chained segment continues in the same frame, so the drawn path continues too.
         if (result.event == OdometryEvent::Initialized && !result.chained) path.clear();

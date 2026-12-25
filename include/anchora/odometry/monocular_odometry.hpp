@@ -185,7 +185,10 @@ struct OdometryConfig {
   bool loop_closure = true;
   int loop_every = 3;
   int loop_min_gap = 40;
-  int loop_min_inliers = 25;
+  int loop_min_inliers = 15;
+  // A loop that would need more drift than the keyframes in between can have is rejected: squared
+  // Mahalanobis distance, 99.9 % of 6 degrees of freedom. 0 disables the check.
+  double loop_max_drift_chi2 = 22.5;
   // Smaller corrections are not applied: detections only have to agree within 10 cm, so below that
   // a closure moves the map by its own noise (docs/validation/2026-12-24_rgbd_map_archive.md).
   double loop_min_shift_m = 0.10;
@@ -264,6 +267,10 @@ struct OdometryResult {
   int loop_inliers = 0;
   int loop_keyframes = 0;
   double loop_shift_m = 0.0;
+  // A detected loop that was not applied, because it contradicts the keyframes in between or an
+  // earlier loop.
+  bool loop_rejected = false;
+  double loop_drift_chi2 = 0.0;  // of the closed or rejected loop
   std::vector<int64_t> inlier_ids;   // landmarks used by this frame's pose
   std::vector<int64_t> outlier_ids;  // landmarks rejected (and removed) this frame
   InitializerStatus init;            // valid while initializing
@@ -560,7 +567,8 @@ class MonocularOdometry {
     double shift_m = 0.0;
   };
   LoopDetection detectLoop(const LandmarkJob& job, const KeyframeOrb& orb);
-  void applyLoopClosure(const LoopDetection& loop, OdometryResult* result);
+  // False if the loop was rejected; nothing has changed then.
+  bool applyLoopClosure(const LoopDetection& loop, OdometryResult* result);
   std::vector<LoopCandidate> loop_candidates_;
   std::vector<PoseGraphEdge> loop_edges_;
   int64_t loop_cooldown_until_ = 0;

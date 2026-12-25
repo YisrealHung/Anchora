@@ -99,5 +99,7 @@ reuse_cull_found_ratio: 0.25
 loop_closure: true
 loop_every: 3
 loop_min_gap: 40
-loop_min_inliers: 25
+loop_min_inliers: 15
+# loops that need more drift than the keyframes in between can have are rejected; 0: no check
+loop_max_drift_chi2: 22.5
 loop_min_shift_m: 0.10

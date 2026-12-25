@@ -166,6 +166,7 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"loop_every", [&](const YAML::Node& n) { c.loop_every = n.as<int>(); }},
       {"loop_min_gap", [&](const YAML::Node& n) { c.loop_min_gap = n.as<int>(); }},
       {"loop_min_inliers", [&](const YAML::Node& n) { c.loop_min_inliers = n.as<int>(); }},
+      {"loop_max_drift_chi2", [&](const YAML::Node& n) { c.loop_max_drift_chi2 = n.as<double>(); }},
       {"loop_min_shift_m", [&](const YAML::Node& n) { c.loop_min_shift_m = n.as<double>(); }},
   };
   YAML::Node root;
@@ -1365,8 +1366,7 @@ void MonocularOdometry::reportLandmarks(LandmarkResult done, OdometryResult* res
     }
   }
   if (done.loop.found && done.epoch == landmark_epoch_) {
-    applyLoopClosure(done.loop, result);
-    done.found.clear();  // anchors will be re-matched cleanly in the corrected frame
+    if (applyLoopClosure(done.loop, result)) done.found.clear();  // anchors will be re-matched cleanly in the corrected frame
   }
   for (const FoundLandmark& f : done.found) {
     const auto kf = std::find_if(keyframes_.begin(), keyframes_.end(),
@@ -1962,6 +1962,9 @@ void MonocularOdometry::applyAlignment(const Alignment& a, OdometryResult* resul
 
 MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob& job, const KeyframeOrb& orb) {
   LoopDetection detected;
+  // Loops with fewer matches than this to choose from have not been seen; searching them anyway only
+  // keeps the worker busy, and a late landmark update can cost the track on blurred frames.
+  const int min_matches = std::max(config_.loop_min_inliers, 25);
   const int64_t cutoff = job.keyframe - config_.loop_min_gap;
   const Eigen::Vector3d cam_center = job.cam_from_world.centerInA();
   constexpr double kMaxLoopLandmarkDistM = 6.0;
@@ -1973,7 +1976,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
       old_ids.push_back(id);
     }
   }
-  if (static_cast<int>(old_ids.size()) < config_.loop_min_inliers) return detected;
+  if (static_cast<int>(old_ids.size()) < min_matches) return detected;
 
   cv::Mat old_desc(static_cast<int>(old_ids.size()), 32, CV_8U);
   for (size_t i = 0; i < old_ids.size(); ++i) {
@@ -1986,7 +1989,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
     query.push_back(cv::Mat(1, 32, CV_8U, const_cast<uint8_t*>(orb.keypoints[k].descriptor.data())));
     keypoint_of.push_back(k);
   }
-  if (query.rows < config_.loop_min_inliers) return detected;
+  if (query.rows < min_matches) return detected;
 
   std::vector<std::vector<cv::DMatch>> nearest;
   cv::BFMatcher(cv::NORM_HAMMING).knnMatch(query, old_desc, nearest, 2);
@@ -2019,7 +2022,7 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   image.resize(evidence.size());
   matched_kp.resize(evidence.size());
   matched_kf.resize(evidence.size());
-  if (static_cast<int>(object.size()) < config_.loop_min_inliers) return detected;
+  if (static_cast<int>(object.size()) < min_matches) return detected;
 
   cv::Mat rvec, tvec;
   std::vector<int> inliers;
@@ -2108,10 +2111,9 @@ MonocularOdometry::LoopDetection MonocularOdometry::detectLoop(const LandmarkJob
   return detected;
 }
 
-void MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResult* result) {
+bool MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResult* result) {
   BaStats merged;
   pollBa(&merged, true);
-  optimizer_.reset();
 
   // Gather all keyframes of the current map in chronological order (merged maps included).
   std::map<int64_t, Pose> old_poses;
@@ -2120,8 +2122,22 @@ void MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResu
   }
   for (const auto& kf : keyframes_) old_poses[kf.index] = kf.cam_from_world;
   if (old_poses.size() < 2 || !old_poses.count(loop.target_keyframe) || !old_poses.count(loop.current_keyframe)) {
-    return;
+    return false;
   }
+  const auto reject = [&]() {
+    loop_cooldown_until_ = loop.current_keyframe + 5;
+    result->loop_rejected = true;
+    result->loop_inliers = loop.inliers;
+    result->loop_shift_m = loop.shift_m;
+    return false;
+  };
+  std::vector<Pose> chain;
+  for (auto it = old_poses.find(loop.target_keyframe); it != old_poses.end(); ++it) {
+    chain.push_back(it->second);
+    if (it->first == loop.current_keyframe) break;
+  }
+  result->loop_drift_chi2 = loopDriftDistance(chain, loop.cam_from_old, DriftBudget{});
+  if (config_.loop_max_drift_chi2 > 0.0 && result->loop_drift_chi2 > config_.loop_max_drift_chi2) return reject();
 
   auto composePose = [](const Pose& a, const Pose& b) -> Pose { return {a.R * b.R, a.R * b.t + a.t}; };
   std::unordered_map<int64_t, Pose> opt_poses;
@@ -2147,7 +2163,20 @@ void MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResu
   PoseGraphConfig pg_cfg;
   pg_cfg.num_threads = config_.ba.num_threads;
   const PoseGraphStats stats = optimizePoseGraph(opt_poses, edges, {old_poses.begin()->first}, pg_cfg);
-  if (stats.nodes < 2) return;
+  if (stats.nodes < 2) return false;
+  // Loops that contradict each other cannot all be satisfied. A right one is met to within the
+  // agreement asked of its detections.
+  if (config_.loop_max_drift_chi2 > 0.0) {
+    for (const PoseGraphEdge& e : edges) {
+      if (!e.is_loop) continue;
+      const Pose is = composePose(opt_poses.at(e.to), inverse(opt_poses.at(e.from)));
+      if ((is.centerInA() - e.to_from_from.centerInA()).norm() > 0.10 ||
+          rotationAngleDeg(is.R, e.to_from_from.R) > 3.0) {
+        return reject();
+      }
+    }
+  }
+  optimizer_.reset();  // its prior is about the poses before the correction
 
   // Per-keyframe rigid world correction: X_new = R_d * X_old + t_d.
   struct RigidDelta {
@@ -2207,6 +2236,7 @@ void MonocularOdometry::applyLoopClosure(const LoopDetection& loop, OdometryResu
   result->loop_inliers = loop.inliers;
   result->loop_keyframes = stats.nodes;
   result->loop_shift_m = loop.shift_m;
+  return true;
 }
 
 void MonocularOdometry::triangulateKeypoints(const LandmarkJob& job, const KeyframeOrb& orb, std::vector<bool>* taken,

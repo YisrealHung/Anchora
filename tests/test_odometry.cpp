@@ -554,6 +554,9 @@ class TexturedWall {
     cv::normalize(texture_, texture_, 0, 255, cv::NORM_MINMAX);
   }
 
+  // The right half of the wall looks exactly like the left one: the same view again 4 m further.
+  void repeatTexture() { texture_.colRange(0, kSize / 2).copyTo(texture_.colRange(kSize / 2, kSize)); }
+
   TrackedFrame frame(const StampedPose& pose) {
     const Eigen::Matrix3d R = pose.R.transpose();  // cam_from_world
     const Eigen::Vector3d t = -R * pose.p;
@@ -632,14 +635,16 @@ struct ReuseRun {
   // Accepted after the texture swap for landmarks last seen before it.
   int stale = 0;
   size_t max_inactive = 0;
+  int loops_closed = 0, loops_rejected = 0;
   MonocularOdometry::ReuseCounts counts;
   TrajectorySegment estimate, truth;
 };
 
 ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& path, int frames,
-                 int swap_texture_at = -1) {
+                 int swap_texture_at = -1, bool repeat_texture = false) {
   if (config.reuse_mode == "off") config.reuse_mode = "rgbd";
   TexturedWall wall(51);
+  if (repeat_texture) wall.repeatTexture();
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   odometry.enableDepth(kinectNoise());
   odometry.setCamera(std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(kFocal, kFocal, 320.0, 240.0),
@@ -661,6 +666,8 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
       run.truth.push_back(pose);
     }
     run.max_inactive = std::max(run.max_inactive, odometry.inactiveMap().size());
+    run.loops_closed += r.loop_closed ? 1 : 0;
+    run.loops_rejected += r.loop_rejected ? 1 : 0;
     if (!r.reuse_ran) continue;
     ++run.keyframes;
     for (const ReuseMatch& m : r.reuse_matches) {
@@ -704,6 +711,36 @@ TEST(MonocularOdometry, MapReuseDoesNotFindLandmarksWhoseAppearanceChanged) {
               "before the swap\n",
               run.accepted, run.stale);
   EXPECT_LE(run.stale, 2);
+}
+
+TEST(MonocularOdometry, RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike) {
+  // 4 m along a wall whose second half repeats the first: the last views equal the first ones.
+  const auto along = [](int i) {
+    StampedPose p;
+    p.timestamp_ns = stamp(i);
+    const double s = i / kFps;
+    p.p = Eigen::Vector3d(-1.0 + std::min(0.5 * s, 4.0), 0.03 * std::sin(1.1 * s), 0.0);
+    return p;
+  };
+  const auto run = [&](double max_chi2) {
+    OdometryConfig config = synchronous();
+    config.loop_min_gap = 15;
+    config.loop_max_drift_chi2 = max_chi2;
+    const ReuseRun r = runWall(config, along, 300, -1, true);
+    EvaluationOptions rigid;
+    rigid.with_scale = false;
+    const double ate = evaluateSegment(r.estimate, r.truth, rigid).ate_rmse_m;
+    std::printf("[ odometry ] lookalike place, max chi2 %.1f: %d keyframes, %d loops closed, %d rejected, ATE %.3f m\n",
+                max_chi2, r.keyframes, r.loops_closed, r.loops_rejected, ate);
+    return std::make_tuple(r.loops_closed, r.loops_rejected, ate);
+  };
+  const auto [closed_without, rejected_without, ate_without] = run(0.0);
+  EXPECT_GT(closed_without, 0);  // the danger is real: it folds the map without the check
+  EXPECT_GT(ate_without, 0.5);
+  const auto [closed, rejected, ate] = run(OdometryConfig{}.loop_max_drift_chi2);
+  EXPECT_EQ(closed, 0);
+  EXPECT_GT(rejected, 0);
+  EXPECT_LT(ate, 0.05);
 }
 
 TEST(MonocularOdometry, MapReuseDoesNotDuplicateLandmarksOfAStaticView) {
