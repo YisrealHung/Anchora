@@ -5,6 +5,8 @@
 
 #include "anchora/calibration/rig.hpp"
 #include "anchora/camera/camera_model.hpp"
+#include "anchora/camera/rig_geometry.hpp"
+#include "anchora/imu/inertial_state.hpp"
 #include "anchora/depth/depth_image.hpp"
 #include "anchora/frontend/feature_tracker.hpp"
 #include "anchora/frontend/orb_features.hpp"
@@ -26,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -205,6 +208,12 @@ struct OdometryConfig {
   // sets the weight of the loop in the pose graph and the smallest correction. On the TUM hall the median
   // error is 0.2 m from about 5 m away. 0: every loop counts as exact to 5 mm.
   double loop_noise_ratio = 0.04;
+  // With an IMU (docs/design/18_rgbd_imu.md): the front end expects the rotation the gyroscope measured, not
+  // the last one again.
+  bool imu_predict = true;
+  // RGB-D: when the images give no pose, go on with the IMU's for up to this long (s); the map goes on where
+  // enough features have depth again. 0: the track is lost at once.
+  double imu_bridge_s = 3.0;
   // RGB-D: finishOptimization() runs one bundle adjustment over every keyframe of the current map.
   // It changes the refined trajectory only. The observations of all keyframes are kept for it.
   bool global_ba = true;
@@ -283,6 +292,8 @@ struct OdometryResult {
   // The pose comes from the rotation alone (position held at the last mapped pose); no map
   // behind it. pnp_inliers / pnp_correspondences are the rotation fit's.
   bool rotation_only = false;
+  // The pose comes from the IMU: the images gave none (imu_bridge_s).
+  bool inertial_only = false;
   // The new segment was moved onto the previous map this frame (segment alignment).
   bool aligned = false;
   double align_scale = 1.0;  // old map units per unit of the new segment
@@ -342,6 +353,10 @@ class MonocularOdometry {
   // metric, initialization needs no motion and BA uses depth residuals. Call before the
   // first frame.
   void enableDepth(const DepthCalibration& depth);
+  // Several synchronized RGB-D cameras (docs/design/17_multi_rgbd.md). Camera 0 is the one all poses, the ORB
+  // landmarks, loops and relocalization belong to; features carry their camera in the track id (rigTrackId).
+  // Call after enableDepth and before the first frame.
+  void setRig(const RigGeometry& rig);
   bool rgbd() const { return rgbd_; }
   // The camera of the tracked images: map reuse turns keyframe ORB keypoints into normalized
   // coordinates with it.
@@ -351,6 +366,13 @@ class MonocularOdometry {
   // Angular velocity from the last two posed frames, for the front end's next frame
   // (docs/design/09_fast_rotation.md). Invalid until two consecutive frames had a pose.
   MotionPrior motionPrior() const { return motion_prior_; }
+  // The same for the way to a frame at `timestamp_ns`, from the gyroscope if there is one and it has got there.
+  MotionPrior motionPrior(int64_t timestamp_ns) const;
+  // Uses an IMU (docs/design/18_rgbd_imu.md); call before the first frame. T_cam_imu is that of camera 0.
+  void setImu(const ImuCalibration& imu);
+  // The samples up to just after the next frame, before it is processed.
+  void addImu(const ImuSample& sample);
+  const InertialState* inertialState() const { return inertial_ ? &*inertial_ : nullptr; }
   const std::unordered_map<int64_t, MapPoint>& map() const { return map_; }
   const std::deque<Keyframe>& keyframes() const { return keyframes_; }
   const std::unordered_map<int64_t, InactivePoint>& inactiveMap() const { return inactive_; }
@@ -470,7 +492,11 @@ class MonocularOdometry {
   void triangulateNewPoints(const Keyframe& current, OdometryResult* result);
 
   // RGB-D: does a predicted depth match the sensor's, within noise and a few cm of pose error?
-  bool depthAgrees(double predicted, double measured) const;
+  bool depthAgrees(double predicted, double measured, int camera = 0) const;
+  // Pose of the camera that tracks `track_id`, for a pose of the reference camera.
+  Pose trackingCamera(int64_t track_id, const Pose& ref_from_world) const {
+    return rig_.camFromWorld(cameraOfTrack(track_id), ref_from_world);
+  }
 
   // --- Map reuse (docs/design/11_local_map_reuse.md).
   bool reuseEnabled() const { return camera_ && config_.reuse_mode != "off"; }
@@ -716,6 +742,7 @@ class MonocularOdometry {
 
   OdometryConfig config_;
   double focal_px_;
+  RigGeometry rig_;
   MonocularInitializer initializer_;
   OdometryState state_ = OdometryState::Initializing;
   std::unordered_map<int64_t, MapPoint> map_;
@@ -742,6 +769,24 @@ class MonocularOdometry {
   Pose last_good_pose_;
   int64_t last_good_timestamp_ns_ = 0;
   double last_good_depth_ = 1.0;  // median depth of its PnP inliers
+  // --- IMU. A pose relative to its keyframe, so that it follows the map.
+  struct RecentPose {
+    int64_t timestamp_ns = 0;
+    int64_t keyframe = 0;
+    Pose cam_from_keyframe;
+  };
+  // Remembers a posed frame, and now and then fits velocity, gravity and biases to the last ones.
+  void noteInertial(const OdometryResult& result);
+  bool fitInertial(int64_t reference_keyframe);
+  // The images gave no pose: takes the IMU's, and starts the map again if this frame has the depths for it.
+  bool bridge(const TrackedFrame& frame, OdometryResult* result);
+  std::optional<InertialState> inertial_;
+  std::deque<RecentPose> recent_poses_;  // some of the last seconds
+  RecentPose latest_pose_;               // the last of all
+  bool bridging_ = false;
+  RecentPose inertial_pose_;             // the last one that agreed with the IMU
+  RecentPose bridge_from_;
+  int64_t last_frame_ns_ = 0;
   // Constant angular velocity model.
   void updateMotion(const OdometryResult& result);
   MotionPrior motion_prior_;

@@ -110,6 +110,10 @@ loop_place_keyframes: 10
 # error of the position such a loop measures, per meter of distance to the landmarks: weight in the pose graph, and
 # corrections below 1.5 times that are not applied; 0: exact to 5 mm
 loop_noise_ratio: 0.04
+# with an IMU: predict the features from the rotation that the gyroscope measured
+imu_predict: true
+# RGB-D with an IMU: seconds to go on with the IMU's pose while the images give none; 0: off
+imu_bridge_s: 3.0
 # RGB-D: one bundle adjustment over every keyframe of the final map at the end of the run (refined trajectory only)
 global_ba: true
 # RGB-D: the same in the background, 5 keyframes after a loop was closed or a map was joined; moves the map in use

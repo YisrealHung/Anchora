@@ -2,12 +2,13 @@
 
 （2026-10-29 前名為 MyVO。名稱取自 anchor：舊地圖的地標「錨定」目前的估計，是精度提升的關鍵。）
 
-以 Apache-2.0 授權、只依公開論文自行實作（不使用任何 GPL 程式碼）的 CPU 即時視覺里程計，支援單目與 RGB-D。
+以 Apache-2.0 授權、只依公開論文自行實作（不使用任何 GPL 程式碼）的 CPU 即時視覺里程計，支援單目與 RGB-D；
+RGB-D 可用 1–4 台硬體同步的相機，也可以再加 IMU。
 目標是「低延遲、可商用」：在一般筆電上每幀 20 ms 以內，同時盡量接近 ORB-SLAM3 的精度。
 
-- 設計說明（寫在程式之前）：`docs/design/01–12`
+- 設計說明（寫在程式之前）：`docs/design/`
 - 驗證紀錄（每項改動的量測與取捨）：`docs/validation/`
-- 單元測試：114 個（GoogleTest），`scripts/build.ps1` 會一併執行
+- 單元測試：196 個（GoogleTest），`scripts/build.ps1` 會一併執行
 
 ## 目前的成績（TUM RGB-D freiburg1，i5-8300H 筆電）
 
@@ -235,6 +236,15 @@ anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth
 anchora_run --orbbec --rig rig.yaml --config config/frontend_orbbec.yaml
 ```
 
+RGB-D 的四種感測器組合（目前以錄好的資料執行，見設計說明 17、18）：
+
+| 組合 | 指令 |
+| --- | --- |
+| 1 台 RGB-D | `anchora_run --tum DIR --rig rig.yaml` |
+| 1 台 RGB-D + IMU | 同上，加 `--mode rgbd_imu`（讀 `DIR/imu.txt`） |
+| 1–4 台 RGB-D | `anchora_run --rig-dir DIR --rig rig.yaml`（`DIR/<相機名>/` 各是一個 TUM 序列） |
+| 1–4 台 RGB-D + IMU | 同上，加 `--mode rgbd_imu` |
+
 常用的輸出選項：
 
 | 選項 | 內容 |
@@ -254,6 +264,7 @@ anchora_run --orbbec --rig rig.yaml --config config/frontend_orbbec.yaml
 | `orb_features` | 500 | 每個關鍵幀的 ORB 數量 |
 | `relocalize` / `relocalize_max_frames` | true / 5 | 追丟後重新定位、最多嘗試的幀數 |
 | `background_low_priority` | true | 背景 BA 與地標更新以較低優先順序執行 |
+| `imu_bridge_s` | 3.0 | 影像求不出位姿時，用 IMU 接續的最長秒數；0 表示關閉 |
 | `synchronous_ba` + `ba_num_threads: 1` | false / 2 | 兩者一起設定時結果可逐位元重現（測試、比較用） |
 
 單目軌跡沒有公尺尺度。追丟後會重新初始化並開新段；間隔在 1 秒內時，新段延續前一段的座標與尺度

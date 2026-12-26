@@ -57,6 +57,56 @@ struct DepthError {
   double sigma_;
 };
 
+// The same two for a point seen by another camera of a rig: `pose` is that of the reference camera.
+struct RigReprojectionError {
+  RigReprojectionError(const Eigen::Vector2d& observed, double focal, const Pose& cam_from_ref)
+      : observed_(observed), focal_(focal), cam_from_ref_(cam_from_ref) {}
+
+  template <typename T>
+  bool operator()(const T* pose, const T* point, T* residual) const {
+    Eigen::Matrix<T, 3, 1> in_ref;
+    ceres::AngleAxisRotatePoint(pose, point, in_ref.data());
+    in_ref += Eigen::Map<const Eigen::Matrix<T, 3, 1>>(pose + 3);
+    const Eigen::Matrix<T, 3, 1> p = cam_from_ref_.R.cast<T>() * in_ref + cam_from_ref_.t.cast<T>();
+    if (p[2] < T(1e-6)) return false;
+    residual[0] = T(focal_) * (p[0] / p[2] - T(observed_.x()));
+    residual[1] = T(focal_) * (p[1] / p[2] - T(observed_.y()));
+    return true;
+  }
+
+  static ceres::CostFunction* create(const Eigen::Vector2d& observed, double focal, const Pose& cam_from_ref) {
+    return new ceres::AutoDiffCostFunction<RigReprojectionError, 2, 6, 3>(
+        new RigReprojectionError(observed, focal, cam_from_ref));
+  }
+
+  Eigen::Vector2d observed_;
+  double focal_;
+  Pose cam_from_ref_;
+};
+
+struct RigDepthError {
+  RigDepthError(double measured, double sigma, const Pose& cam_from_ref)
+      : measured_(measured), sigma_(sigma), axis_(cam_from_ref.R.row(2).transpose()), offset_(cam_from_ref.t.z()) {}
+
+  template <typename T>
+  bool operator()(const T* pose, const T* point, T* residual) const {
+    Eigen::Matrix<T, 3, 1> in_ref;
+    ceres::AngleAxisRotatePoint(pose, point, in_ref.data());
+    in_ref += Eigen::Map<const Eigen::Matrix<T, 3, 1>>(pose + 3);
+    residual[0] = (axis_.cast<T>().dot(in_ref) + T(offset_ - measured_)) / T(sigma_);
+    return true;
+  }
+
+  static ceres::CostFunction* create(double measured, double sigma, const Pose& cam_from_ref) {
+    return new ceres::AutoDiffCostFunction<RigDepthError, 1, 6, 3>(new RigDepthError(measured, sigma, cam_from_ref));
+  }
+
+  double measured_;
+  double sigma_;
+  Eigen::Vector3d axis_;
+  double offset_;
+};
+
 // 6-DoF relative SE(3) residual between cam_from_world poses of `from` (i) and `to` (j):
 //   R_ji_pred = R_j * R_i^T
 //   t_ji_pred = t_j - R_ji_pred * t_i

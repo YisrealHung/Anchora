@@ -12,6 +12,29 @@ namespace anchora {
 
 namespace {
 
+DepthCalibration parseDepth(const YAML::Node& node, const std::string& where) {
+  DepthCalibration depth;
+  if (node["registered_to"]) depth.registered_to = node["registered_to"].as<std::string>();
+  depth.scale = yaml::readNumber(node, "scale", where);
+  if (node["range"]) {
+    const auto range = yaml::readNumbers(node, "range", where, 2);
+    depth.min_range = range[0];
+    depth.max_range = range[1];
+  }
+  if (const YAML::Node noise = node["noise"]) {
+    depth.noise_a = yaml::readNumber(noise, "a", where + ".noise");
+    depth.noise_b = yaml::readNumber(noise, "b", where + ".noise");
+  }
+  if (node["T_color_depth"]) {
+    depth.T_color_depth = yaml::toMatrix<4, 4>(yaml::readNumbers(node, "T_color_depth", where, 16));
+  }
+  if (node["source"]) depth.source = node["source"].as<std::string>();
+  if (depth.scale <= 0 || depth.min_range < 0 || depth.max_range <= depth.min_range) {
+    throw CalibrationError(where + ": scale must be > 0 and range must satisfy 0 <= min < max");
+  }
+  return depth;
+}
+
 CameraCalibration parseCamera(const YAML::Node& node, const std::string& name) {
   const std::string where = "cameras." + name;
   CameraCalibration camera;
@@ -27,6 +50,11 @@ CameraCalibration parseCamera(const YAML::Node& node, const std::string& name) {
   if (node["rolling_shutter"]) camera.rolling_shutter = node["rolling_shutter"].as<bool>();
   if (node["readout_s"]) camera.readout_s = yaml::readNumber(node, "readout_s", where);
   if (camera.readout_s < 0.0 || camera.readout_s > 0.2) throw CalibrationError(where + ": readout_s must be in [0, 0.2]");
+  if (node["T_rig_cam"]) camera.T_rig_cam = yaml::toMatrix<4, 4>(yaml::readNumbers(node, "T_rig_cam", where, 16));
+  if (node["depth"]) {
+    camera.depth = parseDepth(node["depth"], where + ".depth");
+    if (!node["depth"]["registered_to"]) camera.depth->registered_to = name;
+  }
   if (node["source"]) camera.source = node["source"].as<std::string>();
   try {
     camera.makeModel();
@@ -34,29 +62,6 @@ CameraCalibration parseCamera(const YAML::Node& node, const std::string& name) {
     throw CalibrationError(where + ": " + e.what());
   }
   return camera;
-}
-
-DepthCalibration parseDepth(const YAML::Node& node) {
-  DepthCalibration depth;
-  if (node["registered_to"]) depth.registered_to = node["registered_to"].as<std::string>();
-  depth.scale = yaml::readNumber(node, "scale", "depth");
-  if (node["range"]) {
-    const auto range = yaml::readNumbers(node, "range", "depth", 2);
-    depth.min_range = range[0];
-    depth.max_range = range[1];
-  }
-  if (const YAML::Node noise = node["noise"]) {
-    depth.noise_a = yaml::readNumber(noise, "a", "depth.noise");
-    depth.noise_b = yaml::readNumber(noise, "b", "depth.noise");
-  }
-  if (node["T_color_depth"]) {
-    depth.T_color_depth = yaml::toMatrix<4, 4>(yaml::readNumbers(node, "T_color_depth", "depth", 16));
-  }
-  if (node["source"]) depth.source = node["source"].as<std::string>();
-  if (depth.scale <= 0 || depth.min_range < 0 || depth.max_range <= depth.min_range) {
-    throw CalibrationError("depth: scale must be > 0 and range must satisfy 0 <= min < max");
-  }
-  return depth;
 }
 
 ImuCalibration parseImu(const YAML::Node& node) {
@@ -76,6 +81,19 @@ ImuCalibration parseImu(const YAML::Node& node) {
   }
   if (node["source"]) imu.source = node["source"].as<std::string>();
   return imu;
+}
+
+void emitDepth(YAML::Emitter& out, const DepthCalibration& d) {
+  out << YAML::Key << "depth" << YAML::Value << YAML::BeginMap;
+  out << YAML::Key << "registered_to" << YAML::Value << d.registered_to;
+  out << YAML::Key << "scale" << YAML::Value << d.scale;
+  yaml::emitNumbers(out, "range", {d.min_range, d.max_range});
+  out << YAML::Key << "noise" << YAML::Value << YAML::Flow << YAML::BeginMap;
+  out << YAML::Key << "a" << YAML::Value << d.noise_a << YAML::Key << "b" << YAML::Value << d.noise_b;
+  out << YAML::EndMap;
+  if (d.T_color_depth) yaml::emitNumbers(out, "T_color_depth", yaml::fromMatrix(*d.T_color_depth));
+  out << YAML::Key << "source" << YAML::Value << d.source;
+  out << YAML::EndMap;
 }
 
 }  // namespace
@@ -100,7 +118,13 @@ Rig parseRig(const std::string& yaml_text) {
       const std::string name = entry.first.as<std::string>();
       rig.cameras[name] = parseCamera(entry.second, name);
     }
-    if (root["depth"]) rig.depth = parseDepth(root["depth"]);
+    if (root["rgbd_cameras"]) {
+      rig.rgbd_cameras = root["rgbd_cameras"].as<std::vector<std::string>>();
+      for (const std::string& name : rig.rgbd_cameras) {
+        if (!rig.cameras.count(name)) throw CalibrationError("rgbd_cameras: there is no cameras." + name);
+      }
+    }
+    if (root["depth"]) rig.depth = parseDepth(root["depth"], "depth");
     if (root["imu"]) rig.imu = parseImu(root["imu"]);
   } catch (const YAML::Exception& e) {
     throw CalibrationError(std::string("rig.yaml: ") + e.what());
@@ -129,24 +153,17 @@ std::string emitRig(const Rig& rig) {
     if (camera.R) yaml::emitNumbers(out, "R", yaml::fromMatrix(*camera.R));
     out << YAML::Key << "rolling_shutter" << YAML::Value << camera.rolling_shutter;
     if (camera.readout_s > 0.0) out << YAML::Key << "readout_s" << YAML::Value << camera.readout_s;
+    if (camera.T_rig_cam) yaml::emitNumbers(out, "T_rig_cam", yaml::fromMatrix(*camera.T_rig_cam));
+    if (camera.depth) emitDepth(out, *camera.depth);
     out << YAML::Key << "source" << YAML::Value << camera.source;
     out << YAML::EndMap;
   }
   out << YAML::EndMap;
 
-  if (rig.depth) {
-    const DepthCalibration& d = *rig.depth;
-    out << YAML::Key << "depth" << YAML::Value << YAML::BeginMap;
-    out << YAML::Key << "registered_to" << YAML::Value << d.registered_to;
-    out << YAML::Key << "scale" << YAML::Value << d.scale;
-    yaml::emitNumbers(out, "range", {d.min_range, d.max_range});
-    out << YAML::Key << "noise" << YAML::Value << YAML::Flow << YAML::BeginMap;
-    out << YAML::Key << "a" << YAML::Value << d.noise_a << YAML::Key << "b" << YAML::Value << d.noise_b;
-    out << YAML::EndMap;
-    if (d.T_color_depth) yaml::emitNumbers(out, "T_color_depth", yaml::fromMatrix(*d.T_color_depth));
-    out << YAML::Key << "source" << YAML::Value << d.source;
-    out << YAML::EndMap;
+  if (!rig.rgbd_cameras.empty()) {
+    out << YAML::Key << "rgbd_cameras" << YAML::Value << YAML::Flow << rig.rgbd_cameras;
   }
+  if (rig.depth) emitDepth(out, *rig.depth);
 
   if (rig.imu) {
     const ImuCalibration& imu = *rig.imu;

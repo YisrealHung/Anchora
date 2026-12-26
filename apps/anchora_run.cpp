@@ -7,12 +7,16 @@
 #include "anchora/depth/depth_image.hpp"
 #include "anchora/evaluation/trajectory.hpp"
 #include "anchora/frontend/feature_tracker.hpp"
+#include "anchora/frontend/rig_tracker.hpp"
+#include "anchora/io/imu_file.hpp"
+#include "anchora/io/rig_source.hpp"
 #include "anchora/odometry/monocular_odometry.hpp"
 
 #include <opencv2/highgui.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -27,14 +31,21 @@ using app::Args;
 
 namespace {
 
-constexpr const char* kUsage = R"(anchora_run (--camera N | --euroc DIR | --tum DIR) --rig rig.yaml [options]
+constexpr const char* kUsage = R"(anchora_run (--camera N | --euroc DIR | --tum DIR | --rig-dir DIR) --rig rig.yaml [options]
 
 %SOURCES%Calibration:
   --rig rig.yaml          [--camera-name color] [--allow-rescale]
   --readout-s S           override the rolling shutter readout time from rig.yaml
   --no-motion-prior       no rotation prediction / rolling shutter correction (comparison)
+Several RGB-D cameras (docs/design/17_multi_rgbd.md):
+  --rig-dir DIR           instead of --tum: DIR/<camera>/ is a TUM RGB-D sequence for each of the
+                          rgbd_cameras in rig.yaml, taken at the same times
+  --cameras a,b           use these cameras only, the first one as the reference
 Mode:
-  --mode rgbd|mono        default: rgbd (needs a depth section in rig.yaml and a depth stream)
+  --mode rgbd|rgbd_imu|mono  default: rgbd (needs a depth section in rig.yaml and a depth stream)
+                          rgbd_imu: with an IMU as well (docs/design/18_rgbd_imu.md)
+  --imu FILE              its samples, "timestamp gx gy gz ax ay az" per line; default: imu.txt in the
+                          directory of the sequence
   --depth-check           mono mode: compare map depths with sensor depths at every keyframe
                           (checks the depth scale without a board; docs/design/10_rgbd.md)
 Parameters:
@@ -167,23 +178,65 @@ int main(int argc, char** argv) {
     const Args args(argc, argv, 1);
     std::string usage = kUsage;
     usage.replace(usage.find("%SOURCES%"), 9, app::kSourceUsage);
-    if (args.has("help") || !app::hasSource(args) || !args.has("rig")) {
+    if (args.has("help") || !(app::hasSource(args) || args.has("rig-dir")) || !args.has("rig")) {
       std::cout << usage;
       return args.has("help") ? 0 : 1;
     }
     args.allowOnly({"orbbec", "camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
                     "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory",
                     "csv", "reuse-log", "headless", "max-frames", "realtime", "readout-s", "no-motion-prior", "mode",
-                    "depth-check", "help"});
+                    "depth-check", "rig-dir", "cameras", "imu", "help"});
 
-    const Mode mode = parseMode(args.get("mode", "rgbd"));
-    if (mode != Mode::Mono && mode != Mode::Rgbd) throw std::runtime_error("anchora_run supports --mode mono or rgbd");
+    // With an IMU the rest is as without.
+    const Mode with_sensors = parseMode(args.get("mode", "rgbd"));
+    if (with_sensors == Mode::MonoImu) throw std::runtime_error("anchora_run supports --mode mono, rgbd or rgbd_imu");
+    const bool use_imu = with_sensors == Mode::RgbdImu;
+    const Mode mode = use_imu ? Mode::Rgbd : with_sensors;
+    std::vector<ImuSample> imu;
+    size_t next_imu = 0;
+    if (use_imu) {
+      if (!args.has("imu") && !args.has("tum") && !args.has("rig-dir")) throw std::runtime_error("no IMU data: --imu FILE");
+      imu = loadImuFile(args.get("imu", args.get("rig-dir", args.get("tum", ""))  + (args.has("imu") ? "" : "/imu.txt")));
+      std::cout << "IMU: " << imu.size() << " samples\n";
+    }
     const bool depth_check = args.has("depth-check");
     if (depth_check && mode != Mode::Mono) throw std::runtime_error("--depth-check is for --mode mono");
     const bool use_depth = mode == Mode::Rgbd || depth_check;
 
-    const std::unique_ptr<ImageSource> source = app::openSource(args, use_depth);
-    const ResolvedCalibration calibration = app::loadCalibration(args, *source, use_depth ? Mode::Rgbd : Mode::Mono);
+    // Several cameras: a source and a front end of their own; calibration, image and depth below are those of
+    // the first one.
+    std::unique_ptr<RigSource> rig_source;
+    std::vector<RigCameraSetup> rig_cameras;
+    std::unique_ptr<ImageSource> source;
+    ResolvedCalibration calibration;
+    if (args.has("rig-dir")) {
+      if (mode != Mode::Rgbd) throw std::runtime_error("--rig-dir needs --mode rgbd");
+      const Rig rig = loadRig(args.get("rig"));
+      std::vector<std::string> names = rig.rgbd_cameras;
+      if (args.has("cameras")) {
+        names.clear();
+        std::istringstream list(args.get("cameras"));
+        for (std::string name; std::getline(list, name, ',');) names.push_back(name);
+      }
+      if (names.empty()) throw std::runtime_error("no cameras: rgbd_cameras in rig.yaml or --cameras");
+      ResolveOptions options;
+      options.mode = with_sensors;
+      rig_cameras = resolveRig(rig, names, options);
+      rig_source = std::make_unique<RigSource>(args.get("rig-dir"), names);
+      for (size_t i = 0; i < names.size(); ++i) {
+        const TumSource& s = rig_source->camera(i);
+        const CameraModel& model = *rig_cameras[i].calibration.camera;
+        if (s.width() != model.width() || s.height() != model.height()) {
+          throw std::runtime_error("camera " + names[i] + ": the images are not of the calibrated size");
+        }
+        std::cout << "camera " << names[i] << ": " << s.size() << " frames, " << s.framesWithDepth() << " with depth"
+                  << (i == 0 ? " (reference)" : "") << "\n";
+      }
+      calibration = rig_cameras[0].calibration;
+    } else {
+      source = app::openSource(args, use_depth);
+      calibration = app::loadCalibration(args, *source, use_imu ? Mode::RgbdImu : use_depth ? Mode::Rgbd : Mode::Mono);
+    }
     const CameraModelPtr camera = calibration.camera;
     double readout_s = calibration.readout_s;
     if (args.has("readout-s")) readout_s = args.getDouble("readout-s", 0.0);
@@ -202,8 +255,12 @@ int main(int argc, char** argv) {
     std::cout << "rolling shutter readout " << readout_s * 1000.0 << " ms, motion prior "
               << (use_motion_prior ? "on" : "off") << "\n";
     const FrontendConfig frontend_defaults = mode == Mode::Mono ? monocularFrontendConfig() : FrontendConfig{};
-    CpuKltTracker tracker(args.has("config") ? loadFrontendConfig(args.get("config"), frontend_defaults) : frontend_defaults,
-                          camera);
+    const FrontendConfig frontend_config =
+        args.has("config") ? loadFrontendConfig(args.get("config"), frontend_defaults) : frontend_defaults;
+    CpuKltTracker tracker(frontend_config, camera);
+    std::unique_ptr<RigTracker> rig_tracker;
+    if (rig_source) rig_tracker = std::make_unique<RigTracker>(frontend_config, rig_cameras);
+    std::vector<ImageFrame> rig_images;
     tracker.setRollingShutterReadout(readout_s);
     const OdometryConfig odometry_defaults = mode == Mode::Mono ? monocularOdometryConfig() : OdometryConfig{};
     MonocularOdometry odometry(
@@ -211,6 +268,8 @@ int main(int argc, char** argv) {
                                     : odometry_defaults,
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
     if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
+    if (rig_cameras.size() > 1) odometry.setRig(rigGeometry(rig_cameras));
+    if (use_imu) odometry.setImu(*calibration.imu);
     odometry.setCamera(camera);
 
     std::ofstream trajectory, csv, reuse_log;
@@ -233,7 +292,7 @@ int main(int argc, char** argv) {
       if (!csv) throw std::runtime_error("cannot write " + args.get("csv"));
       csv << "timestamp_ns,state,event,segment,has_pose,features,pnp_correspondences,pnp_inliers,map_points,"
              "keyframe,new_points,ms_frontend,ms_depth,ms_odometry,ms_merge,ms_pnp,ms_keyframe,ba_ran,"
-             "ms_preprocess,ms_track,ms_ransac,ms_detect,rotation_only\n";
+             "ms_preprocess,ms_track,ms_ransac,ms_detect,rotation_only,inertial_only\n";
     }
     if (args.has("reuse-log")) {
       reuse_log.open(args.get("reuse-log"), std::ios::binary);
@@ -252,6 +311,7 @@ int main(int argc, char** argv) {
     int initialized = 0;
     int provisional = 0, upgraded = 0;
     int rotation_posed = 0;  // frames whose pose is from the rotation alone
+    int inertial_posed = 0;  // ... and from the IMU alone
     int aligned = 0;         // new segments moved onto the previous map
     int global_ba_applied = 0;  // in the background, while the map was in use
     int loops_closed = 0;    // SE(3) loop closures (RGB-D)
@@ -266,17 +326,35 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point first_at;
     int64_t first_ns = -1;
 
-    while (paused || source->next(&frame)) {
+    const auto next = [&]() {
+      if (!rig_source) return source->next(&frame);
+      if (!rig_source->next(&rig_images)) return false;
+      frame = rig_images[0];
+      return true;
+    };
+    while (paused || next()) {
       if (!paused) {
         if (first_ns < 0) {
           first_ns = frame.timestamp_ns;
           first_at = std::chrono::steady_clock::now();
         }
         if (realtime) std::this_thread::sleep_until(first_at + std::chrono::nanoseconds(frame.timestamp_ns - first_ns));
-        if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior());
-        tracked = tracker.track(frame);
+        // The sample after the frame as well: the motion ends between two of them.
+        const int64_t imu_until =
+            frame.timestamp_ns + (use_imu ? std::llround((calibration.imu->time_offset_s + 0.02) * 1e9) : 0);
+        for (; next_imu < imu.size() && imu[next_imu].timestamp_ns <= imu_until; ++next_imu) odometry.addImu(imu[next_imu]);
+        if (rig_tracker) {
+          if (use_motion_prior) rig_tracker->setMotionPrior(odometry.motionPrior(frame.timestamp_ns));
+          const auto rig_start = std::chrono::steady_clock::now();
+          tracked = rig_tracker->track(rig_images);  // the depths as well
+          tracked.stats.ms_total =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rig_start).count();
+        } else {
+          if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior(frame.timestamp_ns));
+          tracked = tracker.track(frame);
+        }
         const auto depth_start = std::chrono::steady_clock::now();
-        if (use_depth && !frame.depth.empty()) {
+        if (!rig_tracker && use_depth && !frame.depth.empty()) {
           cv::Mat depth_m = depthToMeters(frame.depth, calibration.depth->scale);
           if (registration) depth_m = registration->apply(depth_m);
           fillFeatureDepths(&tracked, depth_m, *sampler);
@@ -328,6 +406,7 @@ int main(int argc, char** argv) {
         provisional += result.provisional_points;
         upgraded += result.upgraded_points;
         if (result.rotation_only) ++rotation_posed;
+        if (result.inertial_only) ++inertial_posed;
         if (result.global_ba_applied) {
           ++global_ba_applied;
           std::cout << "[vo] frame " << frames - 1 << ": global BA taken into the map (moved by " << std::fixed
@@ -387,7 +466,8 @@ int main(int argc, char** argv) {
               << ms_depth << ","
               << result.ms << "," << result.ms_merge << "," << result.ms_pnp << "," << result.ms_keyframe << ","
               << result.ba_ran << "," << tracked.stats.ms_preprocess << "," << tracked.stats.ms_track << ","
-              << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "," << result.rotation_only << "\n";
+              << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "," << result.rotation_only << ","
+              << result.inertial_only << "\n";
         }
 
         if (!headless) {
@@ -395,6 +475,7 @@ int main(int argc, char** argv) {
           if (canvas.depth() != CV_8U) canvas.convertTo(canvas, CV_8U, 1.0 / 256.0);
           const std::unordered_set<int64_t> inliers(result.inlier_ids.begin(), result.inlier_ids.end());
           for (const auto& f : tracked.features) {
+            if (cameraOfTrack(f.id) != 0) continue;  // only the first camera is drawn
             if (inliers.count(f.id)) {
               cv::circle(canvas, f.pixel, 3, {0, 255, 0}, cv::FILLED, cv::LINE_AA);
             } else if (odometry.map().count(f.id)) {
@@ -447,6 +528,7 @@ int main(int argc, char** argv) {
               << "initializations        " << initialized << " (rejected in probation " << rejected
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "  of which rotation only " << rotation_posed << "\n"
+              << (use_imu ? "  of which IMU only      " + std::to_string(inertial_posed) + "\n" : "")
               << "segments aligned       " << aligned << "\n"
               << "global BA in the map   " << global_ba_applied << "\n"
               << "loops closed           " << loops_closed << "\n"

@@ -1,0 +1,23 @@
+// Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+#include "anchora/io/rig_source.hpp"
+
+#include <stdexcept>
+
+namespace anchora {
+
+RigSource::RigSource(const std::string& root, const std::vector<std::string>& cameras, double max_dt_s)
+    : max_dt_ns_(static_cast<int64_t>(max_dt_s * 1e9)) {
+  if (cameras.empty()) throw std::invalid_argument("RigSource: no camera");
+  for (const std::string& name : cameras) cameras_.push_back(std::make_unique<TumSource>(root + "/" + name, true));
+}
+
+bool RigSource::next(std::vector<ImageFrame>* images) {
+  images->assign(cameras_.size(), ImageFrame{});
+  if (!cameras_[0]->next(&(*images)[0])) return false;
+  for (size_t i = 1; i < cameras_.size(); ++i) {
+    cameras_[i]->nearest((*images)[0].timestamp_ns, max_dt_ns_, &(*images)[i]);
+  }
+  return true;
+}
+
+}  // namespace anchora

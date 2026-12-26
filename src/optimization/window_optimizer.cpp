@@ -117,10 +117,10 @@ class PriorCost : public ceres::CostFunction {
 
 bool usable(const Keyframe& kf, const MapPoint& point) { return kf.index > point.marginalized_until; }
 
-double pixelError(const Vector6d& pose, const Eigen::Vector3d& point, const Eigen::Vector2d& observed, double focal) {
-  const ReprojectionError f(observed, focal);
+double pixelError(const ceres::CostFunction& cost, const Vector6d& pose, const Eigen::Vector3d& point) {
+  const double* parameters[] = {pose.data(), point.data()};
   double residual[2];
-  if (!f(pose.data(), point.data(), residual)) return 1e9;
+  if (!cost.Evaluate(parameters, residual, nullptr)) return 1e9;
   return std::hypot(residual[0], residual[1]);
 }
 
@@ -142,6 +142,24 @@ Pose vectorToPose(const Vector6d& v) {
 }
 
 WindowOptimizer::WindowOptimizer(const BaConfig& config, double focal_px) : config_(config), focal_px_(focal_px) {}
+
+double WindowOptimizer::depthSigma(double z, int camera) const {
+  if (camera == 0) return config_.depth_noise_a + config_.depth_noise_b * z * z;
+  const RigCamera& c = rig_.cameras.at(static_cast<size_t>(camera));
+  return c.depth_noise_a + c.depth_noise_b * z * z;
+}
+
+ceres::CostFunction* WindowOptimizer::reprojectionCost(int camera, const Eigen::Vector2d& observed) const {
+  if (camera == 0) return ReprojectionError::create(observed, focal_px_);
+  const RigCamera& c = rig_.cameras.at(static_cast<size_t>(camera));
+  return RigReprojectionError::create(observed, c.focal_px, c.cam_from_ref);
+}
+
+ceres::CostFunction* WindowOptimizer::depthCost(int camera, double measured) const {
+  const double sigma = depthSigma(measured, camera);
+  if (camera == 0) return DepthError::create(measured, sigma);
+  return RigDepthError::create(measured, sigma, rig_.cameras.at(static_cast<size_t>(camera)).cam_from_ref);
+}
 
 BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
                                   const std::unordered_set<int64_t>& fixed,
@@ -174,13 +192,13 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
     for (const auto& [id, observed] : kf.observations) {
       const auto it = points.find(id);
       if (it == points.end() || !usable(kf, map.at(id))) continue;
-      problem.AddResidualBlock(ReprojectionError::create(observed, focal_px_), new ceres::HuberLoss(config_.huber_px),
+      const int camera = cameraOfTrack(id);
+      problem.AddResidualBlock(reprojectionCost(camera, observed), new ceres::HuberLoss(config_.huber_px),
                                poses[kf.index].data(), it->second.data());
       ++stats.residuals;
       const auto depth = config_.use_depth ? kf.depths.find(id) : kf.depths.end();
       if (depth != kf.depths.end()) {
-        problem.AddResidualBlock(DepthError::create(depth->second, depthSigma(depth->second)),
-                                 new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
+        problem.AddResidualBlock(depthCost(camera, depth->second), new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
         ++stats.residuals;
       }
     }
@@ -195,13 +213,12 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
         const auto anchor = anchors->find(id);
         if (anchor == anchors->end()) continue;
         const auto it = landmarks.emplace(id, anchor->second.position).first;
-        problem.AddResidualBlock(ReprojectionError::create(observed, focal_px_), new ceres::HuberLoss(config_.huber_px),
+        problem.AddResidualBlock(reprojectionCost(0, observed), new ceres::HuberLoss(config_.huber_px),
                                  poses[kf.index].data(), it->second.data());
         ++stats.landmark_residuals;
         const auto depth = config_.use_depth ? kf.landmark_depths.find(id) : kf.landmark_depths.end();
         if (depth != kf.landmark_depths.end()) {
-          problem.AddResidualBlock(DepthError::create(depth->second, depthSigma(depth->second)),
-                                   new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
+          problem.AddResidualBlock(depthCost(0, depth->second), new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
           ++stats.landmark_residuals;
         }
       }
@@ -266,7 +283,8 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
     for (const auto& [id, observed] : kf.observations) {
       const auto it = points.find(id);
       if (it == points.end() || !usable(kf, map.at(id))) continue;
-      if (pixelError(poses[kf.index], it->second, observed, focal_px_) > config_.outlier_px) bad.push_back(id);
+      const std::unique_ptr<ceres::CostFunction> cost(reprojectionCost(cameraOfTrack(id), observed));
+      if (pixelError(*cost, poses[kf.index], it->second) > config_.outlier_px) bad.push_back(id);
     }
     for (int64_t id : bad) kf.observations.erase(id);
     stats.removed_observations += static_cast<int>(bad.size());
@@ -275,8 +293,9 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
     for (const auto& [id, measured] : kf.depths) {
       const auto it = points.find(id);
       if (it == points.end() || !kf.observations.count(id) || !usable(kf, map.at(id))) continue;
-      const double z = vectorToPose(poses[kf.index]).apply(it->second).z();
-      if (std::abs(z - measured) > config_.outlier_px * depthSigma(measured)) bad_depth.push_back(id);
+      const int camera = cameraOfTrack(id);
+      const double z = rig_.camFromWorld(camera, vectorToPose(poses[kf.index])).apply(it->second).z();
+      if (std::abs(z - measured) > config_.outlier_px * depthSigma(measured, camera)) bad_depth.push_back(id);
     }
     for (int64_t id : bad_depth) kf.depths.erase(id);
     stats.removed_observations += static_cast<int>(bad_depth.size());
@@ -381,7 +400,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
     for (const auto& kf : keyframes) {
       const auto obs = kf.observations.find(id);
       if (obs == kf.observations.end() || !usable(kf, map.at(id))) continue;
-      const std::unique_ptr<ceres::CostFunction> cost(ReprojectionError::create(obs->second, focal_px_));
+      const std::unique_ptr<ceres::CostFunction> cost(reprojectionCost(cameraOfTrack(id), obs->second));
       const Vector6d& pose = poses.at(kf.index);
       const double* parameters[] = {pose.data(), point.data()};
       Eigen::Vector2d r;
@@ -406,7 +425,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
       if (!config_.use_depth || !kf.observations.count(id) || !usable(kf, map.at(id))) continue;
       const auto depth = kf.depths.find(id);
       if (depth == kf.depths.end()) continue;
-      const std::unique_ptr<ceres::CostFunction> cost(DepthError::create(depth->second, depthSigma(depth->second)));
+      const std::unique_ptr<ceres::CostFunction> cost(depthCost(cameraOfTrack(id), depth->second));
       const Vector6d& pose = poses.at(kf.index);
       const double* parameters[] = {pose.data(), point.data()};
       double r = 0.0;

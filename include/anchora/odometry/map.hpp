@@ -59,6 +59,7 @@ struct KeyframeObservation {
   int64_t point = 0;             // track id or landmark id
   float x = 0.0f, y = 0.0f;      // normalized coordinates
   float depth = 0.0f;            // sensor depth (m), 0 = none
+  uint8_t camera = 0;            // of the rig, which saw it
 };
 
 // An ORB landmark as the window optimization sees it: a point with a Gaussian prior at the

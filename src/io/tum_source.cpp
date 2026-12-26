@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 
@@ -61,7 +62,23 @@ TumSource::TumSource(const std::string& root, bool load_depth, double max_depth_
 
 bool TumSource::next(ImageFrame* frame) {
   if (cursor_ >= entries_.size()) return false;
-  const Entry& entry = entries_[cursor_++];
+  read(entries_[cursor_++], frame);
+  return true;
+}
+
+bool TumSource::nearest(int64_t timestamp_ns, int64_t max_dt_ns, ImageFrame* frame) const {
+  auto it = std::lower_bound(entries_.begin(), entries_.end(), timestamp_ns,
+                             [](const Entry& e, int64_t t) { return e.timestamp_ns < t; });
+  if (it != entries_.begin() &&
+      (it == entries_.end() || timestamp_ns - std::prev(it)->timestamp_ns < it->timestamp_ns - timestamp_ns)) {
+    --it;
+  }
+  if (it == entries_.end() || std::llabs(it->timestamp_ns - timestamp_ns) > max_dt_ns) return false;
+  read(*it, frame);
+  return true;
+}
+
+void TumSource::read(const Entry& entry, ImageFrame* frame) {
   frame->timestamp_ns = entry.timestamp_ns;
   frame->image = cv::imread(entry.path, cv::IMREAD_UNCHANGED);
   if (frame->image.empty()) throw std::runtime_error("cannot read " + entry.path);
@@ -72,7 +89,6 @@ bool TumSource::next(ImageFrame* frame) {
       throw std::runtime_error("cannot read 16-bit depth " + entry.depth_path);
     }
   }
-  return true;
 }
 
 }  // namespace anchora

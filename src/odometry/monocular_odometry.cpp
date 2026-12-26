@@ -5,6 +5,7 @@
 #include "anchora/common/thread_priority.hpp"
 #include "anchora/geometry/rotation.hpp"
 #include "anchora/odometry/loop_evidence.hpp"
+#include "anchora/odometry/rig_pnp.hpp"
 
 #include <Eigen/Geometry>
 #include <opencv2/calib3d.hpp>
@@ -69,7 +70,7 @@ Keyframe makeKeyframe(int64_t index, const TrackedFrame& frame, const Pose& pose
 }
 
 KeyframeObservation observation(int64_t point, const Eigen::Vector2d& normalized, double depth) {
-  return {point, static_cast<float>(normalized.x()), static_cast<float>(normalized.y()), static_cast<float>(depth)};
+  return {point, static_cast<float>(normalized.x()), static_cast<float>(normalized.y()), static_cast<float>(depth), 0};
 }
 
 // The feature tracks a keyframe observed, with their depths.
@@ -79,6 +80,7 @@ std::vector<KeyframeObservation> trackObservations(const Keyframe& kf) {
   for (const auto& [id, observed] : kf.observations) {
     const auto depth = kf.depths.find(id);
     out.push_back(observation(id, observed, depth != kf.depths.end() ? depth->second : 0.0));
+    out.back().camera = static_cast<uint8_t>(cameraOfTrack(id));
   }
   return out;
 }
@@ -189,6 +191,8 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"loop_max_drift_chi2", [&](const YAML::Node& n) { c.loop_max_drift_chi2 = n.as<double>(); }},
       {"loop_by_place", [&](const YAML::Node& n) { c.loop_by_place = n.as<bool>(); }},
       {"loop_place_keyframes", [&](const YAML::Node& n) { c.loop_place_keyframes = n.as<int>(); }},
+      {"imu_predict", [&](const YAML::Node& n) { c.imu_predict = n.as<bool>(); }},
+      {"imu_bridge_s", [&](const YAML::Node& n) { c.imu_bridge_s = n.as<double>(); }},
       {"loop_noise_ratio", [&](const YAML::Node& n) { c.loop_noise_ratio = n.as<double>(); }},
       {"loop_min_shift_m", [&](const YAML::Node& n) { c.loop_min_shift_m = n.as<double>(); }},
       {"global_ba", [&](const YAML::Node& n) { c.global_ba = n.as<bool>(); }},
@@ -256,11 +260,22 @@ void MonocularOdometry::enableDepth(const DepthCalibration& depth) {
   optimizer_.setConfig(config_.ba);
 }
 
-bool MonocularOdometry::depthAgrees(double predicted, double measured) const {
+void MonocularOdometry::setRig(const RigGeometry& rig) {
+  if (!rgbd_) throw std::logic_error("several cameras need depth: call enableDepth first");
+  if (rig.cameras.size() > static_cast<size_t>(kMaxRigCameras)) {
+    throw std::invalid_argument("at most " + std::to_string(kMaxRigCameras) + " cameras");
+  }
+  rig_ = rig;
+  optimizer_.setRig(rig);
+}
+
+bool MonocularOdometry::depthAgrees(double predicted, double measured, int camera) const {
   // Both the map point (from an earlier depth or a triangulation) and the measurement are
   // noisy, and a pose that is right to a few centimetres shifts every depth by as much:
   // this only has to reject wrong poses or matches, not grade good ones.
-  const double sigma = config_.ba.depth_noise_a + config_.ba.depth_noise_b * measured * measured;
+  const double a = camera == 0 ? config_.ba.depth_noise_a : rig_.cameras[static_cast<size_t>(camera)].depth_noise_a;
+  const double b = camera == 0 ? config_.ba.depth_noise_b : rig_.cameras[static_cast<size_t>(camera)].depth_noise_b;
+  const double sigma = a + b * measured * measured;
   return std::abs(predicted - measured) <= 3.0 * std::sqrt(2.0) * sigma + 0.03 * measured;
 }
 
@@ -486,10 +501,9 @@ void MonocularOdometry::seedFromDepth(const TrackedFrame& frame, const Pose& pos
     kf.observations.erase(id);
     kf.depths.erase(id);
   }
-  const Pose world_from_cam = inverse(pose);
   for (const auto& [id, depth] : kf.depths) {
     MapPoint point;
-    point.position = world_from_cam.apply(fromDepth(kf.observations.at(id), depth));
+    point.position = inverse(trackingCamera(id, pose)).apply(fromDepth(kf.observations.at(id), depth));
     point.first_keyframe = kf.index;
     point.observations = 1;
     map_[id] = point;
@@ -693,7 +707,7 @@ void MonocularOdometry::dropDivergedPoints(const BaJobResult& result) {
     const double distance = (it->second.position - center).norm();
     // Seen by the newest keyframe but behind it: diverged through infinity.
     const bool behind = result.keyframes.back().observations.count(entry.first) &&
-                        newest.apply(it->second.position).z() <= 0.0;
+                        trackingCamera(entry.first, newest).apply(it->second.position).z() <= 0.0;
     if (distance <= limit && !behind) continue;  // (a NaN distance is dropped)
     map_.erase(it);
   }
@@ -773,6 +787,8 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
     }
     if (result.has_pose && !rgbd_ && config_.rotation_only) last_posed_ = posedFrame(frame, result.cam_from_world);
     updateMotion(result);
+    noteInertial(result);
+    last_frame_ns_ = frame.timestamp_ns;
     result.state = state_;
     result.segment = segment_;
     result.map_points = static_cast<int>(map_.size());
@@ -910,7 +926,27 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   cv::Mat rvec, tvec;
   std::vector<int> inliers;
   const double threshold = config_.pnp_threshold_px / focal_px_;
-  if (ok) {
+  if (ok && !rig_.single()) {
+    const auto match = [&](size_t i) {
+      return RigMatch{{object[i].x, object[i].y, object[i].z}, {image[i].x, image[i].y}, cameraOfTrack(ids[i])};
+    };
+    std::vector<RigMatch> solve, all;
+    for (size_t i : solve_set) solve.push_back(match(i));
+    for (size_t i = 0; i < ids.size(); ++i) all.push_back(match(i));
+    const RigPnpResult solved =
+        solveRigPnp(solve, rig_, config_.pnp_threshold_px, 200, has_last_good_ ? &last_good_pose_ : nullptr);
+    ok = solved.found;
+    if (ok) {
+      inliers = rigInliers(all, rig_, solved.ref_from_world, config_.pnp_threshold_px);
+      cv::Mat R(3, 3, CV_64F);
+      tvec.create(3, 1, CV_64F);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) R.at<double>(r, c) = solved.ref_from_world.R(r, c);
+        tvec.at<double>(r) = solved.ref_from_world.t[r];
+      }
+      cv::Rodrigues(R, rvec);
+    }
+  } else if (ok) {
     const cv::Mat identity = cv::Mat::eye(3, 3, CV_64F);
     std::vector<cv::Point3d> solve_object;
     std::vector<cv::Point2d> solve_image;
@@ -1011,8 +1047,9 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       const double measured = sensor_depth[static_cast<size_t>(i)];
       if (measured <= 0.0 || provisional[static_cast<size_t>(i)]) continue;
       ++with_depth;
-      const Eigen::Vector3d& X = map_.at(ids[static_cast<size_t>(i)]).position;
-      if (depthAgrees((pose.R * X + pose.t).z(), measured)) ++agreeing;
+      const int64_t id = ids[static_cast<size_t>(i)];
+      const Eigen::Vector3d& X = map_.at(id).position;
+      if (depthAgrees(trackingCamera(id, pose).apply(X).z(), measured, cameraOfTrack(id))) ++agreeing;
     }
     result.depth_agreement = with_depth > 0 ? static_cast<double>(agreeing) / with_depth : 0.0;
   };
@@ -1082,6 +1119,8 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
 
   result.ms_pnp = since(pnp_start);
+  if (failed && bridge(frame, &result)) return finish();
+  bridging_ = false;
   if (failed) {
     result.event = state_ == OdometryState::Probation ? OdometryEvent::InitializationRejected
                                                       : OdometryEvent::TrackingLost;
@@ -1128,7 +1167,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       ++point.observations;
       point.outlier_streak = 0;
       result.inlier_ids.push_back(ids[i]);
-      inlier_depths.push_back((pose.R * point.position + pose.t).z());
+      inlier_depths.push_back(trackingCamera(ids[i], pose).apply(point.position).z());
     } else {
       // Unrefined landmarks miss the threshold now and then; only persistent outliers go.
       result.outlier_ids.push_back(ids[i]);
@@ -1165,6 +1204,112 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   }
   result.ms_keyframe = since(keyframe_start);
   return finish();
+}
+
+MotionPrior MonocularOdometry::motionPrior(int64_t timestamp_ns) const {
+  MotionPrior prior;
+  if (inertial_ && config_.imu_predict && last_frame_ns_ > 0 && timestamp_ns - last_frame_ns_ < 500'000'000 &&
+      inertial_->angularVelocity(last_frame_ns_, timestamp_ns, &prior.angular_velocity)) {
+    prior.valid = true;
+    return prior;
+  }
+  return motion_prior_;
+}
+
+void MonocularOdometry::setImu(const ImuCalibration& imu) { inertial_.emplace(imu); }
+
+void MonocularOdometry::addImu(const ImuSample& sample) {
+  if (inertial_) inertial_->add(sample);
+}
+
+void MonocularOdometry::noteInertial(const OdometryResult& result) {
+  if (!inertial_ || !rgbd_) return;  // a monocular map has no metric scale
+  // Where the pose jumps, the motion before says nothing about the one after.
+  if (!result.has_pose || result.event == OdometryEvent::Initialized || result.event == OdometryEvent::Relocalized ||
+      result.aligned) {
+    recent_poses_.clear();
+    latest_pose_ = inertial_pose_ = RecentPose{};
+    inertial_->invalidate();
+  }
+  // A pose on few points is not good enough to take a velocity from.
+  if (!result.has_pose || result.inertial_only || result.reference_keyframe < 0 ||
+      (result.event == OdometryEvent::None && result.pnp_inliers < 2 * config_.min_pnp_inliers)) {
+    return;
+  }
+  latest_pose_ = {result.timestamp_ns, result.reference_keyframe, result.cam_from_reference};
+  constexpr int64_t kEveryNs = 200'000'000;
+  constexpr size_t kPoses = 12;
+  if (!recent_poses_.empty() && result.timestamp_ns - recent_poses_.back().timestamp_ns < kEveryNs) return;
+  recent_poses_.push_back(latest_pose_);
+  if (recent_poses_.size() > kPoses) recent_poses_.pop_front();
+  fitInertial(result.reference_keyframe);  // for the gyroscope's bias
+}
+
+bool MonocularOdometry::fitInertial(int64_t reference_keyframe) {
+  Pose reference;
+  if (!keyframePose(reference_keyframe, &reference)) return false;
+  // In the frame of a keyframe: the map may be moved while the outcome is in use.
+  std::vector<TimedPose> poses;
+  const auto add = [&](const RecentPose& p) {
+    Pose keyframe;
+    if (!keyframePose(p.keyframe, &keyframe)) return;
+    poses.push_back({p.timestamp_ns, compose(p.cam_from_keyframe, compose(keyframe, inverse(reference)))});
+  };
+  for (const RecentPose& p : recent_poses_) add(p);
+  if (!recent_poses_.empty() && latest_pose_.timestamp_ns > recent_poses_.back().timestamp_ns) add(latest_pose_);
+  if (!inertial_->fit(poses)) return false;
+  inertial_pose_ = {latest_pose_.timestamp_ns, reference_keyframe, latest_pose_.cam_from_keyframe};
+  return true;
+}
+
+bool MonocularOdometry::bridge(const TrackedFrame& frame, OdometryResult* result) {
+  if (!inertial_ || !rgbd_ || config_.imu_bridge_s <= 0.0 || state_ != OdometryState::Tracking) return false;
+  if (!bridging_) {
+    if (recent_poses_.empty() || keyframes_.empty()) return false;
+    const int64_t reference = latest_pose_.keyframe;
+    Pose keyframe;
+    if (keyframePose(reference, &keyframe)) fitInertial(reference);
+    // Where the last poses contradict the IMU (few points on a white wall), from the last one that did not.
+    if (!inertial_->valid() || inertial_pose_.timestamp_ns == 0) return false;
+    bridge_from_ = inertial_pose_;
+  }
+  const double seconds = static_cast<double>(frame.timestamp_ns - bridge_from_.timestamp_ns) * 1e-9;
+  Pose cam_from_keyframe, keyframe;
+  if (seconds > config_.imu_bridge_s || !keyframePose(bridge_from_.keyframe, &keyframe) ||
+      !inertial_->predict({bridge_from_.timestamp_ns, bridge_from_.cam_from_keyframe}, frame.timestamp_ns,
+                          &cam_from_keyframe)) {
+    return false;
+  }
+  bridging_ = true;
+  Pose pose = compose(cam_from_keyframe, keyframe);
+  result->event = OdometryEvent::None;
+  result->inertial_only = true;
+
+  int with_depth = 0;
+  for (const auto& f : frame.features) with_depth += (f.has_normalized && f.depth_m > 0.0f) ? 1 : 0;
+  if (with_depth >= init_min_features_) {
+    result->event = OdometryEvent::Reanchored;
+    result->inertial_only = false;
+    // After a while the IMU is off by some centimeters: the old landmarks may tell where the camera is. What
+    // they say has to be near.
+    Pose found;
+    int inliers = 0, matches = 0;
+    if (seconds > 0.5 && relocalize(frame, &found, &inliers, &matches, result) &&
+        (found.centerInA() - pose.centerInA()).norm() <= 0.1 + 0.2 * seconds &&
+        rotationAngleDeg(found.R, pose.R) <= 5.0) {
+      pose = found;
+      result->event = OdometryEvent::Relocalized;
+    }
+    seedFromDepth(frame, pose);
+    if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), result);
+    bridging_ = false;
+  }
+  result->has_pose = true;
+  result->cam_from_world = pose;
+  has_last_good_ = true;
+  last_good_pose_ = pose;
+  last_good_timestamp_ns_ = frame.timestamp_ns;
+  return true;
 }
 
 void MonocularOdometry::updateMotion(const OdometryResult& result) {
@@ -1219,7 +1364,7 @@ bool MonocularOdometry::shouldInsertKeyframe(const TrackedFrame& frame, const Po
 
   // Baseline relative to the scene depth: enough to triangulate new points?
   std::vector<double> depths;
-  for (const auto& entry : map_) depths.push_back((pose.R * entry.second.position + pose.t).z());
+  for (const auto& entry : map_) depths.push_back(trackingCamera(entry.first, pose).apply(entry.second.position).z());
   const double depth = median(depths);
   if (depth <= 0.0 || keyframes_.empty()) return false;
   const double baseline =
@@ -1250,8 +1395,6 @@ void MonocularOdometry::insertKeyframe(const TrackedFrame& frame, const Pose& po
 }
 
 void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryResult* result) {
-  const double max_error = config_.max_reprojection_px / focal_px_;
-  const Pose world_from_current = inverse(current.cam_from_world);
 
   // When the map is running out, tracks that cannot be triangulated get a provisional
   // point at the typical scene depth so that rotation-only motion keeps being tracked.
@@ -1261,7 +1404,7 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     const auto it = map_.find(entry.first);
     if (it == map_.end()) continue;
     ++tracked;
-    if (!it->second.provisional) depths.push_back(current.cam_from_world.apply(it->second.position).z());
+    if (!it->second.provisional) depths.push_back(trackingCamera(entry.first, current.cam_from_world).apply(it->second.position).z());
   }
   const bool allow_provisional = rescue_keyframe_ || mapRunningLow(tracked, current.observations.size());
   const double typical_depth = depths.empty() ? 1.0 : std::max(median(depths), 1e-3);
@@ -1270,6 +1413,11 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     const auto existing = map_.find(id);
     const bool upgrade = existing != map_.end() && existing->second.provisional;
     if (existing != map_.end() && !upgrade) continue;
+    const int camera = cameraOfTrack(id);
+    const double max_error =
+        config_.max_reprojection_px / (camera == 0 ? focal_px_ : rig_.cameras[static_cast<size_t>(camera)].focal_px);
+    const Pose cam_from_world = trackingCamera(id, current.cam_from_world);
+    const Pose world_from_current = inverse(cam_from_world);
 
     // RGB-D: a reliable sensor depth gives the point directly.
     const auto depth = current.depths.find(id);
@@ -1300,7 +1448,8 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
     bool low_parallax = first == nullptr;
     if (first) {
       const Eigen::Vector2d& in_first = first->observations.at(id);
-      const Pose current_from_first = compose(current.cam_from_world, inverse(first->cam_from_world));
+      const Pose first_from_world = trackingCamera(id, first->cam_from_world);
+      const Pose current_from_first = compose(cam_from_world, inverse(first_from_world));
       low_parallax = rotationCompensatedParallaxDeg(in_first, in_current, current_from_first.R) <
                      config_.min_triangulation_parallax_deg;
       Eigen::Vector3d X;
@@ -1311,7 +1460,7 @@ void MonocularOdometry::triangulateNewPoints(const Keyframe& current, OdometryRe
                           parallaxDeg(X, current_from_first) >= config_.min_triangulation_parallax_deg;
         if (good) {
           MapPoint point;
-          point.position = inverse(first->cam_from_world).apply(X);
+          point.position = inverse(first_from_world).apply(X);
           point.first_keyframe = first->index;
           point.observations = 2;
           map_[id] = point;
@@ -1375,6 +1524,7 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
   job.keyframe = kf.index;
   job.timestamp_ns = kf.timestamp_ns;
   for (const auto& entry : kf.observations) {
+    if (cameraOfTrack(entry.first) != 0) continue;  // the landmarks are looked for in the reference camera
     job.lo = job.lo.cwiseMin(entry.second);
     job.hi = job.hi.cwiseMax(entry.second);
     if (rgbd_) continue;
@@ -2663,6 +2813,7 @@ void MonocularOdometry::addControls(const Keyframe& kf, OdometryResult* result) 
   int controls = 0;
   for (const auto& [id, observed] : kf.observations) {
     if (controls >= 20) break;
+    if (cameraOfTrack(id) != 0) continue;
     const auto it = map_.find(id);
     if (it == map_.end() || it->second.provisional || it->second.first_keyframe == kf.index) continue;
     const auto host = std::find_if(keyframes_.begin(), keyframes_.end(),
@@ -2837,6 +2988,7 @@ MonocularOdometry::GlobalBaJob MonocularOdometry::globalBaJob() const {
     job.window_begin = job.poses.rbegin()->first;
   }
   job.config.focal_px = focal_px_;
+  job.config.rig = rig_;
   job.config.huber_px = config_.ba.huber_px;
   job.config.outlier_px = config_.ba.outlier_px;
   job.config.depth_noise_a = config_.ba.depth_noise_a;
@@ -2851,12 +3003,12 @@ GlobalBaResult MonocularOdometry::solveGlobalBa(const GlobalBaJob& job, const st
   try {
     std::vector<GlobalBaObservation> observations;
     for (const auto& [index, stored] : job.observations) {
-      for (const auto& o : stored) observations.push_back({index, o.point, Eigen::Vector2d(o.x, o.y), o.depth});
+      for (const auto& o : stored) observations.push_back({index, o.point, Eigen::Vector2d(o.x, o.y), o.depth, o.camera});
     }
     // Positions from the measurements and today's poses: tracked points are gone from the map by now,
     // and the landmarks were placed with poses that have been optimized since.
-    return globalBundleAdjustment(job.poses, pointsFromDepth(job.poses, observations), observations, job.config,
-                                  cancel);
+    return globalBundleAdjustment(job.poses, pointsFromDepth(job.poses, observations, job.config.rig), observations,
+                                  job.config, cancel);
   } catch (const std::exception& e) {  // out of memory on a very long run: the poses stay as they are
     GlobalBaResult failed;
     failed.stats.ran = true;

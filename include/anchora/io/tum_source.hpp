@@ -21,6 +21,8 @@ class TumSource : public ImageSource {
   size_t size() const { return entries_.size(); }
 
   bool next(ImageFrame* frame) override;
+  // The image nearest to a time; false, and `frame` left alone, if there is none within max_dt_ns.
+  bool nearest(int64_t timestamp_ns, int64_t max_dt_ns, ImageFrame* frame) const;
   int width() const override { return width_; }
   int height() const override { return height_; }
 
@@ -30,6 +32,7 @@ class TumSource : public ImageSource {
     std::string path;
     std::string depth_path;  // empty: no depth for this frame
   };
+  static void read(const Entry& entry, ImageFrame* frame);
   size_t with_depth_ = 0;
   std::vector<Entry> entries_;
   size_t cursor_ = 0;

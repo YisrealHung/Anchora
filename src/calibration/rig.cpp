@@ -10,6 +10,7 @@ std::unique_ptr<CameraModel> CameraCalibration::makeModel() const {
 void Rig::merge(const Rig& other) {
   if (!other.name.empty()) name = other.name;
   for (const auto& [camera_name, camera] : other.cameras) cameras[camera_name] = camera;
+  if (!other.rgbd_cameras.empty()) rgbd_cameras = other.rgbd_cameras;
   if (other.depth) depth = other.depth;
   if (other.imu) {
     if (!imu) imu = ImuCalibration{};

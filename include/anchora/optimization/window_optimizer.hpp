@@ -3,6 +3,7 @@
 // See docs/design/07_sliding_window_ba.md.
 #pragma once
 
+#include "anchora/camera/rig_geometry.hpp"
 #include "anchora/odometry/map.hpp"
 
 #include <Eigen/Core>
@@ -12,6 +13,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace ceres {
+class CostFunction;
+}
 
 namespace anchora {
 
@@ -79,13 +84,18 @@ class WindowOptimizer {
   // The world has moved as a whole, X_new = R X_old + t, and the keyframes with it: so does the prior.
   void moveWorld(const Eigen::Matrix3d& R, const Eigen::Vector3d& t);
   void setConfig(const BaConfig& config) { config_ = config; }
+  // Several cameras: a point belongs to the camera in its track id, the poses are the reference's.
+  void setRig(const RigGeometry& rig) { rig_ = rig; }
   const MarginalizationPrior& prior() const { return prior_; }
 
  private:
-  double depthSigma(double z) const { return config_.depth_noise_a + config_.depth_noise_b * z * z; }
+  double depthSigma(double z, int camera) const;
+  ceres::CostFunction* reprojectionCost(int camera, const Eigen::Vector2d& observed) const;
+  ceres::CostFunction* depthCost(int camera, double measured) const;
 
   BaConfig config_;
   double focal_px_;
+  RigGeometry rig_;
   MarginalizationPrior prior_;
 };
 

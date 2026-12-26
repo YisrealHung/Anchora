@@ -45,10 +45,21 @@ struct State {
   std::map<int64_t, Eigen::Vector3d> points;
 };
 
-Eigen::Vector3d inCamera(const Vector6d& pose, const Eigen::Vector3d& point) {
+// Focal length and depth noise of the camera behind an observation.
+double focalOf(const GlobalBaConfig& config, int camera) {
+  return camera == 0 ? config.focal_px : config.rig.cameras.at(static_cast<size_t>(camera)).focal_px;
+}
+double depthSigma(const GlobalBaConfig& config, const GlobalBaObservation& o) {
+  if (o.camera == 0) return config.depth_noise_a + config.depth_noise_b * o.depth * o.depth;
+  const RigCamera& c = config.rig.cameras.at(static_cast<size_t>(o.camera));
+  return c.depth_noise_a + c.depth_noise_b * o.depth * o.depth;
+}
+
+Eigen::Vector3d inCamera(const RigGeometry& rig, int camera, const Vector6d& pose, const Eigen::Vector3d& point) {
   Eigen::Vector3d p;
   ceres::AngleAxisRotatePoint(pose.data(), point.data(), p.data());
-  return p + pose.tail<3>();
+  p += pose.tail<3>();
+  return camera == 0 ? p : rig.cameras.at(static_cast<size_t>(camera)).cam_from_ref.apply(p);
 }
 
 double pixelError(const Eigen::Vector3d& p, const GlobalBaObservation& o, double focal) {
@@ -69,13 +80,12 @@ int dropOutliers(const State& state, const GlobalBaConfig& config, std::vector<G
   int removed = 0;
   std::vector<GlobalBaObservation> kept;
   for (GlobalBaObservation o : *observations) {
-    const Eigen::Vector3d p = inCamera(state.poses.at(o.keyframe), state.points.at(o.point));
-    if (!(p.z() >= kMinDepthM) || !(pixelError(p, o, config.focal_px) <= config.outlier_px)) {
+    const Eigen::Vector3d p = inCamera(config.rig, o.camera, state.poses.at(o.keyframe), state.points.at(o.point));
+    if (!(p.z() >= kMinDepthM) || !(pixelError(p, o, focalOf(config, o.camera)) <= config.outlier_px)) {
       ++removed;
       continue;
     }
-    if (o.depth > 0.0 && std::abs(p.z() - o.depth) >
-                             config.outlier_px * (config.depth_noise_a + config.depth_noise_b * o.depth * o.depth)) {
+    if (o.depth > 0.0 && std::abs(p.z() - o.depth) > config.outlier_px * depthSigma(config, o)) {
       o.depth = 0.0;
       ++removed;
     }
@@ -98,12 +108,17 @@ int buildProblem(const std::map<int64_t, Pose>& input, const std::vector<GlobalB
   for (const auto& o : observations) {
     double* pose = state->poses.at(o.keyframe).data();
     double* point = state->points.at(o.point).data();
-    problem->AddResidualBlock(ReprojectionError::create(o.observed, config.focal_px),
+    const Pose* extrinsic = o.camera == 0 ? nullptr : &config.rig.cameras.at(static_cast<size_t>(o.camera)).cam_from_ref;
+    const double focal = focalOf(config, o.camera);
+    problem->AddResidualBlock(extrinsic ? RigReprojectionError::create(o.observed, focal, *extrinsic)
+                                        : ReprojectionError::create(o.observed, focal),
                               new ceres::HuberLoss(config.huber_px), pose, point);
     ordering->AddElementToGroup(point, 0);  // the points are eliminated first
     if (o.depth > 0.0) {
-      const double sigma = config.depth_noise_a + config.depth_noise_b * o.depth * o.depth;
-      problem->AddResidualBlock(DepthError::create(o.depth, sigma), new ceres::HuberLoss(config.huber_px), pose, point);
+      const double sigma = depthSigma(config, o);
+      problem->AddResidualBlock(extrinsic ? RigDepthError::create(o.depth, sigma, *extrinsic)
+                                          : DepthError::create(o.depth, sigma),
+                                new ceres::HuberLoss(config.huber_px), pose, point);
     }
     seen[o.keyframe].insert(o.point);
   }
@@ -125,13 +140,13 @@ int buildProblem(const std::map<int64_t, Pose>& input, const std::vector<GlobalB
   return edges;
 }
 
-void measure(const State& state, const std::vector<GlobalBaObservation>& observations, double focal, double* rms_px,
-             double* depth_bias) {
+void measure(const State& state, const std::vector<GlobalBaObservation>& observations, const GlobalBaConfig& config,
+             double* rms_px, double* depth_bias) {
   double squares = 0.0, bias = 0.0;
   int depths = 0;
   for (const auto& o : observations) {
-    const Eigen::Vector3d p = inCamera(state.poses.at(o.keyframe), state.points.at(o.point));
-    const double e = pixelError(p, o, focal);
+    const Eigen::Vector3d p = inCamera(config.rig, o.camera, state.poses.at(o.keyframe), state.points.at(o.point));
+    const double e = pixelError(p, o, focalOf(config, o.camera));
     squares += e * e;
     if (o.depth <= 0.0) continue;
     bias += p.z() - o.depth;
@@ -164,7 +179,7 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
     const auto point = points.find(o.point);
     if (pose == poses.end() || point == points.end() || !seen.insert({o.keyframe, o.point}).second) continue;
     if (!o.observed.allFinite() || !std::isfinite(o.depth)) continue;
-    if (!(pose->second.apply(point->second).z() >= kMinDepthM)) {
+    if (!(config.rig.camFromWorld(o.camera, pose->second).apply(point->second).z() >= kMinDepthM)) {
       ++stats.removed;
       continue;
     }
@@ -218,12 +233,12 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
 
     // The result against the input, on the same observations.
     stats.final_cost = summary.final_cost;
-    measure(state, used, config.focal_px, &stats.rms_after_px, &stats.depth_bias_after_m);
+    measure(state, used, config, &stats.rms_after_px, &stats.depth_bias_after_m);
     const State solved = state;
     for (auto& [index, pose] : state.poses) pose = initial.poses.at(index);  // the problem points at these
     for (auto& [id, point] : state.points) point = initial.points.at(id);
     problem.Evaluate(ceres::Problem::EvaluateOptions(), &stats.initial_cost, nullptr, nullptr, nullptr);
-    measure(state, used, config.focal_px, &stats.rms_before_px, &stats.depth_bias_before_m);
+    measure(state, used, config, &stats.rms_before_px, &stats.depth_bias_before_m);
     state = solved;
   }
 
@@ -245,14 +260,16 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
 }
 
 std::map<int64_t, Eigen::Vector3d> pointsFromDepth(const std::map<int64_t, Pose>& poses,
-                                                   const std::vector<GlobalBaObservation>& observations) {
+                                                   const std::vector<GlobalBaObservation>& observations,
+                                                   const RigGeometry& rig) {
   std::map<int64_t, Eigen::Vector3d> points;
   for (const auto& o : observations) {
     if (o.depth <= 0.0 || points.count(o.point)) continue;
     const auto pose = poses.find(o.keyframe);
     if (pose == poses.end()) continue;
     const Eigen::Vector3d in_camera = Eigen::Vector3d(o.observed.x(), o.observed.y(), 1.0) * o.depth;
-    points[o.point] = pose->second.R.transpose() * (in_camera - pose->second.t);
+    const Pose cam_from_world = rig.camFromWorld(o.camera, pose->second);
+    points[o.point] = cam_from_world.R.transpose() * (in_camera - cam_from_world.t);
   }
   return points;
 }

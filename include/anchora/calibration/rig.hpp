@@ -13,6 +13,20 @@
 
 namespace anchora {
 
+struct DepthCalibration {
+  // Camera the depth image is pixel-aligned with. Only "color" is supported for now.
+  std::string registered_to = "color";
+  double scale = 0.001;  // raw depth unit -> meters
+  double min_range = 0.3;
+  double max_range = 5.0;
+  // Depth standard deviation in meters: sigma(z) = noise_a + noise_b * z^2.
+  double noise_a = 0.0;
+  double noise_b = 0.0;
+  // Only when registered_to is a separate depth camera: X_color = T_color_depth * X_depth.
+  std::optional<Eigen::Matrix4d> T_color_depth;
+  std::string source;
+};
+
 // Everything known about one camera. Describes the hardware only; which fields are
 // used at runtime is decided by resolveCalibration() (see mode.hpp).
 struct CameraCalibration {
@@ -29,23 +43,13 @@ struct CameraCalibration {
   // Time from the first to the last row of a rolling shutter exposure (0 = do not
   // correct). See docs/design/09_fast_rotation.md.
   double readout_s = 0.0;
+  // With several RGB-D cameras: X_rig = T_rig_cam * X_cam, in any frame common to all of them.
+  std::optional<Eigen::Matrix4d> T_rig_cam;
+  // This camera's depth, if it differs from the rig's `depth`.
+  std::optional<DepthCalibration> depth;
   std::string source;
 
   std::unique_ptr<CameraModel> makeModel() const;
-};
-
-struct DepthCalibration {
-  // Camera the depth image is pixel-aligned with. Only "color" is supported for now.
-  std::string registered_to = "color";
-  double scale = 0.001;  // raw depth unit -> meters
-  double min_range = 0.3;
-  double max_range = 5.0;
-  // Depth standard deviation in meters: sigma(z) = noise_a + noise_b * z^2.
-  double noise_a = 0.0;
-  double noise_b = 0.0;
-  // Only when registered_to is a separate depth camera: X_color = T_color_depth * X_depth.
-  std::optional<Eigen::Matrix4d> T_color_depth;
-  std::string source;
 };
 
 // Continuous-time noise densities and random walks.
@@ -71,6 +75,8 @@ struct Rig {
   int version = 1;
   std::string name;
   std::map<std::string, CameraCalibration> cameras;
+  // RGB-D cameras to run together, the reference first (docs/design/17_multi_rgbd.md).
+  std::vector<std::string> rgbd_cameras;
   std::optional<DepthCalibration> depth;
   std::optional<ImuCalibration> imu;
 

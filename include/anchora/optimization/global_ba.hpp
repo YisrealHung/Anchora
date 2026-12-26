@@ -3,6 +3,7 @@
 // measurements alone (no marginalization or position priors, which summarize the same measurements).
 #pragma once
 
+#include "anchora/camera/rig_geometry.hpp"
 #include "anchora/odometry/map.hpp"
 
 #include <Eigen/Core>
@@ -20,10 +21,12 @@ struct GlobalBaObservation {
   int64_t point = 0;
   Eigen::Vector2d observed = Eigen::Vector2d::Zero();  // normalized coordinates
   double depth = 0.0;                                  // sensor depth (m), 0 = none
+  int camera = 0;                                      // of the rig, which saw it
 };
 
 struct GlobalBaConfig {
   double focal_px = 500.0;
+  RigGeometry rig;  // several cameras: `poses` are the reference's
   // As in the window optimization (BaConfig).
   double huber_px = 2.0;
   double outlier_px = 4.0;
@@ -66,6 +69,7 @@ GlobalBaResult globalBundleAdjustment(const std::map<int64_t, Pose>& poses,
 
 // World positions from each point's first observation with depth (points without one are left out).
 std::map<int64_t, Eigen::Vector3d> pointsFromDepth(const std::map<int64_t, Pose>& poses,
-                                                   const std::vector<GlobalBaObservation>& observations);
+                                                   const std::vector<GlobalBaObservation>& observations,
+                                                   const RigGeometry& rig = {});
 
 }  // namespace anchora
