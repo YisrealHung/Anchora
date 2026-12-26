@@ -760,6 +760,8 @@ TEST(MonocularOdometry, RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike) {
     OdometryConfig config = synchronous();
     config.loop_min_gap = 15;
     config.loop_max_drift_chi2 = max_chi2;
+    // To show the danger, a loop that counts as exact; at its real accuracy it does much less harm.
+    if (max_chi2 == 0.0) config.loop_noise_ratio = 0.0;
     const ReuseRun r = runWall(config, along, 300, -1, true);
     EvaluationOptions rigid;
     rigid.with_scale = false;

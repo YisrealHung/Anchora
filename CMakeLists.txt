@@ -93,6 +93,7 @@ if(ANCHORA_BUILD_TOOLS)
     src/frontend/xfeat.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
+    src/odometry/place_loop.cpp
     src/optimization/window_optimizer.cpp
     src/optimization/pose_graph.cpp
     src/optimization/global_ba.cpp
@@ -157,7 +158,8 @@ if(ANCHORA_BUILD_TESTS)
   if(ANCHORA_BUILD_TOOLS)
     add_executable(anchora_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
                                      tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp
-                                     tests/test_pose_graph.cpp tests/test_global_ba.cpp tests/test_loop_evidence.cpp tests/test_rgbd.cpp)
+                                     tests/test_pose_graph.cpp tests/test_global_ba.cpp tests/test_loop_evidence.cpp
+                                     tests/test_place_loop.cpp tests/test_rgbd.cpp)
     target_link_libraries(anchora_vision_tests PRIVATE anchora_vision GTest::gtest_main)
     gtest_discover_tests(anchora_vision_tests)
   endif()

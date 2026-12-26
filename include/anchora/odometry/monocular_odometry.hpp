@@ -11,6 +11,7 @@
 #include "anchora/geometry/two_view.hpp"
 #include "anchora/initialization/monocular_initializer.hpp"
 #include "anchora/odometry/map.hpp"
+#include "anchora/odometry/place_loop.hpp"
 #include "anchora/optimization/global_ba.hpp"
 #include "anchora/optimization/pose_graph.hpp"
 #include "anchora/optimization/window_optimizer.hpp"
@@ -195,6 +196,15 @@ struct OdometryConfig {
   // Smaller corrections are not applied: detections only have to agree within 10 cm, so below that
   // a closure moves the map by its own noise (docs/validation/2026-12-24_rgbd_map_archive.md).
   double loop_min_shift_m = 0.10;
+  // Search all old landmarks for the place, however far the drift has put them, and let several recent
+  // keyframes confirm one common correction (odometry/place_loop.hpp). False: only the landmarks within
+  // 6 m, and two detections have to agree within 10 cm.
+  bool loop_by_place = true;
+  int loop_place_keyframes = 10;  // a place: landmarks created up to this many keyframes before or after
+  // With loop_by_place: error of the position a loop measures, per meter of distance to the landmarks. It
+  // sets the weight of the loop in the pose graph and the smallest correction. On the TUM hall the median
+  // error is 0.2 m from about 5 m away. 0: every loop counts as exact to 5 mm.
+  double loop_noise_ratio = 0.04;
   // RGB-D: finishOptimization() runs one bundle adjustment over every keyframe of the current map.
   // It changes the refined trajectory only. The observations of all keyframes are kept for it.
   bool global_ba = true;
@@ -483,6 +493,7 @@ class MonocularOdometry {
     // Without depth images: the keyframe's tracked map points (normalized observation, depth),
     // which give new landmarks their depth.
     std::vector<std::pair<Eigen::Vector2d, double>> tracked;
+    bool look_for_place = false;  // collect what a loop search by place needs
   };
   // A landmark from outside the window found in a keyframe (anchor mode).
   struct FoundLandmark {
@@ -508,6 +519,7 @@ class MonocularOdometry {
   };
   struct LoopDetection {
     bool found = false;
+    double rot_weight = 200.0, trans_weight = 200.0;  // inverse standard deviations (rad^-1, m^-1)
     int64_t current_keyframe = -1;
     int64_t target_keyframe = -1;
     Pose cam_from_old;
@@ -515,7 +527,18 @@ class MonocularOdometry {
     double shift_m = 0.0;
     std::vector<KeyframeObservation> observations;  // with global_ba: the old landmarks behind it
   };
+  // A loop search by place compares with every old landmark, which takes longer than a landmark update
+  // may: it works on copies, in a job of its own.
+  struct PlaceSearch {
+    int epoch = 0, map_version = 0;
+    LoopView current;
+    std::deque<LoopView> recent;
+    std::vector<LoopLandmark> landmarks;  // their descriptors are in `descriptors`
+    std::vector<Descriptor> descriptors;
+    PlaceLoop loop;  // the outcome
+  };
   struct LandmarkResult {
+    std::unique_ptr<PlaceSearch> place_search;  // to be started
     int epoch = 0;
     int64_t keyframe = 0;
     // With global_ba: every landmark matched or created in the keyframe.
@@ -600,6 +623,15 @@ class MonocularOdometry {
     double shift_m = 0.0;
   };
   LoopDetection detectLoop(const LandmarkJob& job, const KeyframeOrb& orb);
+  std::unique_ptr<PlaceSearch> collectPlaceSearch(const LandmarkJob& job, const KeyframeOrb& orb) const;
+  void searchPlace(PlaceSearch* search) const;
+  void applyPlaceSearch(const PlaceSearch& search, OdometryResult* result);
+  // Collects a finished search. The map only moves while no landmark update runs; with `wait`, waits
+  // for the search (the caller has collected the update).
+  void pollPlaceSearch(OdometryResult* result, bool wait);
+  static LoopView loopView(const LandmarkJob& job, const KeyframeOrb& orb);
+  // The keyframe is one of those that can confirm the next loop.
+  void rememberLoopView(const LandmarkJob& job, const KeyframeOrb& orb);
   // The poses of all keyframes of the current map, merged maps included.
   std::map<int64_t, Pose> mapPoses() const;
   // Moves the current map with its keyframes: each landmark with the keyframe that created it, the last
@@ -609,6 +641,12 @@ class MonocularOdometry {
   // False if the loop was rejected; nothing has changed then.
   bool applyLoopClosure(const LoopDetection& loop, OdometryResult* result);
   std::vector<LoopCandidate> loop_candidates_;
+  // For loop_by_place: the last keyframes (owned by the landmark update while it runs), the running
+  // search, how often the map has moved (older searches are stale), and until when to look at every keyframe.
+  std::deque<LoopView> loop_views_;
+  std::future<std::unique_ptr<PlaceSearch>> place_job_;
+  int map_version_ = 0;
+  int64_t place_follow_until_ = -1;
   std::vector<PoseGraphEdge> loop_edges_;
   int64_t loop_cooldown_until_ = 0;
   int align_keyframes_ = 0;  // keyframes of the new segment so far
