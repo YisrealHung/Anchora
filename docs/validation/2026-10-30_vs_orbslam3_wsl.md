@@ -9,7 +9,7 @@
 
 | | Anchora | ORB-SLAM3 |
 | --- | --- | --- |
-| 版本 | commit 8c7ecf5（ORB 地圖 + 重新定位 + USAC），預設設定 | v1.0-release（評測環境 `~/orbbench`，與本專案隔離，見前一份紀錄 §0） |
+| 版本 | commit d1f1db0（ORB 地圖 + 重新定位 + USAC），預設設定 | v1.0-release（評測環境 `~/orbbench`，與本專案隔離，見前一份紀錄 §0） |
 | 環境 | WSL2 Ubuntu 24.04，GCC 13 Release（`linux-gcc` preset） | 同左 |
 | 相機參數 | `config/rig_tum_fr1.yaml` | 官方 `Examples/*/TUM1.yaml` |
 | 執行方式 | `anchora_run --headless`，處理完就讀下一幀 | 官方 `rgbd_tum` / `mono_tum`，依時間戳等速播放 |

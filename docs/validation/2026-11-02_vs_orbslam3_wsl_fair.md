@@ -2,7 +2,7 @@
 
 日期：2026-11-02　機器：i5-8300H（4 核 8 緒）筆電，WSL2 Ubuntu 24.04，GCC 13 Release。
 前一份比較（`2026-10-30_vs_orbslam3_wsl.md`）之後，Anchora 加了純旋轉追蹤、新段對齊、單目前端與地標的新預設
-（commit 9308319、4a1a02b、17972bd、e18e188）。今天的 Anchora 數字原本是 Windows 上量的，與 ORB-SLAM3 的舊數字環境不同；
+（commit 93e95db、ac69f59、356fe17、d12a9c1）。今天的 Anchora 數字原本是 Windows 上量的，與 ORB-SLAM3 的舊數字環境不同；
 這份把兩者放進**同一個 WSL 環境、同一批資料、同一個評估工具、交錯執行**重測。
 
 ## 1. 設定

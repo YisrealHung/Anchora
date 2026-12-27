@@ -1,7 +1,7 @@
 # 驗證紀錄：單目初始化的兩項修正（視差門檻採用、GRIC 單應誤差不採用）
 
 日期：2026-12-15　機器：Ryzen 7 5800H（8 核 16 緒）筆電，WSL2 Ubuntu 24.04，GCC 13.3 Release（`linux-gcc` preset）。
-單目（`anchora_run` 預設模式），相機設定 `config/rig_tum_fr1.yaml`，其餘預設參數。基準是 `main`（c0ce0ee）。
+單目（`anchora_run` 預設模式），相機設定 `config/rig_tum_fr1.yaml`，其餘預設參數。基準是 `main`（8c1da30）。
 
 程式碼審查在 `monocular_initializer.cpp` / `two_view.cpp` 找到兩個與設計不符的地方。兩項都先以合成測試確認問題存在，
 再在 TUM fr1 上各自與合併量測。

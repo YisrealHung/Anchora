@@ -1,6 +1,6 @@
 # 驗證：高覆蓋率設定在 TUM 上的結果與速度比較
 
-日期：2026-12-24，程式為 `ccc40ea`。候選設定：特徵 400、最小間距 10、`quality_level` 0.003、`min_response` 1e-6、
+日期：2026-12-24，程式為 `b5be31d`。候選設定：特徵 400、最小間距 10、`quality_level` 0.003、`min_response` 1e-6、
 `rgbd_init_min_features` 25，**沒有開 CLAHE**。它在 `room_loop2` 有位姿的幀為 91.5%。
 
 結論：**沒過關，`config/frontend_orbbec.yaml` 不變。**

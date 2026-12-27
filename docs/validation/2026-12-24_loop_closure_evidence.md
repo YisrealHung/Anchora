@@ -1,6 +1,6 @@
 # 驗證：CLAHE 下的迴路閉合
 
-日期：2026-12-24，基準為 `ccc40ea`。評估方式同 `2026-12-24_coverage_settings_on_tum.md`。
+日期：2026-12-24，基準為 `b5be31d`。評估方式同 `2026-12-24_coverage_settings_on_tum.md`。
 
 ## 根因
 
