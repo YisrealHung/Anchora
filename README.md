@@ -395,8 +395,19 @@ ros2/anchora_ros/            ROS 2 Jazzy 即時節點（設計說明 19）
 
 ## 授權與依據
 
-- 所有演算法依公開論文自行實作；參考文獻列在各份設計說明。ORB-SLAM3（GPLv3）只在獨立的環境中當作外部評測對象，
-  Anchora 不連結、不包含、不改寫它的任何程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
-- ORB 使用 OpenCV `features2d` 的實作（Apache-2.0）；特徵分布、投影搜尋、地標管理、重新定位皆自行實作。
+Anchora 的流程依公開論文自行實作，主要參考：
+
+- **前端**：Shi–Tomasi 角點（1994）、金字塔 KLT（Lucas–Kanade 1981、Bouguet 2000）、前後向檢查（Kalal 2010）。
+- **位姿**：SQPnP（Terzakis & Lourakis 2020）、RANSAC（Fischler & Bolles 1981）。
+- **架構與地圖**：追蹤與建圖分開執行取自 PTAM（Klein & Murray 2007）；ORB 特徵（Rublee 2011）；用投影找回舊地標取自 ORB-SLAM 論文（Mur-Artal 2015）。
+- **最佳化**：Bundle Adjustment（Triggs 2000）、滑動視窗與邊緣化（Sibley 2010、OKVIS 2015、DSO 2018）。
+- **深度與 IMU**：深度雜訊模型（Nguyen 2012）、IMU 預積分（Forster 2017）。
+
+依地點投票找迴路、和「維持原位」比較、多台相機共用地標，以及輪子接續的規則，是本專案自己的設計。
+完整文獻列在各份[設計說明](docs/design/)。
+
+- KLT、SQPnP、RANSAC 與 ORB 的基本運算使用 OpenCV（Apache-2.0），非線性最佳化使用 Ceres（BSD-3-Clause）。
+- 參考 ORB-SLAM 時只看論文，沒有看原始碼。ORB-SLAM3（GPLv3）只當作外部評測對象，
+  Anchora 不連結、不包含、不改寫它的程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
 - `scripts/check_licenses.py` 檢查相依套件不得為 GPL / LGPL / AGPL，並檢查原始碼中疑似複製的文字；
   `setup_deps.ps1` 每次安裝後都會執行。新增相依套件時也要在 `THIRD_PARTY_NOTICES.md` 加上一列。
