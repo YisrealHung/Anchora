@@ -39,11 +39,19 @@ struct TrackerStats {
   bool ransac_degenerate = false;  // rejection ratio too high; result not applied
   bool predicted = false;          // KLT started from rotation-predicted positions
   double median_flow_px = 0.0;
+  double median_correlation = 0.0;  // of the tracked windows with the frame before; 0 = not measured
+  bool blind = false;               // the image shows nothing but noise: no features, no gray image
   double ms_preprocess = 0.0;
   double ms_track = 0.0;
   double ms_ransac = 0.0;
   double ms_detect = 0.0;
   double ms_total = 0.0;
+};
+
+// What another camera of the rig saw (docs/design/17_multi_rgbd.md); empty if its image is missing.
+struct CameraImages {
+  cv::Mat gray;     // as TrackedFrame::gray
+  cv::Mat depth_m;  // as TrackedFrame::depth_m
 };
 
 struct TrackedFrame {
@@ -54,10 +62,12 @@ struct TrackedFrame {
   TrackerStats stats;
   // The 8-bit image for descriptors at keyframes, without CLAHE: it amplifies noise, which makes
   // descriptors differ between visits. Read-only; shares the tracker's buffer when CLAHE is off.
+  // Empty if the image shows nothing but noise (TrackerStats::blind).
   cv::Mat gray;
   // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
   // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.
   cv::Mat depth_m;
+  std::vector<CameraImages> other_cameras;  // cameras 1, 2, ... of a rig
 };
 
 // Predicted camera rotation for the next frame (docs/design/09_fast_rotation.md).
@@ -91,6 +101,9 @@ class CpuKltTracker : public IFeatureTracker {
   void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
   // Rolling shutter readout of the camera (0 = global shutter, no correction).
   void setRollingShutterReadout(double seconds) { readout_s_ = seconds; }
+  // Give no features while the image shows nothing but noise (FrontendConfig::min_track_correlation). Only
+  // where something else can go on, an IMU or another camera: without that, the tracking would be lost.
+  void setBlindCheck(bool on) { blind_check_ = on; }
 
  private:
   cv::Mat toGray(const cv::Mat& image) const;
@@ -111,6 +124,9 @@ class CpuKltTracker : public IFeatureTracker {
   double readout_s_ = 0.0;
   int64_t previous_timestamp_ns_ = 0;
   int frames_since_detection_ = 0;
+  bool blind_check_ = false;
+  bool blind_ = false;  // see TrackerStats::blind
+  double previous_contrast_ = 0.0;  // standard deviation of the image before; 0 = not known
 };
 
 }  // namespace anchora

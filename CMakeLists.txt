@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(anchora VERSION 0.1.0 LANGUAGES CXX)
+project(anchora VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,6 +84,7 @@ if(ANCHORA_BUILD_TOOLS)
     src/io/imu_file.cpp
     src/imu/preintegration.cpp
     src/imu/inertial_state.cpp
+    src/odometry/wheel_odometry.cpp
     src/calibration/board.cpp
     src/calibration/calibrator.cpp
     src/calibration/validator.cpp

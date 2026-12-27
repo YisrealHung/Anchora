@@ -7,3 +7,4 @@ recordings/
 datasets/
 rgbd_dataset_*/
 *.tgz
+__pycache__/

@@ -90,14 +90,14 @@ struct Summary {
 
 void writeCsvHeader(std::ostream& csv) {
   csv << "timestamp_ns,features,previous,tracked,lost_klt,lost_fb,lost_border,lost_ransac,detected,"
-         "ransac_ran,ransac_degenerate,median_flow_px,ms_preprocess,ms_track,ms_ransac,ms_detect,ms_total\n";
+         "ransac_ran,ransac_degenerate,median_flow_px,median_correlation,blind,ms_preprocess,ms_track,ms_ransac,ms_detect,ms_total\n";
 }
 
 void writeCsvRow(std::ostream& csv, const TrackedFrame& f) {
   const TrackerStats& s = f.stats;
   csv << f.timestamp_ns << "," << f.features.size() << "," << s.previous << "," << s.tracked << "," << s.lost_klt
       << "," << s.lost_fb << "," << s.lost_border << "," << s.lost_ransac << "," << s.detected << ","
-      << s.ransac_ran << "," << s.ransac_degenerate << "," << s.median_flow_px << "," << s.ms_preprocess << ","
+      << s.ransac_ran << "," << s.ransac_degenerate << "," << s.median_flow_px << "," << s.median_correlation << "," << s.blind << "," << s.ms_preprocess << ","
       << s.ms_track << "," << s.ms_ransac << "," << s.ms_detect << "," << s.ms_total << "\n";
 }
 
@@ -144,6 +144,7 @@ int main(int argc, char** argv) {
 
     const FrontendConfig config = args.has("config") ? loadFrontendConfig(args.get("config")) : FrontendConfig{};
     CpuKltTracker tracker(config, camera);
+    tracker.setBlindCheck(true);  // for the statistics
 
     const bool use_init = args.has("init");
     std::unique_ptr<MonocularInitializer> initializer;

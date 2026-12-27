@@ -4,6 +4,8 @@
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstdio>
 #include <random>
 #include <utility>
 #include <vector>
@@ -286,6 +288,90 @@ double anchoredKeyframeError(double prior_weight, bool fixed) {
 TEST(WindowOptimizer, LandmarkAnchorsPullADriftedKeyframeBack) {
   EXPECT_LT(anchoredKeyframeError(1.0, false), 1e-3);
   EXPECT_LT(anchoredKeyframeError(0.0, true), 1e-6);  // frozen landmarks: exact
+}
+
+// A camera that turns about in front of a wall, with few tracks that end soon. The window slides over
+// `steps` keyframes, `from_origin` away from the origin of the world. Returns the poses the keyframes left with
+// (or have at the end), relative to the first, and in `largest_shift` the most an optimization moved the newest one.
+std::vector<Pose> slideWindow(double from_origin, int steps, double* largest_shift) {
+  std::mt19937 rng(21);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  std::normal_distribution<double> noise(0.0, 1.0);
+  const Eigen::Vector3d offset = from_origin * Eigen::Vector3d(0.8, 0.1, -0.6).normalized();
+  const auto truthAt = [&](int i) {
+    Pose p;
+    p.R = Eigen::AngleAxisd(0.06 * i, Eigen::Vector3d::UnitY()).toRotationMatrix().transpose();
+    p.t = -(p.R * (Eigen::Vector3d(0.3 * std::sin(0.1 * i), 0.0, 0.3 * std::cos(0.1 * i)) + offset));
+    return p;
+  };
+  BaConfig config;
+  config.use_depth = true;
+  WindowOptimizer optimizer(config, kFocal);
+  std::deque<Keyframe> window;
+  std::unordered_map<int64_t, MapPoint> map;
+  std::unordered_map<int64_t, Eigen::Vector3d> alive;  // the true points still tracked
+  std::unordered_set<int64_t> fixed = {0};
+  std::vector<Pose> out(static_cast<size_t>(steps));
+  int64_t next_id = 0;
+  *largest_shift = 0.0;
+  for (int i = 0; i < steps; ++i) {
+    const Pose truth = truthAt(i);
+    Keyframe kf;
+    kf.index = i;
+    kf.cam_from_world = truth;
+    if (i > 0) {  // the motion since the last keyframe, on top of its estimate
+      const Pose before = truthAt(i - 1), estimate = window.back().cam_from_world;
+      const Eigen::Matrix3d R = truth.R * before.R.transpose();
+      kf.cam_from_world = {R * estimate.R, R * (estimate.t - before.t) + truth.t};
+    }
+    const auto observe = [&](int64_t id, const Eigen::Vector3d& X) {
+      const Eigen::Vector3d p = truth.apply(X);
+      const Eigen::Vector2d n = p.head<2>() / p.z();
+      if (p.z() < 0.5 || std::abs(n.x()) > 0.6 || std::abs(n.y()) > 0.45) return false;
+      kf.observations[id] = n + 0.5 / kFocal * Eigen::Vector2d(noise(rng), noise(rng));
+      kf.depths[id] = p.z() + (0.0015 + 0.0019 * p.z() * p.z()) * noise(rng);
+      return true;
+    };
+    for (auto it = alive.begin(); it != alive.end();) it = observe(it->first, it->second) ? std::next(it) : alive.erase(it);
+    while (alive.size() < 50) {
+      const double z = 1.8 + 0.6 * u(rng);
+      const Eigen::Vector3d X = truth.R.transpose() * (Eigen::Vector3d(0.6 * u(rng) * z, 0.45 * u(rng) * z, z) - truth.t);
+      const int64_t id = next_id++;
+      if (!observe(id, X)) continue;
+      alive[id] = X;
+      const Eigen::Vector3d seen = Eigen::Vector3d(kf.observations[id].x(), kf.observations[id].y(), 1.0) * kf.depths[id];
+      MapPoint point;
+      point.position = kf.cam_from_world.R.transpose() * (seen - kf.cam_from_world.t);
+      point.first_keyframe = i;
+      map[id] = point;
+    }
+    window.push_back(kf);
+    const Eigen::Vector3d before = window.back().cam_from_world.centerInA();
+    optimizer.optimize(window, map, fixed);
+    if (i > 0) *largest_shift = std::max(*largest_shift, (window.back().cam_from_world.centerInA() - before).norm());
+    if (window.size() > 8) {
+      optimizer.marginalizeOldest(window, map, fixed);
+      fixed.erase(window.front().index);
+      out[static_cast<size_t>(window.front().index)] = window.front().cam_from_world;
+      window.pop_front();
+    }
+  }
+  for (const Keyframe& kf : window) out[static_cast<size_t>(kf.index)] = kf.cam_from_world;
+  for (Pose& p : out) p.t += p.R * offset;
+  return out;
+}
+
+TEST(WindowOptimizer, TheOriginOfTheWorldMayBeFarAway) {
+  // After a walk of 40 m the window is far from the origin. That changes nothing about what it sees.
+  double near_shift = 0.0, far_shift = 0.0;
+  const std::vector<Pose> near = slideWindow(0.0, 120, &near_shift), far = slideWindow(40.0, 120, &far_shift);
+  EXPECT_LT(near_shift, 0.03);
+  EXPECT_LT(far_shift, 0.03);
+  double apart = 0.0;
+  for (size_t i = 0; i < near.size(); ++i) apart = std::max(apart, (near[i].centerInA() - far[i].centerInA()).norm());
+  EXPECT_LT(apart, 0.01);
+  std::printf("[ window  ] largest shift %.3f m at the origin, %.3f m far away; the paths are %.3f m apart\n", near_shift,
+              far_shift, apart);
 }
 
 TEST(WindowOptimizer, RemovesGrossOutliers) {

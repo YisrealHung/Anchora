@@ -16,6 +16,9 @@ klt_levels: 3
 klt_iterations: 30
 klt_epsilon: 0.01
 fb_threshold_px: 1.0
+# with an IMU or several cameras: median correlation of the tracked windows below which an image is blind (lights off)
+# and gives no features. Optical flow reaches 0.11-0.14 in pure noise, a nearly white wall 0.21-0.25. 0: no check
+min_track_correlation: 0.17
 ransac_threshold_px: 1.0
 ransac_confidence: 0.999
 min_flow_for_ransac_px: 0.5

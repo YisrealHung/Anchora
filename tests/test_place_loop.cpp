@@ -85,7 +85,7 @@ struct Scene {
 PlaceLoopConfig testConfig() {
   PlaceLoopConfig config;
   config.focal_px = kFocal;
-  config.depth_agrees = [](double predicted, double measured) { return std::abs(predicted - measured) < 0.25; };
+  config.depth_agrees = [](double predicted, double measured, int) { return std::abs(predicted - measured) < 0.25; };
   return config;
 }
 
@@ -130,6 +130,160 @@ TEST(PlaceLoop, NoCorrectionBelowItsOwnError) {
   EXPECT_TRUE(findPlaceLoop(scene.current, scene.recent, scene.landmarks, config).found);
   config.noise_ratio = 0.04;
   EXPECT_FALSE(findPlaceLoop(scene.current, scene.recent, scene.landmarks, config).found);
+}
+
+// A floor or a shelf whose pattern repeats every 0.6 m: besides what is really there, the map holds the
+// neighboring copy of some of the features. `alike`: how many of the 40 features seen again have only
+// that copy in the map, because their own landmark was never made.
+Scene repeatedPattern(const Eigen::Vector3d& drift, int alike) {
+  Scene scene(drift, true);
+  const int first = static_cast<int>(kPlace) / 20 * 120;
+  for (int i = 0; i < alike; ++i) {
+    scene.landmarks[static_cast<size_t>(first + 3 * i)].position += Eigen::Vector3d(0.6, 0.0, 0.0);
+  }
+  return scene;
+}
+
+TEST(PlaceLoop, ARepeatedPatternDoesNotMoveACameraThatIsWhereTheOldLandmarksSayItIs) {
+  // The camera is right, or nearly: what little it is off must not hide that most landmarks are at their place.
+  for (double off : {0.0, 0.05, 0.09}) {
+    const Scene scene = repeatedPattern(Eigen::Vector3d(off, 0.0, 0.0), 18);
+    const PlaceLoop loop = findPlaceLoop(scene.current, scene.recent, scene.landmarks, testConfig());
+    std::printf("[ pattern ] %.2f m off: %s, shift %.2f m\n", off, loop.found ? "loop" : "no loop", loop.shift_m);
+    EXPECT_FALSE(loop.found) << off << " m off";
+  }
+  // Without the check the map would be moved.
+  const Scene scene = repeatedPattern(Eigen::Vector3d(0.09, 0.0, 0.0), 18);
+  PlaceLoopConfig config = testConfig();
+  config.min_support_ratio = 0.0;
+  EXPECT_TRUE(findPlaceLoop(scene.current, scene.recent, scene.landmarks, config).found);
+}
+
+TEST(PlaceLoop, ARepeatedPatternDoesNotHideRealDrift) {
+  // Off by just one pattern: some features fit where the camera believes to be, but more fit the right place.
+  const Scene scene = repeatedPattern(Eigen::Vector3d(0.6, 0.0, 0.0), 12);
+  const PlaceLoop loop = findPlaceLoop(scene.current, scene.recent, scene.landmarks, testConfig());
+  ASSERT_TRUE(loop.found);
+  EXPECT_LT((loop.cam_from_old.centerInA() - scene.true_cam_from_old.centerInA()).norm(), 0.05);
+}
+
+TEST(PlaceLoop, ASmallDriftIsStillCorrected) {
+  // So small that the landmarks can also be found from the poses as they are: that is the same correction,
+  // not an objection to it.
+  const Scene scene(Eigen::Vector3d(0.13, 0.0, 0.0), true);
+  const PlaceLoop loop = findPlaceLoop(scene.current, scene.recent, scene.landmarks, testConfig());
+  ASSERT_TRUE(loop.found);
+  EXPECT_LT((loop.cam_from_old.centerInA() - scene.true_cam_from_old.centerInA()).norm(), 0.05);
+}
+
+TEST(PlaceLoop, ThePlaceThatExplainsMostWinsNotTheOneWithMostMatchesNow) {
+  // A second place holds copies of what the current keyframe sees, shifted by 1 m, and more of them; but the
+  // keyframes before it hardly fit there.
+  Scene scene(Eigen::Vector3d(0.7, 0.0, 0.3), true);
+  const size_t first = static_cast<size_t>(kPlace) / 20 * 120, other = first + 10 * 120;
+  // Every view sees the 40 features i % 3 == 0 of the right place again. The other one has half of them too,
+  // and 40 more that only the current view sees: 60 matches there now, but 120 in all the views, not 160.
+  std::mt19937 rng(3);
+  std::uniform_int_distribution<int> byte(0, 255);
+  size_t copy = other;
+  for (size_t i = 0; i < 120; ++i) {
+    const Eigen::Vector3d X = scene.landmarks[first + i].position + Eigen::Vector3d(1.0, 0.0, 0.0);
+    if (i % 6 == 3) {
+      scene.landmarks[copy].position = X;
+      scene.descriptors[copy] = scene.descriptors[first + i];
+      ++copy;
+    } else if (i % 6 == 1 || i % 6 == 2) {
+      scene.landmarks[copy].position = X;
+      for (uint8_t& b : scene.descriptors[copy]) b = static_cast<uint8_t>(byte(rng));
+      scene.current.descriptors[i] = scene.descriptors[copy];
+      ++copy;
+    }
+  }
+  PlaceLoopConfig config = testConfig();
+  const PlaceLoop loop = findPlaceLoop(scene.current, scene.recent, scene.landmarks, config);
+  ASSERT_TRUE(loop.found);
+  std::printf("[ pattern ] two places: %zu matches, support %d, shift %.2f m\n", loop.matches.size(), loop.support,
+              loop.shift_m);
+  EXPECT_LT((loop.cam_from_old.centerInA() - scene.true_cam_from_old.centerInA()).norm(), 0.05);
+}
+
+TEST(PlaceCheck, FindsTheRightCopyOfARepeatedPattern) {
+  // Two maps that have nothing to do with each other yet, and a first guess that is off by one pattern.
+  const Eigen::Vector3d offset(3.0, 0.4, -2.0), pattern(0.6, 0.0, 0.0);
+  const Scene scene = repeatedPattern(offset, 14);
+  const auto error = [&](const PlaceFit& f) {
+    return (f.cam_from_old.centerInA() - scene.true_cam_from_old.centerInA()).norm();
+  };
+  Pose wrong = scene.true_cam_from_old;
+  wrong.t -= wrong.R * pattern;
+  const PlaceFit fit = checkPlace(scene.current, scene.recent, scene.landmarks, wrong, testConfig());
+  std::printf("[ place check ] support %d, elsewhere %d, error %.3f m\n", fit.support, fit.rival, error(fit));
+  EXPECT_LT(error(fit), 0.03);
+  EXPECT_TRUE(fit.moved);
+  EXPECT_GT(fit.support, 1.1 * fit.rival);
+  EXPECT_GT(fit.rival, 0);
+  // The right guess stays, only finer.
+  Pose near = scene.true_cam_from_old;
+  near.t += Eigen::Vector3d(0.03, 0.0, -0.03);
+  const PlaceFit right = checkPlace(scene.current, scene.recent, scene.landmarks, near, testConfig());
+  EXPECT_LT(error(right), 0.03);  // from 0.042; the map itself is off by 1 cm
+  EXPECT_FALSE(right.moved);
+}
+
+TEST(PlaceCheck, TwoPlacesThatLookTheSameAreNotToldApart) {
+  Scene scene(Eigen::Vector3d(3.0, 0.4, -2.0), true);
+  const size_t first = static_cast<size_t>(kPlace) / 20 * 120, other = first + 10 * 120;
+  for (size_t i = 0; i < 120; ++i) {
+    scene.landmarks[other + i].position = scene.landmarks[first + i].position + Eigen::Vector3d(30.0, 0.0, 0.0);
+    scene.descriptors[other + i] = scene.descriptors[first + i];
+  }
+  const PlaceFit fit = checkPlace(scene.current, scene.recent, scene.landmarks, scene.true_cam_from_old, testConfig());
+  EXPECT_GT(fit.support, 100);
+  EXPECT_GT(1.1 * fit.rival, fit.support);
+}
+
+// The camera moved by `sideways` and turned so that the landmarks, 5 m away, stay where they are in the image.
+Pose turnedAbout(const Pose& cam, double sideways) {
+  Pose p = cam;
+  const Eigen::Matrix3d R = Eigen::AngleAxisd(-std::atan2(sideways, 5.0), Eigen::Vector3d::UnitY()).toRotationMatrix();
+  p.R = R * cam.R;
+  p.t = R * (cam.t - Eigen::Vector3d(0.0, 0.0, 5.0)) + Eigen::Vector3d(0.0, 0.0, 5.0);
+  return p;
+}
+
+TEST(PlaceCheck, FewLandmarksDoNotOverruleTheWheels) {
+  Scene scene(Eigen::Vector3d::Zero(), true);
+  scene.current.cam_from_world = Pose{};
+  const Pose& truth = scene.true_cam_from_old;
+  const auto off = [&](const Pose& p) { return (p.centerInA() - truth.centerInA()).norm(); };
+  const auto turned = [&](const Pose& p) { return rotationAngleDeg(p.R, truth.R); };
+  const Pose start = turnedAbout(truth, 0.10);
+  // 15 landmarks in a corner of 1 m, and wheels that are off by 1 cm.
+  std::vector<LoopLandmark> few;
+  const Eigen::Vector3d corner = scene.landmarks[static_cast<size_t>(kPlace) / 20 * 120].position;
+  for (size_t i = 0; i < 120; ++i) {
+    const LoopLandmark& l = scene.landmarks[static_cast<size_t>(kPlace) / 20 * 120 + i];
+    if ((l.position - corner).head<2>().norm() < 1.0) few.push_back(l);
+  }
+  ExpectedPose wheels{truth, 0.02, 0.3};
+  wheels.cam_from_old.t += Eigen::Vector3d(0.01, 0.0, 0.0);
+  int support = 0;
+  const Pose a = localizeExpected(scene.current, few, start, wheels, testConfig(), &support);
+  ExpectedPose unknown{truth, 10.0, 90.0};
+  int alone = 0;
+  const Pose b = localizeExpected(scene.current, few, start, unknown, testConfig(), &alone);
+  std::printf("[ place check ] %d landmarks and the wheels: %.3f m, %.2f deg off; %d alone: %.3f m, %.2f deg\n", support, off(a),
+              turned(a), alone, off(b), turned(b));
+  EXPECT_LT(off(a), 0.025);
+  EXPECT_LT(turned(a), 0.3);
+  EXPECT_GE(support, 5);
+  // Many landmarks correct an estimate that may be off by much.
+  ExpectedPose drifted{truth, 0.15, 1.0};
+  drifted.cam_from_old.t += Eigen::Vector3d(0.12, 0.0, 0.05);
+  const Pose c = localizeExpected(scene.current, scene.landmarks, start, drifted, testConfig(), &support);
+  std::printf("[ place check ] %d landmarks, expected 13 cm off: %.3f m, %.2f deg off\n", support, off(c), turned(c));
+  EXPECT_LT(off(c), 0.035);
+  EXPECT_GE(support, 25);
 }
 
 TEST(PlaceLoop, NothingToSearch) {

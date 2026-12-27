@@ -86,9 +86,17 @@ class WindowOptimizer {
   void setConfig(const BaConfig& config) { config_ = config; }
   // Several cameras: a point belongs to the camera in its track id, the poses are the reference's.
   void setRig(const RigGeometry& rig) { rig_ = rig; }
-  const MarginalizationPrior& prior() const { return prior_; }
+  const MarginalizationPrior& prior() const { return prior_; }  // its poses are relative to origin()
+  const Eigen::Vector3d& origin() const { return origin_; }
 
  private:
+  // The window is solved in a world shifted to a place near it. A pose is R and t = -R c, so far from the
+  // origin a small rotation comes with a large t: what the prior neglects as second order then moves the
+  // whole window, by decimeters at 40 m.
+  void moveOriginTo(const Eigen::Vector3d& near);
+  Pose toLocal(const Pose& pose) const { return {pose.R, pose.t + pose.R * origin_}; }
+  Pose toWorld(const Pose& pose) const { return {pose.R, pose.t - pose.R * origin_}; }
+  void movePrior(const Eigen::Matrix3d& R, const Eigen::Vector3d& t);
   double depthSigma(double z, int camera) const;
   ceres::CostFunction* reprojectionCost(int camera, const Eigen::Vector2d& observed) const;
   ceres::CostFunction* depthCost(int camera, double measured) const;
@@ -97,6 +105,7 @@ class WindowOptimizer {
   double focal_px_;
   RigGeometry rig_;
   MarginalizationPrior prior_;
+  Eigen::Vector3d origin_ = Eigen::Vector3d::Zero();
 };
 
 }  // namespace anchora

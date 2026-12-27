@@ -34,6 +34,10 @@ class IFeatureTracker {
 3. **正向追蹤**：金字塔 Lucas–Kanade，前一幀 → 目前幀。
 4. **反向檢查**：目前幀 → 前一幀再追一次，回到起點的距離 > `fb_threshold_px`（預設 1.0）
    即剔除。這能有效抓到遮擋、重複紋理、出畫面等造成的錯誤追蹤。
+   - **全黑影像**（`min_track_correlation`）：純雜訊也追得到，前後向檢查照樣通過，PnP 會以為相機停住。
+     所以再比對追蹤視窗在前後兩幀的相關性；中位數低於門檻就不輸出任何特徵，直到下一幀確認為止。
+     純雜訊約 0.11–0.14，幾乎全白的牆 0.21–0.25（訊號弱但合起來仍算得出位移，要留著），一般影像 0.9 以上。
+     只在有 IMU 或多台相機時啟用；單台又沒有 IMU 時，丟掉特徵只會跟丟。
 5. **幾何外點剔除**：
    - 有相機模型時：用 `CameraModel::unprojectNormalized` 把兩幀的點轉成正規化座標，
      以 RANSAC 估計本質矩陣 E，殘差門檻 = `ransac_threshold_px / fx`。
@@ -85,6 +89,7 @@ class IFeatureTracker {
 | klt_levels | 3（單目 4） | 金字塔層數（不含原圖） |
 | klt_iterations / klt_epsilon | 30 / 0.01 | LK 收斂條件 |
 | fb_threshold_px | 1.0（單目 2.0） | 前後向誤差上限 |
+| min_track_correlation | 0.17 | 追蹤視窗相關性的中位數低於此值，視為全黑影像；0 = 不檢查。適用 `klt_window` 21；感光元件的雜訊若有空間相關性，可能要調高 |
 | ransac_threshold_px | 1.0 | 對極幾何殘差上限 |
 | ransac_confidence | 0.999 | |
 | min_flow_for_ransac_px | 0.5 | 低於此中位數光流就跳過 RANSAC |

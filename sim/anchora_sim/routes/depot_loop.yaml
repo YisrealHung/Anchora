@@ -1,0 +1,4 @@
+# 64 m: once around the pallets, and 5 m of the first stretch again.
+start: [-10.0, -6.7, 0.0]
+speed: 1.0
+points: [[-10, -6.7], [13.4, -6.7], [13.4, -0.85], [-10, -0.85], [-10, -6.7], [-5, -6.7]]

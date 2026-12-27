@@ -169,8 +169,9 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   stats.keyframes = static_cast<int>(keyframes.size());
   if (keyframes.size() < 2) return stats;
 
+  moveOriginTo(keyframes.back().cam_from_world.centerInA());
   std::map<int64_t, Vector6d> poses;
-  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(kf.cam_from_world);
+  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(toLocal(kf.cam_from_world));
 
   // Usable observations per point decide whether the point can move this time.
   std::unordered_map<int64_t, int> count;
@@ -185,7 +186,7 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
     }
   }
   std::unordered_map<int64_t, Eigen::Vector3d> points;
-  for (const auto& entry : count) points[entry.first] = map.at(entry.first).position;
+  for (const auto& entry : count) points[entry.first] = map.at(entry.first).position - origin_;
 
   ceres::Problem problem;
   for (const auto& kf : keyframes) {
@@ -212,13 +213,15 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
       for (const auto& [id, observed] : kf.landmark_observations) {
         const auto anchor = anchors->find(id);
         if (anchor == anchors->end()) continue;
-        const auto it = landmarks.emplace(id, anchor->second.position).first;
-        problem.AddResidualBlock(reprojectionCost(0, observed), new ceres::HuberLoss(config_.huber_px),
+        const auto it = landmarks.emplace(id, anchor->second.position - origin_).first;
+        const auto seen_by = kf.landmark_cameras.find(id);
+        const int camera = seen_by != kf.landmark_cameras.end() ? seen_by->second : 0;
+        problem.AddResidualBlock(reprojectionCost(camera, observed), new ceres::HuberLoss(config_.huber_px),
                                  poses[kf.index].data(), it->second.data());
         ++stats.landmark_residuals;
         const auto depth = config_.use_depth ? kf.landmark_depths.find(id) : kf.landmark_depths.end();
         if (depth != kf.landmark_depths.end()) {
-          problem.AddResidualBlock(depthCost(0, depth->second), new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
+          problem.AddResidualBlock(depthCost(camera, depth->second), new ceres::HuberLoss(config_.huber_px), poses[kf.index].data(), it->second.data());
           ++stats.landmark_residuals;
         }
       }
@@ -228,7 +231,7 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
       if (anchor.fixed) {
         problem.SetParameterBlockConstant(position.data());
       } else {
-        problem.AddResidualBlock(PositionPrior::create(anchor.position, anchor.information), nullptr, position.data());
+        problem.AddResidualBlock(PositionPrior::create(anchor.position - origin_, anchor.information), nullptr, position.data());
       }
     }
     stats.residuals += stats.landmark_residuals;
@@ -273,10 +276,10 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
 
   // Write back, then drop observations the optimized model cannot explain.
   for (auto& kf : keyframes) {
-    if (!fixed.count(kf.index)) kf.cam_from_world = vectorToPose(poses[kf.index]);
+    if (!fixed.count(kf.index)) kf.cam_from_world = toWorld(vectorToPose(poses[kf.index]));
   }
   for (const auto& [id, position] : points) {
-    if (count[id] >= 2) map.at(id).position = position;
+    if (count[id] >= 2) map.at(id).position = position + origin_;
   }
   for (auto& kf : keyframes) {
     std::vector<int64_t> bad;
@@ -304,7 +307,19 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   return stats;
 }
 
+void WindowOptimizer::moveOriginTo(const Eigen::Vector3d& near) {
+  constexpr double kNear = 1.0;
+  if ((near - origin_).norm() <= kNear) return;
+  movePrior(Eigen::Matrix3d::Identity(), origin_ - near);
+  origin_ = near;
+}
+
 void WindowOptimizer::moveWorld(const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
+  movePrior(R, Eigen::Vector3d::Zero());  // the origin moves along
+  origin_ = R * origin_ + t;
+}
+
+void WindowOptimizer::movePrior(const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
   for (size_t i = 0; i < prior_.keyframes.size(); ++i) {
     const auto k = static_cast<Eigen::Index>(6 * i);
     Pose pose = vectorToPose(prior_.x0.segment<6>(k));
@@ -357,8 +372,9 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(dim, dim);
   Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
 
+  moveOriginTo(keyframes.back().cam_from_world.centerInA());
   std::unordered_map<int64_t, Vector6d> poses;
-  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(kf.cam_from_world);
+  for (const auto& kf : keyframes) poses[kf.index] = poseToVector(toLocal(kf.cam_from_world));
 
   // The system is in the tangent space of the current poses (see poseDifference), which
   // become the new prior's x0. Jacobians with respect to the rotation vector are converted.
@@ -393,7 +409,7 @@ void WindowOptimizer::marginalizeOldest(const std::deque<Keyframe>& keyframes,
   const double delta2 = config_.huber_px * config_.huber_px;
   for (const auto& [id, count] : hosted) {
     if (count < 2) continue;  // a single observation carries no depth information
-    const Eigen::Vector3d point = map.at(id).position;
+    const Eigen::Vector3d point = map.at(id).position - origin_;
     Eigen::Matrix3d H_ll = Eigen::Matrix3d::Zero();
     Eigen::Vector3d b_l = Eigen::Vector3d::Zero();
     std::vector<std::pair<Eigen::Index, Eigen::Matrix<double, 6, 3>>> H_pl;

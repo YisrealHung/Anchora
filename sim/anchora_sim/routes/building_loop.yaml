@@ -1,0 +1,6 @@
+# 216 m: a room and back, through the hall, around by the white corner to the start, the other room (it looks
+# like the first), and back along the corridor. x, y in meters.
+start: [4.0, 1.5, 0.0]  # and heading (rad)
+speed: 1.0
+points: [[4, 1.5], [11, 1.5], [11, 6.2], [11, 1.5], [30, 1.5], [30, 12], [26, 16], [26, 24], [32, 25], [30, 29], [30, 38.5],
+         [1.5, 38.5], [1.5, 1.5], [47, 1.5], [47, 6.2], [47, 1.5], [31, 1.5]]

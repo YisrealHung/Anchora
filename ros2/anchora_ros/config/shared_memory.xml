@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
+     Fast DDS keeps messages between programs on one computer in shared memory, by default 0.5 MB: less than one
+     640x480 color image. When it is full, messages of all topics wait, also those of the IMU and the wheels. The
+     memory is the sender's, so the program that publishes the images needs this file as well
+     (FASTRTPS_DEFAULT_PROFILES_FILE). -->
+<profiles xmlns="http://www.eprosima.com">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>anchora_shm</transport_id>
+      <type>SHM</type>
+      <segment_size>67108864</segment_size>
+      <maxMessageSize>4194304</maxMessageSize>
+      <port_queue_capacity>2048</port_queue_capacity>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>anchora_udp</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="anchora" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>anchora_shm</transport_id>
+        <transport_id>anchora_udp</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

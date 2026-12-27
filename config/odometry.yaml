@@ -86,6 +86,8 @@ align_tracks_threshold_ratio: 0.08
 align_min_matches: 20
 align_min_inliers: 20
 align_max_hamming: 60
+# RGB-D: a map is joined where it explains more than this many times the old landmarks of any other place; 0: no check
+align_min_support_ratio: 1.1
 align_pnp_threshold_px: 3.0
 align_min_baseline_ratio: 0.03
 align_every: 1
@@ -106,14 +108,24 @@ loop_min_shift_m: 0.10
 # search all old landmarks for the place and let several recent keyframes confirm one correction; false: only the
 # landmarks within 6 m, and two detections have to agree within 10 cm
 loop_by_place: true
+# Several cameras: all of them make and find landmarks, look for loops and relocalize. false: only the first.
+rig_landmarks: true
 loop_place_keyframes: 10
 # error of the position such a loop measures, per meter of distance to the landmarks: weight in the pose graph, and
 # corrections below 1.5 times that are not applied; 0: exact to 5 mm
 loop_noise_ratio: 0.04
+# a loop has to explain more than this many times the old landmarks that the poses explain as they are (repeated
+# patterns fit in several places); 0: no check
+loop_min_support_ratio: 1.0
 # with an IMU: predict the features from the rotation that the gyroscope measured
 imu_predict: true
 # RGB-D with an IMU: seconds to go on with the IMU's pose while the images give none; 0: off
-imu_bridge_s: 3.0
+imu_bridge_s: 3.5
+# with wheel odometry: predict the features from the turn that the wheels measured, unless a gyroscope did
+wheel_predict: true
+# RGB-D with wheel odometry: meters to go on with the motion of the wheels while the images give no pose, if the wheels
+# agreed with the images before; with an IMU the turn is the IMU's; 0: off
+wheel_bridge_m: 15.0
 # RGB-D: one bundle adjustment over every keyframe of the final map at the end of the run (refined trajectory only)
 global_ba: true
 # RGB-D: the same in the background, 5 keyframes after a loop was closed or a map was joined; moves the map in use

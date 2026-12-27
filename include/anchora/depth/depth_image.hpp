@@ -45,6 +45,12 @@ class DepthSampler {
   DepthCalibration calibration_;
 };
 
+// How one RGB-D camera of a rig sees.
+struct RigImaging {
+  CameraModelPtr camera;
+  DepthCalibration depth;
+};
+
 // Sets TrackedFeature::depth_m for every feature of the frame, and the frame's depth_m.
 void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthSampler& sampler);
 

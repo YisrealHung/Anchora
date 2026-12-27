@@ -3,6 +3,7 @@
 #include "rig_scene.hpp"
 
 #include "anchora/calibration/rig_io.hpp"
+#include "anchora/camera/pinhole_distortion.hpp"
 #include "anchora/evaluation/trajectory.hpp"
 #include "anchora/frontend/rig_tracker.hpp"
 #include "anchora/io/rig_source.hpp"
@@ -15,12 +16,17 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <memory>
+#include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -146,6 +152,284 @@ TEST(RigGlobalBa, UsesTheObservationsOfAllCameras) {
   }
 }
 
+// A box whose four walls are textured, rendered (image and depth) for every camera of a rig, with ideal
+// tracks of points on the walls.
+class TexturedBox {
+ public:
+  explicit TexturedBox(const RigGeometry& rig) : rig_(rig), track_(rig.cameras.size()) {
+    cv::RNG rng(77);
+    for (cv::Mat& wall : walls_) {
+      cv::Mat noise(static_cast<int>(2 * kY * kScale), static_cast<int>(2 * kX * kScale), CV_8U);
+      rng.fill(noise, cv::RNG::UNIFORM, 0, 256);
+      cv::GaussianBlur(noise, wall, cv::Size(0, 0), 2.0);
+      cv::normalize(wall, wall, 0, 255, cv::NORM_MINMAX);
+    }
+    std::mt19937 points(3);
+    std::uniform_real_distribution<double> along(-1.0, 1.0);
+    for (int i = 0; i < 9000; ++i) {
+      const double a = along(points), y = 0.95 * kY * along(points);
+      if (i % 3 == 0) {
+        points_.emplace_back(i % 2 ? kX : -kX, y, kZ * a);
+      } else {
+        points_.emplace_back(kX * a, y, i % 2 ? kZ : -kZ);
+      }
+    }
+    for (auto& t : track_) t.assign(points_.size(), -1);
+  }
+
+  // The walls ahead and behind look the same every 4 m.
+  void repeatEvery4m() {
+    const int period = static_cast<int>(4.0 * kScale);
+    for (size_t w : {0u, 1u}) {
+      for (int x = period; x < walls_[w].cols; x += period) {
+        const int width = std::min(period, walls_[w].cols - x);
+        walls_[w].colRange(0, width).copyTo(walls_[w].colRange(x, x + width));
+      }
+    }
+  }
+
+  std::vector<RigImaging> imaging() const {
+    std::vector<RigImaging> out;
+    for (const RigCamera& c : rig_.cameras) {
+      DepthCalibration depth;
+      depth.max_range = 9.0;
+      depth.noise_a = c.depth_noise_a;
+      depth.noise_b = c.depth_noise_b;
+      out.push_back({std::make_shared<PinholeDistortion>(640, 480, Eigen::Vector4d(c.focal_px, c.focal_px, 320.0, 240.0),
+                                                         std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0}),
+                     depth});
+    }
+    return out;
+  }
+
+  // `blank(camera)`: it sees a white wall. `tracks`: false if the front end lost everything.
+  TrackedFrame frame(const StampedPose& pose, const std::function<bool(int)>& blank, bool tracks = true) {
+    TrackedFrame f;
+    f.timestamp_ns = pose.timestamp_ns;
+    for (size_t c = 0; c < rig_.cameras.size(); ++c) {
+      const Pose cam = rig_.camFromWorld(static_cast<int>(c), camFromWorld(pose));
+      const double focal = rig_.cameras[c].focal_px;
+      CameraImages images;
+      render(cam, focal, blank(static_cast<int>(c)), &images);
+      if (c == 0) {
+        f.gray = images.gray;
+        f.depth_m = images.depth_m;
+      } else {
+        f.other_cameras.push_back(images);
+      }
+      std::normal_distribution<double> noise(0.0, 0.3 / focal);
+      for (size_t k = 0; k < points_.size(); ++k) {
+        const Eigen::Vector3d X = cam.apply(points_[k]);
+        const double nx = X.x() / X.z() + noise(rng_), ny = X.y() / X.z() + noise(rng_);
+        if (!tracks || blank(static_cast<int>(c)) || X.z() < 0.5 || std::abs(nx) > 0.6 || std::abs(ny) > 0.44) {
+          track_[c][k] = -1;
+          continue;
+        }
+        if (track_[c][k] < 0) track_[c][k] = next_id_++;
+        TrackedFeature t;
+        t.id = rigTrackId(static_cast<int>(c), track_[c][k]);
+        t.normalized = {static_cast<float>(nx), static_cast<float>(ny)};
+        t.pixel = {static_cast<float>(nx * focal + 320.0), static_cast<float>(ny * focal + 240.0)};
+        t.has_normalized = true;
+        std::normal_distribution<double> depth_noise(0.0, 0.0012 + 0.0016 * X.z() * X.z());
+        t.depth_m = static_cast<float>(X.z() + depth_noise(rng_));
+        f.features.push_back(t);
+      }
+    }
+    return f;
+  }
+
+ private:
+  void render(const Pose& cam, double focal, bool blank, CameraImages* out) const {
+    out->gray = cv::Mat(480, 640, CV_8U, cv::Scalar(200));
+    out->depth_m = cv::Mat(480, 640, CV_32F, cv::Scalar(0));
+    const Eigen::Matrix3d R = cam.R.transpose();
+    const Eigen::Vector3d at = cam.centerInA();
+    for (int v = 0; v < 480; ++v) {
+      for (int u = 0; u < 640; ++u) {
+        const Eigen::Vector3d ray = R * Eigen::Vector3d((u - 320.0) / focal, (v - 240.0) / focal, 1.0);
+        const auto reach = [&](int axis, double half) {
+          return std::abs(ray[axis]) < 1e-9 ? 1e9 : ((ray[axis] > 0 ? half : -half) - at[axis]) / ray[axis];
+        };
+        const double tx = reach(0, kX), ty = reach(1, kY), tz = reach(2, kZ), t = std::min({tx, ty, tz});
+        out->depth_m.at<float>(v, u) = static_cast<float>(t);
+        if (blank || t == ty) continue;  // floor and ceiling are plain
+        const Eigen::Vector3d p = at + t * ray;
+        const cv::Mat& wall = walls_[t == tz ? (ray.z() > 0 ? 0 : 1) : (ray.x() > 0 ? 2 : 3)];
+        const double x = ((t == tz ? p.x() : p.z()) + kX) * kScale, y = (p.y() + kY) * kScale;
+        const int x0 = std::clamp(static_cast<int>(x), 0, wall.cols - 2), y0 = std::clamp(static_cast<int>(y), 0, wall.rows - 2);
+        const double fx = x - x0, fy = y - y0;
+        out->gray.at<uchar>(v, u) = cv::saturate_cast<uchar>(
+            (1 - fy) * ((1 - fx) * wall.at<uchar>(y0, x0) + fx * wall.at<uchar>(y0, x0 + 1)) +
+            fy * ((1 - fx) * wall.at<uchar>(y0 + 1, x0) + fx * wall.at<uchar>(y0 + 1, x0 + 1)));
+      }
+    }
+  }
+
+  static constexpr double kX = 6.0, kY = 1.6, kZ = 3.0, kScale = 256.0;
+  RigGeometry rig_;
+  cv::Mat walls_[4];  // ahead (+z), behind, right (+x), left
+  std::vector<Eigen::Vector3d> points_;
+  std::vector<std::vector<int64_t>> track_;
+  int64_t next_id_ = 0;
+  std::mt19937 rng_{5};
+};
+
+struct BoxRun {
+  int lost = 0, relocalized = 0, loops = 0, last_segment = 0;
+  double end_error_m = 0.0;  // with the first pose as the origin
+  double odom_end_error_m = 0.0;                      // the same for the continuous pose
+  double largest_step_m = 0.0, largest_odom_step_m = 0.0;  // error of the motion between two images
+  int unknown_motion = 0;    // poses whose continuous one is not connected to the one before
+  int seen_by_both = 0;      // landmarks observed by the front and the back camera
+};
+
+BoxRun runBox(OdometryConfig config, bool rig_landmarks, int frames, const std::function<StampedPose(double)>& path,
+              const std::function<bool(int)>& blank, bool repeat = false, int gap_at = -1) {
+  config.synchronous_ba = true;
+  config.reuse_mode = "anchor";
+  config.rig_landmarks = rig_landmarks;
+  const RigGeometry rig = firstOf(fourCameras(), 2);
+  TexturedBox box(rig);
+  if (repeat) box.repeatEvery4m();
+  const std::vector<RigImaging> imaging = box.imaging();
+  MonocularOdometry odometry(config, InitializerConfig{}, rig.cameras[0].focal_px);
+  odometry.enableDepth(imaging[0].depth);
+  odometry.setCamera(imaging[0].camera);
+  odometry.setRig(rig, imaging);
+  BoxRun out;
+  int segment = -1;
+  std::optional<Pose> first, first_truth, first_odom, last, last_truth, last_odom;
+  for (int i = 0; i < frames; ++i) {
+    const StampedPose truth = path(i / 30.0);
+    const OdometryResult r = odometry.process(box.frame(truth, blank, gap_at < 0 || i < gap_at || i >= gap_at + 5));
+    out.lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
+    out.relocalized += r.event == OdometryEvent::Relocalized ? 1 : 0;
+    out.loops += r.loop_closed ? 1 : 0;
+    out.last_segment = r.segment;
+    if (!r.has_pose) continue;
+    const Pose now = camFromWorld(truth);
+    if (!first) {
+      first = r.cam_from_world;
+      first_truth = now;
+      first_odom = r.cam_from_odom;
+    }
+    const auto moved = [](const Pose& from, const Pose& to) { return Eigen::Vector3d(from.apply(to.centerInA())); };
+    out.end_error_m = (moved(*first, r.cam_from_world) - moved(*first_truth, now)).norm();
+    out.odom_end_error_m = (moved(*first_odom, r.cam_from_odom) - moved(*first_truth, now)).norm();
+    if (last && r.segment == segment) {
+      const Eigen::Vector3d step = moved(*last_truth, now);
+      out.largest_step_m = std::max(out.largest_step_m, (moved(*last, r.cam_from_world) - step).norm());
+      out.largest_odom_step_m = std::max(out.largest_odom_step_m, (moved(*last_odom, r.cam_from_odom) - step).norm());
+    }
+    out.unknown_motion += r.continuous ? 0 : 1;
+    last = r.cam_from_world, last_truth = now, last_odom = r.cam_from_odom, segment = r.segment;
+  }
+  odometry.finishOptimization();
+  std::map<int64_t, std::set<int>> cameras;
+  for (const auto& [keyframe, observations] : odometry.storedObservations()) {
+    for (const KeyframeObservation& o : observations) {
+      if (o.point >= int64_t{1} << 40 && o.point < int64_t{1} << kTrackCameraShift) cameras[o.point].insert(o.camera);
+    }
+  }
+  for (const auto& entry : cameras) out.seen_by_both += entry.second.size() > 1 ? 1 : 0;
+  return out;
+}
+
+StampedPose standAt(double s, const Eigen::Vector3d& p, double yaw) {
+  StampedPose out;
+  out.timestamp_ns = 1'000'000'000LL + std::llround(s * 1e9);
+  out.p = p;
+  out.R = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  return out;
+}
+
+const auto kFrontBlank = [](int camera) { return camera == 0; };
+
+TEST(RigLandmarks, TheBackCameraRelocalizesWhenTheFrontSeesAWhiteWall) {
+  const auto path = [](double s) { return standAt(s, {-1.0 + 0.5 * s, 0.03 * std::sin(1.1 * s), 0.0}, 0.0); };
+  const BoxRun all = runBox({}, true, 160, path, kFrontBlank, false, 100);
+  const BoxRun first = runBox({}, false, 160, path, kFrontBlank, false, 100);
+  std::printf("[ rig ] gap: relocalized %d, segment %d, end error %.4f m; only the first camera: %d, %d\n",
+              all.relocalized, all.last_segment, all.end_error_m, first.relocalized, first.last_segment);
+  EXPECT_EQ(all.lost, 1);
+  EXPECT_EQ(all.relocalized, 1);
+  EXPECT_EQ(all.last_segment, 0);
+  EXPECT_LT(all.end_error_m, 0.03);
+  EXPECT_EQ(first.relocalized, 0);
+}
+
+TEST(RigLandmarks, TheBackCameraFindsLoopsWhenTheFrontSeesAWhiteWall) {
+  // Along a wall that repeats itself, without the check against the drift: a loop there is wrong, but it
+  // shows that the back camera alone finds the place.
+  const auto path = [](double s) {
+    return standAt(s, {-2.0 + std::min(0.5 * s, 4.0), 0.03 * std::sin(1.1 * s), 0.0}, 0.0);
+  };
+  OdometryConfig config;
+  config.loop_min_gap = 15;
+  config.loop_max_drift_chi2 = 0.0;
+  config.loop_noise_ratio = 0.0;
+  const BoxRun all = runBox(config, true, 290, path, kFrontBlank, true);
+  const BoxRun first = runBox(config, false, 290, path, kFrontBlank, true);
+  config.loop_max_drift_chi2 = OdometryConfig{}.loop_max_drift_chi2;
+  config.loop_noise_ratio = OdometryConfig{}.loop_noise_ratio;
+  const BoxRun checked = runBox(config, true, 290, path, kFrontBlank, true);
+  std::printf("[ rig ] lookalike place behind: %d loops, only the first camera %d, with the drift check %d (end "
+              "error %.3f m)\n", all.loops, first.loops, checked.loops, checked.end_error_m);
+  EXPECT_GT(all.loops, 0);
+  EXPECT_EQ(first.loops, 0);
+  EXPECT_EQ(checked.loops, 0);
+  EXPECT_LT(checked.end_error_m, 0.05);
+}
+
+TEST(ContinuousPose, DoesNotJumpWithTheMap) {
+  // The wrong loops of the test above, on purpose: they move the map by meters.
+  const auto path = [](double s) {
+    return standAt(s, {-2.0 + std::min(0.5 * s, 4.0), 0.03 * std::sin(1.1 * s), 0.0}, 0.0);
+  };
+  OdometryConfig config;
+  config.loop_min_gap = 15;
+  config.loop_max_drift_chi2 = 0.0;
+  config.loop_noise_ratio = 0.0;
+  const BoxRun r = runBox(config, true, 290, path, [](int) { return false; }, true);
+  std::printf("[ odom ] %d loops: largest step error %.3f m, continuous %.4f m; at the end %.3f m, continuous %.3f m\n",
+              r.loops, r.largest_step_m, r.largest_odom_step_m, r.end_error_m, r.odom_end_error_m);
+  EXPECT_GT(r.loops, 0);
+  EXPECT_GT(r.largest_step_m, 0.5);
+  EXPECT_LT(r.largest_odom_step_m, 0.02);
+  EXPECT_LT(r.odom_end_error_m, 0.05);
+  EXPECT_EQ(r.unknown_motion, 1);  // the first
+}
+
+TEST(ContinuousPose, KnowsTheMotionOfAGapOnlyIfTheMapIsFoundAgain) {
+  const auto path = [](double s) { return standAt(s, {-1.0 + 0.5 * s, 0.03 * std::sin(1.1 * s), 0.0}, 0.0); };
+  const BoxRun found = runBox({}, true, 160, path, kFrontBlank, false, 100);
+  const BoxRun lost = runBox({}, false, 160, path, kFrontBlank, false, 100);  // as in the test of the relocalization
+  EXPECT_EQ(found.relocalized, 1);
+  EXPECT_EQ(found.unknown_motion, 1);
+  EXPECT_LT(found.odom_end_error_m, 0.03);
+  EXPECT_EQ(lost.last_segment, 1);
+  EXPECT_EQ(lost.unknown_motion, 2);
+  EXPECT_LT(lost.odom_end_error_m, 0.20);  // at 0.5 m/s, 5 images without tracks and 5 that try to relocalize
+}
+
+TEST(RigLandmarks, TheBackCameraRecognizesWhatTheFrontSawOnTheWayThere) {
+  // Sideways past the wall ahead, half a turn, and back: now the back camera sees that wall.
+  const auto path = [](double s) {
+    const double x = s < 3.0 ? 0.5 * s : s < 6.0 ? 1.5 : 1.5 - 0.5 * (s - 6.0);
+    return standAt(s, {x, 0.02 * std::sin(1.1 * s), 0.0}, M_PI * std::clamp((s - 3.0) / 3.0, 0.0, 1.0));
+  };
+  const auto none = [](int) { return false; };
+  const BoxRun all = runBox({}, true, 270, path, none);
+  const BoxRun first = runBox({}, false, 270, path, none);
+  std::printf("[ rig ] way back: %d landmarks seen by both cameras (only the first camera: %d), end error %.4f m "
+              "(%.4f m)\n", all.seen_by_both, first.seen_by_both, all.end_error_m, first.end_error_m);
+  EXPECT_EQ(all.lost, 0);
+  EXPECT_GT(all.seen_by_both, 100);
+  EXPECT_EQ(first.seen_by_both, 0);
+  EXPECT_LT(all.end_error_m, 0.02);
+}
+
 constexpr const char* kRigYaml = R"(version: 1
 rig_name: two
 cameras:
@@ -236,6 +520,34 @@ TEST(RigTracker, MergesTheFeaturesOfAllCameras) {
       EXPECT_GT(tracked_back, 30);
     } else {
       EXPECT_EQ(count[1], 0);
+    }
+  }
+}
+
+TEST(RigTracker, ABlindCameraContributesNothing) {
+  // The back camera's lights go out; the front one goes on.
+  ResolveOptions options;
+  options.mode = Mode::Rgbd;
+  RigTracker tracker(FrontendConfig{}, resolveRig(parseRig(kRigYaml), {}, options));
+  cv::RNG rng(5);
+  for (int i = 0; i < 8; ++i) {
+    std::vector<ImageFrame> images(2);
+    for (int c = 0; c < 2; ++c) {
+      images[static_cast<size_t>(c)].timestamp_ns = i * 33'000'000LL;
+      images[static_cast<size_t>(c)].image = texture(c + 1, i);
+      images[static_cast<size_t>(c)].depth = cv::Mat(240, 320, CV_16U, cv::Scalar(c == 0 ? 2000 : 7500));
+    }
+    if (i >= 4) rng.fill(images[1].image, cv::RNG::NORMAL, 2.0, 1.0);
+    const TrackedFrame f = tracker.track(images);
+    int count[2] = {0, 0};
+    for (const auto& t : f.features) ++count[cameraOfTrack(t.id)];
+    EXPECT_GT(count[0], 50);
+    if (i < 4) {
+      EXPECT_GT(count[1], 50);
+      EXPECT_FALSE(f.other_cameras[0].gray.empty());
+    } else {
+      EXPECT_EQ(count[1], 0);
+      EXPECT_TRUE(f.other_cameras[0].gray.empty());  // no landmarks from noise either
     }
   }
 }

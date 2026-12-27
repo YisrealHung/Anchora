@@ -3,30 +3,32 @@
 （2026-10-29 前名為 MyVO。名稱取自 anchor：舊地圖的地標「錨定」目前的估計，是精度提升的關鍵。）
 
 以 Apache-2.0 授權、只依公開論文自行實作（不使用任何 GPL 程式碼）的 CPU 即時視覺里程計，支援單目與 RGB-D；
-RGB-D 可用 1–4 台硬體同步的相機，也可以再加 IMU。
+RGB-D 可用 1–4 台硬體同步的相機，也可以再加 IMU 與輪式里程計。
 目標是「低延遲、可商用」：在一般筆電上每幀 20 ms 以內，同時盡量接近 ORB-SLAM3 的精度。
 
 - 設計說明（寫在程式之前）：`docs/design/`
 - 驗證紀錄（每項改動的量測與取捨）：`docs/validation/`
-- 單元測試：196 個（GoogleTest），`scripts/build.ps1` 會一併執行
+- 單元測試：224 個（GoogleTest），`scripts/build.ps1` 會一併執行
 
-## 目前的成績（TUM RGB-D freiburg1，i5-8300H 筆電）
+## 目前的成績（v0.9.0，2026-12-27）
 
-RGB-D 預設設定與 ORB-SLAM3 v1.0 的比較。ORB-SLAM3 的數字來自 `docs/validation/2026-10-27_vs_orbslam3.md`
-（同一台機器、WSL2、官方設定）；Anchora 為 2026-10-28/29 各 2–7 次的中位數。ATE 為 SE(3) 對齊（公尺尺度）。
+**預覽版**：1 台 RGB-D 是主要功能；2–4 台、IMU、輪式里程計與 ROS 2 節點是實驗性功能。
+完整結果、未達標項目與限制見 [測試總報告](docs/validation/2026-12-27_test_report_v0.9.0.md)，版本差異見 [CHANGELOG.md](CHANGELOG.md)。
 
-| 序列 | 指標 | Anchora | ORB-SLAM3 |
-| --- | --- | --- | --- |
-| fr1_xyz | ATE | 1.4–1.5 cm（1 段） | 1.0–1.1 cm（1 段） |
-| fr1_desk | 每段 ATE / 整條 ATE | 2.5 / 4.7 cm（1–2 段） | 1.7 cm（1 段） |
-| fr1_rpy | 每段 ATE / 整條 ATE | 3.1 / 5.3 cm（2 段） | 2.1–2.2 cm（1 段） |
-| 全部 | 每幀 p95 | 17–21 ms（WSL：13–17 ms） | 25–78 ms |
-| | 授權 | Apache-2.0 | GPLv3 |
+1 台 RGB-D 和 ORB-SLAM3 v1.0 的比較：同一台電腦、同一個評估程式，事後修正軌跡的 ATE 中位數（SE(3) 對齊）。
 
-- 2026-10-27 時，Anchora 在 xyz 的 ATE 是 2.4–2.7 cm（約 ORB-SLAM3 的 2.5 倍），desk、rpy 會斷成 2–7 段。
-  主要的改善來自關鍵幀 ORB 地圖（舊地標錨定視窗 BA）與追丟後的重新定位，見下方「開發歷程」。
-- 單目模式尚未納入這些改進（xyz 4.1–5.4 cm，ORB-SLAM3 0.9 cm）。
-- 筆電在不同時段的耗時差異可達數 ms（溫度、電源），比較時都在同一時段交錯執行。
+| 序列 | Anchora | ORB-SLAM3 |
+| --- | --- | --- |
+| `fr1_xyz` | 1.2 cm | **1.0 cm** |
+| `fr1_desk` | 2.0 cm | **1.7 cm** |
+| `fr1_rpy` | **2.0 cm** | 2.3 cm |
+| `fr1_room` | **5.5 cm** | 8.0 cm |
+| `fr2_desk` | **1.4 cm** | 1.9 cm |
+| `fr3_long_office` | 1.9 cm | **1.1 cm** |
+| 每幀平均（實機 `room_loop2`） | **6.9–7.0 ms** | 11.6–12.0 ms |
+| 授權 | Apache-2.0 | GPLv3 |
+
+機器人當下拿到的即時誤差較大，TUM 六條序列為 1.4–10.6 cm。
 
 ## 架構
 
@@ -172,6 +174,8 @@ tests/                       單元測試
 docs/design/                 設計說明
 docs/validation/             驗證紀錄
 scripts/                     相依套件、建置、授權檢查、評估腳本
+sim/                         Gazebo 模擬：機器人、場景、錄製、檢查與評分（設計說明 19）
+ros2/anchora_ros/            ROS 2 Jazzy 即時節點（設計說明 19）
 ```
 
 ## 使用方式
@@ -236,7 +240,7 @@ anchora_eval --estimate traj.txt --groundtruth <TUM 序列資料夾>/groundtruth
 anchora_run --orbbec --rig rig.yaml --config config/frontend_orbbec.yaml
 ```
 
-RGB-D 的四種感測器組合（目前以錄好的資料執行，見設計說明 17、18）：
+RGB-D 的感測器組合（目前以錄好的資料執行，見設計說明 17、18）：
 
 | 組合 | 指令 |
 | --- | --- |
@@ -244,6 +248,17 @@ RGB-D 的四種感測器組合（目前以錄好的資料執行，見設計說�
 | 1 台 RGB-D + IMU | 同上，加 `--mode rgbd_imu`（讀 `DIR/imu.txt`） |
 | 1–4 台 RGB-D | `anchora_run --rig-dir DIR --rig rig.yaml`（`DIR/<相機名>/` 各是一個 TUM 序列） |
 | 1–4 台 RGB-D + IMU | 同上，加 `--mode rgbd_imu` |
+| 以上任一組合 + 輪式里程計 | 再加 `--wheels [FILE]`（預設讀 `DIR/wheel_odometry.txt`，見設計說明 20） |
+
+ROS 2 Jazzy 節點（實驗性，見設計說明 19）：
+
+```bash
+bash ros2/anchora_ros/build.sh WORKSPACE VCPKG_INSTALLED && source WORKSPACE/install/setup.bash
+ros2 launch anchora_ros anchora.launch.py rig:=rig.yaml anchora:=SOURCE_TREE cameras:=front,back use_imu:=true
+```
+
+發布影像的程式（相機驅動）也要設定 `FASTRTPS_DEFAULT_PROFILES_FILE`，指向 `ros2/anchora_ros/config/shared_memory.xml`。
+否則影像會塞滿 Fast DDS 的共享記憶體，IMU 與輪子的訊息可能停住。
 
 常用的輸出選項：
 
@@ -251,6 +266,7 @@ RGB-D 的四種感測器組合（目前以錄好的資料執行，見設計說�
 | --- | --- |
 | `--trajectory FILE` | 每幀當下的位姿（TUM 格式，`# segment N` 分段） |
 | `--refined-trajectory FILE` | 同樣的幀，改以參考關鍵幀的最終位姿重新組合（與離線系統的輸出方式相同） |
+| `--continuous-trajectory FILE` | 每幀當下的連續位姿：不受地圖修正影響，不會跳動，但會慢慢漂移（給控制器用） |
 | `--csv FILE` | 每幀分項耗時（前端各步驟、深度、PnP、關鍵幀、BA 合併） |
 | `--reuse-log FILE` | 關鍵幀的地標配對（含已知正確的對照組），用於離線檢查 |
 
@@ -264,7 +280,10 @@ RGB-D 的四種感測器組合（目前以錄好的資料執行，見設計說�
 | `orb_features` | 500 | 每個關鍵幀的 ORB 數量 |
 | `relocalize` / `relocalize_max_frames` | true / 5 | 追丟後重新定位、最多嘗試的幀數 |
 | `background_low_priority` | true | 背景 BA 與地標更新以較低優先順序執行 |
-| `imu_bridge_s` | 3.0 | 影像求不出位姿時，用 IMU 接續的最長秒數；0 表示關閉 |
+| `imu_bridge_s` | 3.5 | 影像求不出位姿時，用 IMU 接續的最長秒數；0 表示關閉 |
+| `wheel_bridge_m` | 15 | 影像求不出位姿時，用輪式里程計接續的最長路程；0 表示關閉 |
+| `align_min_support_ratio` | 1.1 | 跟丟後接回舊地圖的位置，要比其他候選位置多解釋這麼多倍的舊地標；0 表示不檢查 |
+| `loop_min_support_ratio` | 1.0 | 迴路要比「維持原位」多解釋這麼多倍的舊地標，才會採用；0 表示不檢查 |
 | `synchronous_ba` + `ba_num_threads: 1` | false / 2 | 兩者一起設定時結果可逐位元重現（測試、比較用） |
 
 單目軌跡沒有公尺尺度。追丟後會重新初始化並開新段；間隔在 1 秒內時，新段延續前一段的座標與尺度
@@ -295,7 +314,9 @@ anchora_features --tum <TUM 序列資料夾> --rig config/rig_tum_fr1.yaml --gro
 
 ## 尚未完成
 
-- 單目模式尚未使用 ORB 地圖與重新定位（與 ORB-SLAM3 的差距約 3–5 倍）。
-- rpy 每次仍有一次無法以重新定位接回（2 段）；desk 的整條 ATE 仍受斷段影響。
-- 依空間的地圖保留與迴環閉合（長序列才需要），以及 IMU。
+- 多相機與輪式里程計只在合成與模擬資料上驗證過，還沒有實機錄影，也沒有外參校正工具。
+- 大場景的即時誤差仍大：真實超市（146 m）約 1.9 m。
+- ROS 2 節點接 4 台相機時，測試電腦跟不上。
+- 沒有做過長時間連續執行的測試。
+- 單目自 2026-11 後沒有再完整量測，精度仍不如 ORB-SLAM3。
 - 深度對齊與標定板深度檢查尚未在實體感測器上驗證。

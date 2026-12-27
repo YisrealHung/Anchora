@@ -1,6 +1,7 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 #include "anchora/io/rig_source.hpp"
 
+#include <future>
 #include <stdexcept>
 
 namespace anchora {
@@ -14,9 +15,14 @@ RigSource::RigSource(const std::string& root, const std::vector<std::string>& ca
 bool RigSource::next(std::vector<ImageFrame>* images) {
   images->assign(cameras_.size(), ImageFrame{});
   if (!cameras_[0]->next(&(*images)[0])) return false;
+  // Most of the time is the decoding of the files, for every camera on its own.
+  std::vector<std::future<void>> others;
   for (size_t i = 1; i < cameras_.size(); ++i) {
-    cameras_[i]->nearest((*images)[0].timestamp_ns, max_dt_ns_, &(*images)[i]);
+    others.push_back(std::async(std::launch::async, [this, images, i]() {
+      cameras_[i]->nearest((*images)[0].timestamp_ns, max_dt_ns_, &(*images)[i]);
+    }));
   }
+  for (auto& other : others) other.get();
   return true;
 }
 

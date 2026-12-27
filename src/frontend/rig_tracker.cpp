@@ -81,6 +81,15 @@ RigGeometry rigGeometry(const std::vector<RigCameraSetup>& cameras) {
   return rig;
 }
 
+std::vector<RigImaging> rigImaging(const std::vector<RigCameraSetup>& cameras) {
+  std::vector<RigImaging> out;
+  for (const RigCameraSetup& c : cameras) {
+    if (!c.calibration.depth) throw std::invalid_argument("camera " + c.name + " has no depth");
+    out.push_back({c.calibration.camera, *c.calibration.depth});
+  }
+  return out;
+}
+
 RigTracker::RigTracker(const FrontendConfig& config, const std::vector<RigCameraSetup>& cameras) {
   for (const RigCameraSetup& c : cameras) {
     if (!c.calibration.depth) throw std::invalid_argument("camera " + c.name + " has no depth");
@@ -97,6 +106,7 @@ RigTracker::RigTracker(const FrontendConfig& config, const std::vector<RigCamera
     camera.R_cam_ref = c.cam_from_ref.R;
     cameras_.push_back(std::move(camera));
   }
+  setBlindCheck(cameras_.size() > 1);
 }
 
 TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
@@ -127,6 +137,7 @@ TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
       f.id = rigTrackId(static_cast<int>(i), f.id);
       merged.features.push_back(f);
     }
+    merged.other_cameras.push_back({frame.gray, frame.depth_m});
     merged.stats.ms_total = std::max(merged.stats.ms_total, frame.stats.ms_total);
   }
   return merged;
@@ -134,6 +145,10 @@ TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
 
 void RigTracker::reset() {
   for (Camera& c : cameras_) c.tracker->reset();
+}
+
+void RigTracker::setBlindCheck(bool on) {
+  for (Camera& c : cameras_) c.tracker->setBlindCheck(on);
 }
 
 void RigTracker::setMotionPrior(const MotionPrior& prior) {

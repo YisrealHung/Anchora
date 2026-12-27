@@ -1,0 +1,5 @@
+# 60 m in the hall; the lights go off for 1, 2, 3 and 5 s.
+start: [30.0, 4.0, 1.5708]
+speed: 1.0
+dark: [[12.0, 1.0], [24.0, 2.0], [38.0, 3.0], [54.0, 5.0]]  # s from the first image, duration
+points: [[30, 4], [30, 13], [25, 15], [25, 25], [35, 25], [35, 15], [25, 15], [25, 25]]

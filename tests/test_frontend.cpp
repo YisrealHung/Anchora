@@ -234,6 +234,112 @@ TEST(CpuKltTracker, ClaheIsForTrackingAndLeavesTheDescriptorImageAlone) {
   EXPECT_EQ(cv::norm(enhanced.gray, image, cv::NORM_INF), 0.0);
 }
 
+// What the sensor adds to every image. A black image consists of it alone.
+cv::Mat withNoise(const cv::Mat& image, uint64_t seed) {
+  cv::Mat noise(image.size(), CV_32F), sum;
+  cv::RNG rng(seed);
+  rng.fill(noise, cv::RNG::NORMAL, 0.0, 1.5);
+  image.convertTo(sum, CV_32F);
+  sum += noise;
+  sum.convertTo(sum, CV_8U);
+  return sum;
+}
+
+TEST(CpuKltTracker, SeesNothingInTheNoiseOfABlackImage) {
+  // Optical flow finds a similar spot in noise too, and the forward-backward check confirms most of them.
+  for (bool clahe : {false, true}) {
+    FrontendConfig config;
+    config.use_clahe = clahe;
+    CpuKltTracker tracker(config, pinhole());
+    tracker.setBlindCheck(true);
+    const cv::Mat scene = texture(640, 480, 21), black(480, 640, CV_8U, cv::Scalar(2));
+    int64_t t = 0, last_before = -1;
+    for (int i = 0; i < 40; ++i, ++t) {
+      const bool dark = i >= 10 && i < 30;
+      const TrackedFrame f =
+          tracker.track({t * 33'000'000, withNoise(dark ? black : warp(scene, 1.5 * i, 0.5 * i, 0.0),
+                                                   static_cast<uint64_t>(100 + i))});
+      EXPECT_EQ(f.stats.blind, i >= 10 && i <= 30) << "frame " << i;  // 30: nothing to compare with yet
+      if (dark) {
+        EXPECT_EQ(f.features.size(), 0u) << "frame " << i << (clahe ? " with CLAHE" : "");
+      } else if (i != 30) {
+        EXPECT_GT(f.features.size(), 100u) << "frame " << i << (clahe ? " with CLAHE" : "");
+      }
+      if (i == 9) {
+        for (const auto& p : f.features) last_before = std::max(last_before, p.id);
+      }
+      if (i > 30) {
+        for (const auto& p : f.features) EXPECT_GT(p.id, last_before);  // no track goes on through the dark
+      }
+    }
+  }
+}
+
+TEST(CpuKltTracker, DimImagesAreNotBlind) {
+  // A tenth of the contrast, with the same noise.
+  cv::Mat scene;
+  texture(640, 480, 22).convertTo(scene, CV_8U, 0.1, 5.0);
+  for (bool clahe : {false, true}) {
+    FrontendConfig config;
+    config.use_clahe = clahe;
+    CpuKltTracker tracker(config, pinhole());
+    tracker.setBlindCheck(true);
+    for (int i = 0; i < 10; ++i) {
+      const TrackedFrame f = tracker.track({i * 33'000'000LL, withNoise(warp(scene, 1.5 * i, 0.5 * i, 0.0),
+                                                                        static_cast<uint64_t>(200 + i))});
+      EXPECT_FALSE(f.stats.blind);
+      EXPECT_GT(f.features.size(), 100u);
+    }
+  }
+}
+
+TEST(CpuKltTracker, AWallWithMoreNoiseThanTextureIsNotBlind) {
+  // Each window shows three times as much noise as wall, but together the tracks still give the motion.
+  cv::Mat wall;
+  texture(640, 480, 23).convertTo(wall, CV_32F, 0.022, 150.0);
+  FrontendConfig config;
+  config.use_clahe = true;
+  CpuKltTracker tracker(config, pinhole());
+  tracker.setBlindCheck(true);
+  std::map<int64_t, cv::Point2f> before;
+  std::vector<float> dx, dy;
+  for (int i = 0; i < 12; ++i) {
+    const TrackedFrame f = tracker.track({i * 33'000'000LL, withNoise(warp(wall, 1.5 * i, 0.5 * i, 0.0),
+                                                                      static_cast<uint64_t>(400 + i))});
+    EXPECT_FALSE(f.stats.blind) << "frame " << i << ", correlation " << f.stats.median_correlation;
+    if (i > 0) {
+      EXPECT_LT(f.stats.median_correlation, 0.4);
+      EXPECT_GT(f.stats.tracked, 50);
+    }
+    for (const auto& p : f.features) {
+      const auto it = before.find(p.id);
+      if (it == before.end()) continue;
+      dx.push_back(p.pixel.x - it->second.x);
+      dy.push_back(p.pixel.y - it->second.y);
+    }
+    before = byId(f);
+  }
+  std::sort(dx.begin(), dx.end());
+  std::sort(dy.begin(), dy.end());
+  EXPECT_NEAR(dx[dx.size() / 2], 1.5, 0.3);
+  EXPECT_NEAR(dy[dy.size() / 2], 0.5, 0.3);
+}
+
+TEST(CpuKltTracker, TheBlindCheckIsOnlyForThoseWhoCanGoOnWithoutFeatures) {
+  // By default off: a lone camera without an IMU keeps what it has. min_track_correlation: 0 is off as well.
+  const cv::Mat black(480, 640, CV_8U, cv::Scalar(2));
+  for (bool check : {false, true}) {
+    FrontendConfig config;
+    if (check) config.min_track_correlation = 0.0;
+    CpuKltTracker tracker(config, pinhole());
+    if (check) tracker.setBlindCheck(true);
+    TrackedFrame f;
+    for (int i = 0; i < 5; ++i) f = tracker.track({i * 33'000'000LL, withNoise(black, static_cast<uint64_t>(300 + i))});
+    EXPECT_FALSE(f.stats.blind);
+    EXPECT_GT(f.features.size(), 100u);
+  }
+}
+
 // Fraction of the first frame's features that are tracked to where a pure rotation by
 // `angle` about y puts them (within 1 px), optionally with the matching motion prior.
 double trackedUnderRotation(double angle, bool with_prior) {

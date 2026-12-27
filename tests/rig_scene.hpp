@@ -113,13 +113,17 @@ inline StampedPose worldFromCam(int64_t t, const Pose& cam_from_world) {
 struct RigRun {
   TrajectorySegment estimate, truth;
   std::vector<Pose> poses;
-  int lost = 0, last_segment = 0, inertial = 0;
+  int lost = 0, last_segment = 0, inertial = 0, wheels = 0;
 };
 
 // An ideal front end for every camera of `rig`; `blank(camera, frame)`: that camera sees a white wall.
-// `imu`: the odometry also gets the samples of an IMU on that path.
+// `imu`: the odometry also gets the samples of an IMU on that path, `wheels`: what wheels measure at a time.
+// `late`: how many seconds after their time the wheels' poses arrive, by frame.
+// `stuck`: so many points of a white wall seem to be tracked, but only stay where they are in the image.
 inline RigRun run(const RigGeometry& rig, bool set_rig, int frames, const std::function<bool(int, int)>& blank,
-           const SyntheticImu* imu = nullptr, const OdometryConfig& base = {}) {
+           const SyntheticImu* imu = nullptr, const OdometryConfig& base = {},
+           const std::function<StampedPose(double)>& wheels = nullptr, int stuck = 0,
+           const std::function<double(int)>& late = nullptr) {
   const std::vector<Eigen::Vector3d> points = room(5);
   std::mt19937 rng(9);
   OdometryConfig config = base;
@@ -131,10 +135,12 @@ inline RigRun run(const RigGeometry& rig, bool set_rig, int frames, const std::f
   odometry.enableDepth(depth);
   if (set_rig) odometry.setRig(rig);
   if (imu) odometry.setImu(imu->calibration);
-  double imu_s = -0.01;
+  if (wheels) odometry.useWheels();
+  double imu_s = -0.01, wheels_s = -0.01;
   // A point that comes back into view, or back after the wall, is a new track.
   std::vector<std::vector<int64_t>> track(rig.cameras.size(), std::vector<int64_t>(points.size(), -1));
   int64_t next_id = 0;
+  constexpr int64_t kStuckIds = 1'000'000;
   RigRun out;
   for (int i = 0; i < frames; ++i) {
     TrackedFrame f;
@@ -158,9 +164,22 @@ inline RigRun run(const RigGeometry& rig, bool set_rig, int frames, const std::f
         t.depth_m = static_cast<float>(X.z() + depth_noise(rng));
         f.features.push_back(t);
       }
+      for (int k = 0; k < stuck && blank(static_cast<int>(c), i); ++k) {
+        TrackedFeature t;
+        t.id = rigTrackId(static_cast<int>(c), kStuckIds + k);
+        t.normalized = {static_cast<float>(-0.5 + 0.13 * (k % 8) + noise(rng)), static_cast<float>(-0.35 + 0.07 * (k / 8) + noise(rng))};
+        t.has_normalized = true;
+        t.depth_m = 2.0f;
+        f.features.push_back(t);
+      }
     }
     for (; imu && imu_s < i / 30.0 + 0.02; imu_s += 0.005) odometry.addImu(imu->at(imu_s, rng));
+    for (; wheels && wheels_s < i / 30.0 + 0.01 - (late ? late(i) : 0.0); wheels_s += 0.02) {
+      const StampedPose p = wheels(wheels_s);
+      odometry.addWheels(p.timestamp_ns, camFromWorld(p));
+    }
     const OdometryResult r = odometry.process(f);
+    out.wheels += r.wheels_only ? 1 : 0;
     out.inertial += r.inertial_only ? 1 : 0;
     if (r.event == OdometryEvent::TrackingLost) ++out.lost;
     out.last_segment = r.segment;

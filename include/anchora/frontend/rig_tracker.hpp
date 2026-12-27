@@ -25,6 +25,8 @@ struct RigCameraSetup {
 std::vector<RigCameraSetup> resolveRig(const Rig& rig, const std::vector<std::string>& names,
                                        const ResolveOptions& options);
 RigGeometry rigGeometry(const std::vector<RigCameraSetup>& cameras);
+// How each camera sees, for MonocularOdometry::setRig.
+std::vector<RigImaging> rigImaging(const std::vector<RigCameraSetup>& cameras);
 
 class RigTracker {
  public:
@@ -35,6 +37,7 @@ class RigTracker {
   TrackedFrame track(const std::vector<ImageFrame>& images);
   void reset();
   void setMotionPrior(const MotionPrior& prior);  // in the reference camera
+  void setBlindCheck(bool on);  // default: on with several cameras (CpuKltTracker::setBlindCheck)
 
  private:
   struct Camera {

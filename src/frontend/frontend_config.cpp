@@ -38,6 +38,7 @@ FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig&
       {"klt_iterations", [&](const YAML::Node& n) { c.klt_iterations = n.as<int>(); }},
       {"klt_epsilon", [&](const YAML::Node& n) { c.klt_epsilon = n.as<double>(); }},
       {"fb_threshold_px", [&](const YAML::Node& n) { c.fb_threshold_px = n.as<double>(); }},
+      {"min_track_correlation", [&](const YAML::Node& n) { c.min_track_correlation = n.as<double>(); }},
       {"ransac_threshold_px", [&](const YAML::Node& n) { c.ransac_threshold_px = n.as<double>(); }},
       {"ransac_confidence", [&](const YAML::Node& n) { c.ransac_confidence = n.as<double>(); }},
       {"min_flow_for_ransac_px", [&](const YAML::Node& n) { c.min_flow_for_ransac_px = n.as<double>(); }},
@@ -69,7 +70,7 @@ FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig&
 
   if (c.max_features < 1 || c.grid_cols < 1 || c.grid_rows < 1 || c.klt_window < 5 || c.klt_levels < 0 ||
       c.klt_refine_window > c.klt_window || c.klt_refine_window < 0 || (c.klt_refine_window > 0 && c.klt_refine_window < 5) ||
-      c.fb_threshold_px <= 0 || c.ransac_threshold_px <= 0 ||
+      c.fb_threshold_px <= 0 || c.min_track_correlation < 0 || c.min_track_correlation >= 1 || c.ransac_threshold_px <= 0 ||
       (c.ransac_method != "ransac" && c.ransac_method != "usac")) {
     throw std::runtime_error(path + ": frontend parameter out of range");
   }

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(anchora_sim NONE)
+find_package(ament_cmake REQUIRED)
+install(DIRECTORY urdf launch routes DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS scripts/make_worlds.py scripts/record.py scripts/check.py scripts/evaluate.py DESTINATION lib/${PROJECT_NAME})
+ament_package()

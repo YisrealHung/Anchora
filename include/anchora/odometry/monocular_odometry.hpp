@@ -14,6 +14,7 @@
 #include "anchora/initialization/monocular_initializer.hpp"
 #include "anchora/odometry/map.hpp"
 #include "anchora/odometry/place_loop.hpp"
+#include "anchora/odometry/wheel_odometry.hpp"
 #include "anchora/optimization/global_ba.hpp"
 #include "anchora/optimization/pose_graph.hpp"
 #include "anchora/optimization/window_optimizer.hpp"
@@ -166,6 +167,9 @@ struct OdometryConfig {
   int align_min_matches = 20;
   int align_min_inliers = 20;
   int align_max_hamming = 60;
+  // RGB-D: maps are joined at the place that explains the most old landmarks in the last keyframes, if that is more
+  // than this many times what any other place explains; else a later keyframe has to tell (0: no check).
+  double align_min_support_ratio = 1.1;
   double align_pnp_threshold_px = 3.0;
   // Two localized keyframes must be this far apart (new units), relative to the typical landmark distance.
   double align_min_baseline_ratio = 0.03;
@@ -203,17 +207,29 @@ struct OdometryConfig {
   // keyframes confirm one common correction (odometry/place_loop.hpp). False: only the landmarks within
   // 6 m, and two detections have to agree within 10 cm.
   bool loop_by_place = true;
+  // Several cameras: all of them make and find landmarks, look for loops and relocalize (not just the first).
+  bool rig_landmarks = true;
   int loop_place_keyframes = 10;  // a place: landmarks created up to this many keyframes before or after
   // With loop_by_place: error of the position a loop measures, per meter of distance to the landmarks. It
   // sets the weight of the loop in the pose graph and the smallest correction. On the TUM hall the median
   // error is 0.2 m from about 5 m away. 0: every loop counts as exact to 5 mm.
   double loop_noise_ratio = 0.04;
+  // A loop has to explain more than this many times the old landmarks that the poses explain as they are:
+  // repeated patterns fit in several places (0: no check).
+  double loop_min_support_ratio = 1.0;
   // With an IMU (docs/design/18_rgbd_imu.md): the front end expects the rotation the gyroscope measured, not
   // the last one again.
   bool imu_predict = true;
   // RGB-D: when the images give no pose, go on with the IMU's for up to this long (s); the map goes on where
-  // enough features have depth again. 0: the track is lost at once.
-  double imu_bridge_s = 3.0;
+  // enough features have depth again. Counted from the last pose that agreed with the IMU, so the images may be
+  // gone for a little less. 0: the track is lost at once.
+  double imu_bridge_s = 3.5;
+  // With wheel odometry (docs/design/20_wheel_odometry.md): the front end expects the turn that the wheels
+  // measured, unless a gyroscope measured it.
+  bool wheel_predict = true;
+  // RGB-D: when the images give no pose, go on with the motion of the wheels for up to this many meters, if the
+  // wheels agreed with the images before. With an IMU the turn is the IMU's, and this comes before imu_bridge_s. 0: off.
+  double wheel_bridge_m = 15.0;
   // RGB-D: finishOptimization() runs one bundle adjustment over every keyframe of the current map.
   // It changes the refined trajectory only. The observations of all keyframes are kept for it.
   bool global_ba = true;
@@ -275,6 +291,13 @@ struct OdometryResult {
   OdometryEvent event = OdometryEvent::None;
   bool has_pose = false;
   Pose cam_from_world;
+  // The same camera without the corrections of the map (loops, global optimization, joined maps, the way back
+  // from a stretch on the IMU): only the motion from image to image, for a controller. It never jumps but
+  // drifts without bound. Where the motion is unknown, in a new segment after a loss, it goes on from the
+  // last pose and `continuous` is false.
+  Pose cam_from_odom;
+  bool continuous = false;
+  int64_t map = 0;  // the first keyframe of the map that cam_from_world is in: another map, another origin
   int segment = 0;  // increments after every reset; poses of different segments are unrelated
   int pnp_correspondences = 0;
   int pnp_inliers = 0;
@@ -292,6 +315,7 @@ struct OdometryResult {
   // The pose comes from the rotation alone (position held at the last mapped pose); no map
   // behind it. pnp_inliers / pnp_correspondences are the rotation fit's.
   bool rotation_only = false;
+  bool wheels_only = false;  // the same with the motion of the wheels (wheel_bridge_m)
   // The pose comes from the IMU: the images gave none (imu_bridge_s).
   bool inertial_only = false;
   // The new segment was moved onto the previous map this frame (segment alignment).
@@ -356,7 +380,8 @@ class MonocularOdometry {
   // Several synchronized RGB-D cameras (docs/design/17_multi_rgbd.md). Camera 0 is the one all poses, the ORB
   // landmarks, loops and relocalization belong to; features carry their camera in the track id (rigTrackId).
   // Call after enableDepth and before the first frame.
-  void setRig(const RigGeometry& rig);
+  // `imaging` (one per camera): lets the others make and find landmarks too, in TrackedFrame::other_cameras.
+  void setRig(const RigGeometry& rig, const std::vector<RigImaging>& imaging = {});
   bool rgbd() const { return rgbd_; }
   // The camera of the tracked images: map reuse turns keyframe ORB keypoints into normalized
   // coordinates with it.
@@ -372,6 +397,11 @@ class MonocularOdometry {
   void setImu(const ImuCalibration& imu);
   // The samples up to just after the next frame, before it is processed.
   void addImu(const ImuSample& sample);
+  // Uses the odometry of the wheels; call before the first frame. Poses of camera 0 in its frame, up to the next image.
+  void useWheels() { wheels_.emplace(); }
+  void addWheels(int64_t timestamp_ns, const Pose& cam_from_odom) {
+    if (wheels_) wheels_->add(timestamp_ns, cam_from_odom);
+  }
   const InertialState* inertialState() const { return inertial_ ? &*inertial_ : nullptr; }
   const std::unordered_map<int64_t, MapPoint>& map() const { return map_; }
   const std::deque<Keyframe>& keyframes() const { return keyframes_; }
@@ -436,9 +466,10 @@ class MonocularOdometry {
   // A landmark matched to an image point (normalized coordinates).
   using LandmarkMatch = std::pair<Eigen::Vector2d, Eigen::Vector3d>;
   // The camera among the landmarks (after a loss); false when it cannot be found reliably.
-  // `found` (optional) receives the PnP inliers.
+  // `found` (optional) receives the PnP inliers. `expected`: from the wheels or the IMU, weighs in.
   bool relocalize(const TrackedFrame& frame, Pose* cam_from_world, int* inliers, int* matches,
-                  OdometryResult* result, std::vector<LandmarkMatch>* found = nullptr);
+                  OdometryResult* result, std::vector<LandmarkMatch>* found = nullptr,
+                  const ExpectedPose* expected = nullptr);
   // Replaces the window and map with one keyframe at `pose` whose points come from the
   // frame's depths; tracks in `exclude` are left out of both.
   void seedFromDepth(const TrackedFrame& frame, const Pose& pose, const std::unordered_set<int64_t>& exclude = {});
@@ -506,11 +537,31 @@ class MonocularOdometry {
     std::vector<Eigen::Vector2d> normalized;
     std::vector<bool> valid;     // the camera model could unproject it
     std::vector<double> depth;   // m, 0 = none
+    std::vector<uint8_t> camera;  // of the rig
+    void append(const KeyframeOrb& other);
   };
-  KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m) const;
+  KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m, int camera = 0) const;
+  bool othersMakeLandmarks() const {
+    return config_.rig_landmarks && !rig_.single() && rig_imaging_.size() == rig_.cameras.size();
+  }
+  // Standard deviation of a depth z of that camera (m).
+  double depthSigma(double z, int camera) const {
+    const bool own = camera != 0;
+    const double a = own ? rig_.cameras[static_cast<size_t>(camera)].depth_noise_a : config_.ba.depth_noise_a;
+    const double b = own ? rig_.cameras[static_cast<size_t>(camera)].depth_noise_b : config_.ba.depth_noise_b;
+    return a + b * z * z;
+  }
+  double focalOf(int camera) const {
+    return camera == 0 ? focal_px_ : rig_.cameras[static_cast<size_t>(camera)].focal_px;
+  }
+  // Pose of the reference camera from landmarks matched to image points (normalized) of the rig's cameras.
+  bool poseAmongLandmarks(const std::vector<cv::Point3d>& object, const std::vector<cv::Point2d>& image,
+                          const std::vector<int>& cameras, double threshold_px, bool refine, size_t min_inliers,
+                          Pose* cam_from_world, std::vector<int>* inliers) const;
   // What a landmark update needs from a keyframe; it runs on a worker thread.
   struct LandmarkJob {
     int epoch = 0;
+    int camera = 0;
     cv::Mat gray, depth_m;
     Pose cam_from_world;
     int64_t keyframe = 0;
@@ -520,6 +571,7 @@ class MonocularOdometry {
     // which give new landmarks their depth.
     std::vector<std::pair<Eigen::Vector2d, double>> tracked;
     bool look_for_place = false;  // collect what a loop search by place needs
+    std::vector<LandmarkJob> others;  // the same keyframe in other cameras of the rig
   };
   // A landmark from outside the window found in a keyframe (anchor mode).
   struct FoundLandmark {
@@ -528,6 +580,7 @@ class MonocularOdometry {
     LandmarkAnchor anchor;
     Eigen::Vector2d observed;
     double depth = 0.0;  // 0 = none
+    int camera = 0;
   };
   // The new segment's frame in the previous map's: X_old = scale * R * X_new + t.
   struct Alignment {
@@ -579,8 +632,10 @@ class MonocularOdometry {
   // At a keyframe: start the landmark update (synchronously with synchronous_ba) and add
   // the control correspondences to `result`.
   void updateLandmarks(const TrackedFrame& frame, const Keyframe& kf, OdometryResult* result);
-  // Search the landmarks among the keyframe's ORB keypoints, add landmarks for the keypoints
-  // that matched none, cull the landmarks that are rarely found.
+  // In the image of one camera (job.camera): search the landmarks among its ORB keypoints and add
+  // landmarks for the keypoints that matched none. Returns the keypoints.
+  KeyframeOrb updateLandmarksOf(const LandmarkJob& job, LandmarkResult* out);
+  // That for the keyframe's cameras, then cull the landmarks that are rarely found and look for old places.
   LandmarkResult runLandmarkJob(const LandmarkJob& job);
   // Monocular: new landmarks from the keypoints matched (descriptor, epipolar line) to the
   // previous keyframe's free keypoints and triangulated with enough parallax.
@@ -655,8 +710,9 @@ class MonocularOdometry {
   // Collects a finished search. The map only moves while no landmark update runs; with `wait`, waits
   // for the search (the caller has collected the update).
   void pollPlaceSearch(OdometryResult* result, bool wait);
-  static LoopView loopView(const LandmarkJob& job, const KeyframeOrb& orb);
+  static LoopView loopView(int64_t keyframe, const Pose& cam_from_world, const KeyframeOrb& orb);
   // The keyframe is one of those that can confirm the next loop.
+  PlaceLoopConfig placeConfig() const;
   void rememberLoopView(const LandmarkJob& job, const KeyframeOrb& orb);
   // The poses of all keyframes of the current map, merged maps included.
   std::map<int64_t, Pose> mapPoses() const;
@@ -743,6 +799,9 @@ class MonocularOdometry {
   OdometryConfig config_;
   double focal_px_;
   RigGeometry rig_;
+  std::vector<RigImaging> rig_imaging_;
+  std::vector<std::unique_ptr<DepthSampler>> rig_samplers_;
+  int64_t landmark_turn_ = 0;  // which of the other cameras is next
   MonocularInitializer initializer_;
   OdometryState state_ = OdometryState::Initializing;
   std::unordered_map<int64_t, MapPoint> map_;
@@ -759,6 +818,15 @@ class MonocularOdometry {
   // Monocular: this frame was kept on few points; its keyframe gives every track a point.
   bool rescue_keyframe_ = false;
   WindowOptimizer optimizer_;  // owned by the BA job while one is running
+  // The last pose relative to its keyframe, which moves with the map, and the continuous one (cam_from_odom).
+  struct LastPose {
+    bool valid = false;
+    int segment = 0;
+    int64_t reference_keyframe = -1;
+    Pose cam_from_reference, cam_from_odom;
+  };
+  LastPose last_pose_;
+  std::optional<Pose> uncorrected_;  // this frame's pose before it was set to another one
   std::unordered_set<int64_t> fixed_keyframes_;  // the two initialization keyframes
   std::future<BaJobResult> ba_job_;
   int64_t last_optimized_keyframe_ = -1;
@@ -777,15 +845,29 @@ class MonocularOdometry {
   };
   // Remembers a posed frame, and now and then fits velocity, gravity and biases to the last ones.
   void noteInertial(const OdometryResult& result);
+  void noteWheels(const OdometryResult& result);
+  bool carryByWheels(int64_t timestamp_ns, Pose* cam_from_world);
+  // The pose from which the wheels would go on; false if there is none that is recent.
+  bool wheelStart(int64_t timestamp_ns, RecentPose* start) const;
+  bool wheelsContradict(int64_t timestamp_ns, const Pose& cam_from_world) const;
+  void continuePose(OdometryResult* result);
   bool fitInertial(int64_t reference_keyframe);
   // The images gave no pose: takes the IMU's, and starts the map again if this frame has the depths for it.
-  bool bridge(const TrackedFrame& frame, OdometryResult* result);
+  // `contradicted`: the frame's points of the map say otherwise, which does not make them a new map.
+  bool bridge(const TrackedFrame& frame, bool contradicted, OdometryResult* result);
   std::optional<InertialState> inertial_;
   std::deque<RecentPose> recent_poses_;  // some of the last seconds
   RecentPose latest_pose_;               // the last of all
   bool bridging_ = false;
   RecentPose inertial_pose_;             // the last one that agreed with the IMU
   RecentPose bridge_from_;
+  // The wheels: the last images' poses, the last one that agreed with them, and the pose that they are carrying on.
+  std::optional<WheelOdometry> wheels_;
+  std::deque<RecentPose> wheel_checks_;
+  RecentPose wheel_pose_, carried_;
+  Pose carried_wheels_;  // what the wheels were taken to have measured at carried_
+  bool on_wheels_ = false, turn_by_imu_ = false;
+  double carried_m_ = 0.0, wheels_missing_s_ = 0.0;
   int64_t last_frame_ns_ = 0;
   // Constant angular velocity model.
   void updateMotion(const OdometryResult& result);

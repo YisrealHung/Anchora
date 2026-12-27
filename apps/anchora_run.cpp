@@ -2,6 +2,7 @@
 // anchora_run: monocular visual odometry on a webcam or a recorded sequence. Writes the
 // camera trajectory in TUM format; see docs/design/06_tracking_and_keyframes.md.
 #include "app_sources.hpp"
+#include "prefetch.hpp"
 
 #include "anchora/common/time.hpp"
 #include "anchora/depth/depth_image.hpp"
@@ -46,6 +47,9 @@ Mode:
                           rgbd_imu: with an IMU as well (docs/design/18_rgbd_imu.md)
   --imu FILE              its samples, "timestamp gx gy gz ax ay az" per line; default: imu.txt in the
                           directory of the sequence
+  --wheels [FILE]         rgbd and rgbd_imu: with the odometry of the wheels as well (docs/design/20_wheel_odometry.md):
+                          its poses of the reference camera, in TUM format; default: wheel_odometry.txt in
+                          the directory of the sequence
   --depth-check           mono mode: compare map depths with sensor depths at every keyframe
                           (checks the depth scale without a board; docs/design/10_rgbd.md)
 Parameters:
@@ -54,11 +58,14 @@ Output:
   --trajectory FILE       camera poses (TUM format; '# segment N' separates segments)
   --refined-trajectory FILE  the same poses after the fact: each recomposed from its reference
                           keyframe's final (most refined) pose, as offline systems report them
+  --continuous-trajectory FILE  the poses without the corrections of the map: they never jump but drift
+                          ('# segment N': the motion since the pose before is unknown)
   --csv FILE              per-frame statistics
   --reuse-log FILE        map reuse matches at keyframes (reuse_mode in odometry.yaml)
   --headless              no window; print a summary at the end
   --max-frames N          stop after N frames
-  --realtime              no faster than recorded: the background gets the time that it has with a camera
+  --realtime              as fast as recorded: the background gets the time that it has with a camera. The files
+                          are read ahead; the summary tells how far the tracking fell behind
 Keys: Q quit, SPACE pause, R reset.
 )";
 
@@ -183,9 +190,9 @@ int main(int argc, char** argv) {
       return args.has("help") ? 0 : 1;
     }
     args.allowOnly({"orbbec", "camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
-                    "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory",
+                    "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory", "continuous-trajectory",
                     "csv", "reuse-log", "headless", "max-frames", "realtime", "readout-s", "no-motion-prior", "mode",
-                    "depth-check", "rig-dir", "cameras", "imu", "help"});
+                    "depth-check", "rig-dir", "cameras", "imu", "wheels", "help"});
 
     // With an IMU the rest is as without.
     const Mode with_sensors = parseMode(args.get("mode", "rgbd"));
@@ -198,6 +205,19 @@ int main(int argc, char** argv) {
       if (!args.has("imu") && !args.has("tum") && !args.has("rig-dir")) throw std::runtime_error("no IMU data: --imu FILE");
       imu = loadImuFile(args.get("imu", args.get("rig-dir", args.get("tum", ""))  + (args.has("imu") ? "" : "/imu.txt")));
       std::cout << "IMU: " << imu.size() << " samples\n";
+    }
+    TrajectorySegment wheels;
+    size_t next_wheels = 0;
+    const bool use_wheels = args.has("wheels");
+    if (use_wheels) {
+      if (mode != Mode::Rgbd) throw std::runtime_error("--wheels needs --mode rgbd or rgbd_imu");
+      const bool given = args.get("wheels") != "true";
+      if (!given && !args.has("tum") && !args.has("rig-dir")) throw std::runtime_error("no wheel odometry: --wheels FILE");
+      for (const auto& s : readTumTrajectory(
+               given ? args.get("wheels") : args.get("rig-dir", args.get("tum", "")) + "/wheel_odometry.txt")) {
+        wheels.insert(wheels.end(), s.begin(), s.end());
+      }
+      std::cout << "wheels: " << wheels.size() << " poses\n";
     }
     const bool depth_check = args.has("depth-check");
     if (depth_check && mode != Mode::Mono) throw std::runtime_error("--depth-check is for --mode mono");
@@ -268,11 +288,23 @@ int main(int argc, char** argv) {
                                     : odometry_defaults,
         args.has("init-config") ? loadInitializerConfig(args.get("init-config")) : InitializerConfig{}, camera->fx());
     if (mode == Mode::Rgbd) odometry.enableDepth(*calibration.depth);
-    if (rig_cameras.size() > 1) odometry.setRig(rigGeometry(rig_cameras));
-    if (use_imu) odometry.setImu(*calibration.imu);
+    if (rig_cameras.size() > 1) odometry.setRig(rigGeometry(rig_cameras), rigImaging(rig_cameras));
+    if (use_wheels) odometry.useWheels();
+    if (use_imu) {
+      odometry.setImu(*calibration.imu);
+      tracker.setBlindCheck(true);
+      if (rig_tracker) rig_tracker->setBlindCheck(true);
+    }
     odometry.setCamera(camera);
 
-    std::ofstream trajectory, csv, reuse_log;
+    std::ofstream trajectory, continuous, csv, reuse_log;
+    int continuous_segment = 0;
+    if (args.has("continuous-trajectory")) {
+      continuous.open(args.get("continuous-trajectory"), std::ios::binary);
+      if (!continuous) throw std::runtime_error("cannot write " + args.get("continuous-trajectory"));
+      continuous << "# Anchora " << toString(mode)
+                 << " continuous trajectory: timestamp tx ty tz qx qy qz qw (odom_from_cam)\n";
+    }
     // Frame poses relative to their reference keyframes, written as a refined trajectory at the end.
     struct RelativePose {
       int64_t timestamp_ns;
@@ -312,6 +344,7 @@ int main(int argc, char** argv) {
     int provisional = 0, upgraded = 0;
     int rotation_posed = 0;  // frames whose pose is from the rotation alone
     int inertial_posed = 0;  // ... and from the IMU alone
+    int wheels_posed = 0;    // ... and from the wheels
     int aligned = 0;         // new segments moved onto the previous map
     int global_ba_applied = 0;  // in the background, while the map was in use
     int loops_closed = 0;    // SE(3) loop closures (RGB-D)
@@ -326,9 +359,21 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point first_at;
     int64_t first_ns = -1;
 
+    std::vector<double> ms_behind;  // the camera, at the start of every frame
+
+    const auto read = [&](std::vector<ImageFrame>* images) {
+      if (rig_source) return rig_source->next(images);
+      images->assign(1, ImageFrame{});
+      return source->next(&images->front());
+    };
+    // After what `read` uses: its thread ends first.
+    std::unique_ptr<app::Prefetch<std::vector<ImageFrame>>> ahead;
+    if (realtime && !args.has("camera") && !args.has("orbbec")) {
+      ahead = std::make_unique<app::Prefetch<std::vector<ImageFrame>>>(read);
+      ahead->fill();
+    }
     const auto next = [&]() {
-      if (!rig_source) return source->next(&frame);
-      if (!rig_source->next(&rig_images)) return false;
+      if (!(ahead ? ahead->next(&rig_images) : read(&rig_images))) return false;
       frame = rig_images[0];
       return true;
     };
@@ -338,11 +383,19 @@ int main(int argc, char** argv) {
           first_ns = frame.timestamp_ns;
           first_at = std::chrono::steady_clock::now();
         }
-        if (realtime) std::this_thread::sleep_until(first_at + std::chrono::nanoseconds(frame.timestamp_ns - first_ns));
+        if (realtime) {
+          const auto due = first_at + std::chrono::nanoseconds(frame.timestamp_ns - first_ns);
+          std::this_thread::sleep_until(due);
+          ms_behind.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - due).count());
+        }
         // The sample after the frame as well: the motion ends between two of them.
         const int64_t imu_until =
             frame.timestamp_ns + (use_imu ? std::llround((calibration.imu->time_offset_s + 0.02) * 1e9) : 0);
         for (; next_imu < imu.size() && imu[next_imu].timestamp_ns <= imu_until; ++next_imu) odometry.addImu(imu[next_imu]);
+        for (; next_wheels < wheels.size() && wheels[next_wheels].timestamp_ns <= frame.timestamp_ns + 20'000'000; ++next_wheels) {
+          const StampedPose& w = wheels[next_wheels];
+          odometry.addWheels(w.timestamp_ns, {w.R.transpose(), -(w.R.transpose() * w.p)});
+        }
         if (rig_tracker) {
           if (use_motion_prior) rig_tracker->setMotionPrior(odometry.motionPrior(frame.timestamp_ns));
           const auto rig_start = std::chrono::steady_clock::now();
@@ -407,6 +460,7 @@ int main(int argc, char** argv) {
         upgraded += result.upgraded_points;
         if (result.rotation_only) ++rotation_posed;
         if (result.inertial_only) ++inertial_posed;
+        if (result.wheels_only) ++wheels_posed;
         if (result.global_ba_applied) {
           ++global_ba_applied;
           std::cout << "[vo] frame " << frames - 1 << ": global BA taken into the map (moved by " << std::fixed
@@ -445,6 +499,10 @@ int main(int argc, char** argv) {
         }
         if (result.has_pose) {
           ++posed;
+          if (continuous) {
+            if (!result.continuous) continuous << "# segment " << continuous_segment++ << "\n";
+            writeTumPose(continuous, worldFromCam(result.timestamp_ns, result.cam_from_odom));
+          }
           if (trajectory) {
             if (written_segment != result.segment) {
               trajectory << "# segment " << result.segment << "\n";
@@ -529,12 +587,19 @@ int main(int argc, char** argv) {
               << ", tracking lost " << lost << ", re-anchored " << reanchored << ", relocalized " << relocalized << ")\n"
               << "  of which rotation only " << rotation_posed << "\n"
               << (use_imu ? "  of which IMU only      " + std::to_string(inertial_posed) + "\n" : "")
+              << (use_wheels ? "  of which wheels only   " + std::to_string(wheels_posed) + "\n" : "")
               << "segments aligned       " << aligned << "\n"
               << "global BA in the map   " << global_ba_applied << "\n"
               << "loops closed           " << loops_closed << "\n"
               << "keyframes inserted     " << keyframes << "\n"
               << "provisional points     " << provisional << " (upgraded later " << upgraded << ")\n"
               << "time per frame mean / p95  " << mean << " / " << p95 << " ms\n";
+    if (!ms_behind.empty()) {
+      std::sort(ms_behind.begin(), ms_behind.end());
+      const auto late = ms_behind.end() - std::upper_bound(ms_behind.begin(), ms_behind.end(), 33.3);
+      std::cout << "behind the camera p95 / max  " << ms_behind[ms_behind.size() * 95 / 100] << " / " << ms_behind.back()
+                << " ms, " << late << " frames by more than 33 ms\n";
+    }
     if (reuse_keyframes > 0) {
       std::sort(ms_reuse.begin(), ms_reuse.end());
       const double k = reuse_keyframes;

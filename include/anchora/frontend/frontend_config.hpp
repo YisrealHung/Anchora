@@ -28,6 +28,10 @@ struct FrontendConfig {
   int klt_iterations = 30;
   double klt_epsilon = 0.01;
   double fb_threshold_px = 1.0;
+  // Median correlation of the tracked windows between two frames below which the image is blind (the lights
+  // are off): just above what optical flow reaches in pure noise with klt_window 21. No features then, until
+  // tracks agree again. Used only with an IMU or several cameras, which can go on without them. 0: no check.
+  double min_track_correlation = 0.17;
 
   // Outlier rejection
   double ransac_threshold_px = 1.0;

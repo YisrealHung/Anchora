@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace anchora {
 
@@ -48,6 +49,26 @@ void refineTracks(const std::vector<cv::Mat>& previous_pyramid, const std::vecto
   }
 }
 
+// How alike the windows around the tracked features are in the two images: median of the normalized
+// correlation, of at most 100 features. In pure noise optical flow still finds a spot that fits a little, and
+// the forward-backward check agrees with it; only the correlation tells, 0.11 to 0.14. A wall with three
+// times more noise than texture has 0.21 to 0.25, and all its tracks together still give the motion.
+double medianCorrelation(const cv::Mat& previous, const cv::Mat& current, const std::vector<cv::Point2f>& before,
+                         const std::vector<cv::Point2f>& after, int window) {
+  const size_t step = before.size() / 100 + 1;
+  std::vector<double> correlation;
+  cv::Mat a, b;
+  for (size_t i = 0; i < before.size(); i += step) {
+    cv::getRectSubPix(previous, cv::Size(window, window), before[i], a, CV_32F);
+    cv::getRectSubPix(current, cv::Size(window, window), after[i], b, CV_32F);
+    a -= cv::mean(a);
+    b -= cv::mean(b);
+    const double scale = std::sqrt(a.dot(a) * b.dot(b));
+    correlation.push_back(scale > 0.0 ? a.dot(b) / scale : 0.0);
+  }
+  return median(std::move(correlation));
+}
+
 }  // namespace
 
 CpuKltTracker::CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera)
@@ -59,6 +80,8 @@ void CpuKltTracker::reset() {
   previous_pyramid_.clear();
   previous_features_.clear();
   frames_since_detection_ = 0;
+  blind_ = false;
+  previous_contrast_ = 0.0;
   detector_state_ = GridDetectorState{};
 }
 
@@ -183,6 +206,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
 
     const float border = static_cast<float>(config_.border_px);
     std::vector<double> flow;
+    std::vector<cv::Point2f> kept_from, kept_to;
     for (size_t i = 0; i < previous_features_.size(); ++i) {
       const cv::Point2f& p = current_points[i];
       if (!status[i]) {
@@ -205,7 +229,26 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       }
       ++f.age;
       flow.push_back(cv::norm(p - previous_points[i]));
+      kept_from.push_back(previous_points[i]);
+      kept_to.push_back(p);
       kept.push_back(f);
+    }
+    if (blind_check_ && config_.min_track_correlation > 0.0) {
+      // Fewer tracks than this say nothing about the image. If they all end at once, it was a fast motion,
+      // unless the contrast went with them.
+      constexpr size_t kMinToJudge = 20;
+      constexpr double kLightsOut = 0.25;
+      cv::Scalar mean, contrast;
+      cv::meanStdDev(original, mean, contrast);
+      if (kept.size() >= kMinToJudge) {
+        stats.median_correlation =
+            medianCorrelation(previous_pyramid_[0], pyramid[0], kept_from, kept_to, config_.klt_window);
+        blind_ = stats.median_correlation < config_.min_track_correlation;
+      } else if (previous_features_.size() >= kMinToJudge && contrast[0] < kLightsOut * previous_contrast_) {
+        blind_ = true;
+      }
+      previous_contrast_ = contrast[0];
+      if (blind_) kept.clear();
     }
     stats.median_flow_px = median(flow);
     stats.ms_track = millisecondsSince(track_start);
@@ -281,8 +324,12 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   }
   stats.ms_detect = millisecondsSince(detect_start);
 
-  out.features = kept;
-  out.gray = original;
+  // New features of a blind image wait inside until the next one confirms them: they may be noise as well.
+  stats.blind = blind_;
+  if (!blind_) {
+    out.features = kept;
+    out.gray = original;
+  }
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);
   previous_timestamp_ns_ = frame.timestamp_ns;

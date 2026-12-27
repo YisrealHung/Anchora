@@ -174,6 +174,17 @@ TEST(ImuOdometry, CarriesTheTrackingThroughTheDark) {
   }
 }
 
+TEST(ImuOdometry, ThreeSecondsOfDarknessAreNotTooLong) {
+  // The time runs from the last pose that agreed with the IMU to the first image after the dark whose
+  // features the front end has confirmed: longer than the darkness itself.
+  const SyntheticImu imu(walkAt);
+  const RigRun r = run(firstOf(fourCameras(), 1), true, 270,
+                       [](int, int frame) { return frame >= 130 && frame < 130 + 91; }, &imu);
+  EXPECT_EQ(r.lost, 0);
+  EXPECT_EQ(r.last_segment, 0);
+  EXPECT_LT(rigidAte(r), 0.15);
+}
+
 TEST(ImuOdometry, GivesUpAfterTheConfiguredTime) {
   const SyntheticImu imu(walkAt);
   OdometryConfig config;
@@ -185,6 +196,158 @@ TEST(ImuOdometry, GivesUpAfterTheConfiguredTime) {
   const RigRun off = run(firstOf(fourCameras(), 1), true, 270, kDark, &imu, config);
   EXPECT_EQ(off.inertial, 0);
   EXPECT_EQ(off.lost, 1);
+}
+
+// Wheels that measure 1 % too much, in a frame of their own.
+StampedPose wheelsAt(double s) {
+  StampedPose p = walkAt(s);
+  const Eigen::Matrix3d R = Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  p.p = R * (1.01 * p.p) + Eigen::Vector3d(3.0, 0.0, -2.0);
+  p.R = R * p.R;
+  return p;
+}
+
+// 5 s: too long for the IMU alone.
+const auto kLongDark = [](int, int frame) { return frame >= 100 && frame < 250; };
+
+TEST(WheelOdometry, InterpolatesAndRefusesWhatItDoesNotKnow) {
+  WheelOdometry wheels;
+  Pose m;
+  EXPECT_FALSE(wheels.motion(0, 0, &m));
+  for (double s = 0.0; s < 2.0; s += 0.02) wheels.add(wheelsAt(s).timestamp_ns, camFromWorld(wheelsAt(s)));
+  const auto check = [&](double from, double to) {
+    const StampedPose a = walkAt(from), b = walkAt(to);
+    ASSERT_TRUE(wheels.motion(a.timestamp_ns, b.timestamp_ns, &m));
+    EXPECT_LT((m.centerInA() - 1.01 * (a.R.transpose() * (b.p - a.p))).norm(), 1e-3);
+    EXPECT_LT(rotationAngleDeg(m.R, b.R.transpose() * a.R), 0.02);
+  };
+  check(0.511, 1.703);
+  check(1.0, 2.01);  // just after the last sample
+  EXPECT_FALSE(wheels.motion(walkAt(1.0).timestamp_ns, walkAt(2.3).timestamp_ns, &m));
+  EXPECT_FALSE(wheels.motion(walkAt(-0.1).timestamp_ns, walkAt(1.0).timestamp_ns, &m));
+  wheels.add(wheelsAt(3.0).timestamp_ns, camFromWorld(wheelsAt(3.0)));
+  wheels.add(wheelsAt(3.02).timestamp_ns, camFromWorld(wheelsAt(3.02)));
+  EXPECT_FALSE(wheels.motion(walkAt(1.0).timestamp_ns, walkAt(3.01).timestamp_ns, &m));  // a gap in between
+}
+
+TEST(WheelOdometry, CarriesTheTrackingThroughALongDark) {
+  const SyntheticImu imu(walkAt);
+  for (size_t cameras : {1u, 4u}) {
+    for (const bool with_imu : {false, true}) {
+      const RigGeometry rig = firstOf(fourCameras(), cameras);
+      const SyntheticImu* i = with_imu ? &imu : nullptr;
+      const RigRun without = run(rig, true, 300, kLongDark, i);
+      EXPECT_EQ(without.lost, 1);
+      const RigRun with = run(rig, true, 300, kLongDark, i, {}, wheelsAt);
+      std::printf("[wheels] %zu cameras%s, 5 s dark: lost %d (without wheels %d), %zu poses, %d from the wheels, ATE %.4f m\n",
+                  cameras, with_imu ? " and the IMU" : "", with.lost, without.lost, with.poses.size(), with.wheels, rigidAte(with));
+      EXPECT_EQ(with.lost, 0);
+      EXPECT_EQ(with.last_segment, 0);
+      EXPECT_EQ(with.poses.size(), 300u);
+      EXPECT_NEAR(with.wheels, 150, 2);
+      EXPECT_LT(rigidAte(with), 0.03);
+    }
+  }
+}
+
+TEST(WheelOdometry, PosesThatArriveLateDoNotEndTheCarrying) {
+  // As messages do: always 0.1 s late, or held up for a moment and then all at once.
+  const std::function<double(int)> always = [](int) { return 0.1; }, sometimes = [](int i) { return i % 20 < 5 ? 0.033 * (i % 20) : 0.0; };
+  const SyntheticImu imu(walkAt);
+  for (const auto& late : {always, sometimes}) {
+    for (const bool with_imu : {false, true}) {
+      const RigRun r = run(firstOf(fourCameras(), 1), true, 300, kLongDark, with_imu ? &imu : nullptr, {}, wheelsAt, 0, late);
+      std::printf("[wheels] late%s: lost %d, %zu poses, %d from the wheels, ATE %.4f m\n", with_imu ? ", with the IMU" : "", r.lost,
+                  r.poses.size(), r.wheels, rigidAte(r));
+      EXPECT_EQ(r.lost, 0);
+      EXPECT_EQ(r.poses.size(), 300u);
+      EXPECT_LT(rigidAte(r), 0.05);
+    }
+  }
+}
+
+TEST(WheelOdometry, TheImuGoesOnWhileTheirPosesAreHeldUp) {
+  // Nothing comes for 0.8 s in the dark, then all at once, as from a transport that is full.
+  const std::function<double(int)> held = [](int i) { return i >= 130 && i < 154 ? (i - 130) / 30.0 : 0.0; };
+  const SyntheticImu imu(walkAt);
+  const RigRun r = run(firstOf(fourCameras(), 1), true, 300, kLongDark, &imu, {}, wheelsAt, 0, held);
+  double step = 0.0;
+  for (size_t i = 1; i < r.estimate.size(); ++i) {
+    step = std::max(step, std::abs((r.estimate[i].p - r.estimate[i - 1].p).norm() - (r.truth[i].p - r.truth[i - 1].p).norm()));
+  }
+  std::printf("[wheels] held up for 0.8 s: lost %d, %zu poses, ATE %.4f m, steps off by %.4f m\n", r.lost, r.poses.size(), rigidAte(r), step);
+  EXPECT_EQ(r.lost, 0);
+  EXPECT_EQ(r.poses.size(), 300u);
+  EXPECT_LT(rigidAte(r), 0.05);
+  EXPECT_LT(step, 0.05);
+}
+
+TEST(WheelOdometry, AreBelievedMoreThanAFewPointsOfAWhiteWall) {
+  // The points stay where they are in the image, as if the camera had stopped.
+  const SyntheticImu imu(walkAt);
+  for (const bool with_imu : {false, true}) {
+    const RigRun r = run(firstOf(fourCameras(), 1), true, 300, kLongDark, with_imu ? &imu : nullptr, {}, wheelsAt, 48);
+    double step = 0.0;
+    for (size_t i = 1; i < r.estimate.size(); ++i) {
+      step = std::max(step, std::abs((r.estimate[i].p - r.estimate[i - 1].p).norm() - (r.truth[i].p - r.truth[i - 1].p).norm()));
+    }
+    std::printf("[wheels] 48 points of a white wall%s: lost %d, %zu poses, %d from the wheels, ATE %.4f m, steps off by %.4f m\n",
+                with_imu ? ", with the IMU" : "", r.lost, r.poses.size(), r.wheels, rigidAte(r), step);
+    EXPECT_EQ(r.lost, 0);
+    EXPECT_EQ(r.poses.size(), 300u);
+    EXPECT_LT(rigidAte(r), 0.05);
+    EXPECT_LT(step, 0.05);
+  }
+}
+
+TEST(WheelOdometry, GoodImagesAreBelievedMoreThanWheelsThatBeginToSlip) {
+  const auto slipping = [](double s) {
+    StampedPose p = walkAt(s);
+    if (s > 2.0) p.p += 2.0 * (walkAt(s).p - walkAt(2.0).p);
+    return p;
+  };
+  const RigRun with = run(firstOf(fourCameras(), 1), true, 120, kNoWall, nullptr, {}, slipping);
+  const RigRun without = run(firstOf(fourCameras(), 1), true, 120, kNoWall);
+  EXPECT_EQ(with.wheels, 0);
+  ASSERT_EQ(with.poses.size(), without.poses.size());
+  for (size_t i = 0; i < with.poses.size(); ++i) EXPECT_LT((with.poses[i].t - without.poses[i].t).norm(), 1e-9) << i;
+}
+
+TEST(WheelOdometry, SlippingWheelsAreNotTrusted) {
+  // They measured twice the way before the lights went out.
+  const auto slipping = [](double s) {
+    StampedPose p = walkAt(s);
+    p.p *= 2.0;
+    return p;
+  };
+  const RigRun r = run(firstOf(fourCameras(), 1), true, 300, kLongDark, nullptr, {}, slipping);
+  EXPECT_EQ(r.wheels, 0);
+  EXPECT_EQ(r.lost, 1);
+  // With an IMU the short dark is bridged as if there were no wheels.
+  const SyntheticImu imu(walkAt);
+  const RigRun fallback = run(firstOf(fourCameras(), 1), true, 270, kDark, &imu, {}, slipping);
+  EXPECT_EQ(fallback.wheels, 0);
+  EXPECT_NEAR(fallback.inertial, 75, 2);
+  EXPECT_EQ(fallback.lost, 0);
+}
+
+TEST(WheelOdometry, GivesUpAfterTheConfiguredWay) {
+  OdometryConfig config;
+  config.wheel_bridge_m = 0.5;
+  const RigRun r = run(firstOf(fourCameras(), 1), true, 300, kLongDark, nullptr, config, wheelsAt);
+  EXPECT_EQ(r.lost, 1);
+  EXPECT_GT(r.wheels, 10);
+  EXPECT_LT(r.wheels, 120);
+  config.wheel_bridge_m = 0.0;
+  EXPECT_EQ(run(firstOf(fourCameras(), 1), true, 300, kLongDark, nullptr, config, wheelsAt).wheels, 0);
+}
+
+TEST(WheelOdometry, ChangesNothingWhileTheImagesAreGood) {
+  const RigRun with = run(firstOf(fourCameras(), 2), true, 120, kNoWall, nullptr, {}, wheelsAt);
+  const RigRun without = run(firstOf(fourCameras(), 2), true, 120, kNoWall);
+  EXPECT_EQ(with.wheels, 0);
+  ASSERT_EQ(with.poses.size(), without.poses.size());
+  for (size_t i = 0; i < with.poses.size(); ++i) EXPECT_LT((with.poses[i].t - without.poses[i].t).norm(), 1e-9) << i;
 }
 
 TEST(ImuOdometry, ChangesNothingWhileTheImagesAreGood) {

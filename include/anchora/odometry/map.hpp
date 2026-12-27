@@ -51,6 +51,7 @@ struct Keyframe {
   // older map (docs/design/12_orb_keyframe_map.md §3.1 A).
   std::unordered_map<int64_t, Eigen::Vector2d> landmark_observations;  // landmark id -> normalized
   std::unordered_map<int64_t, double> landmark_depths;                 // landmark id -> sensor depth (m)
+  std::unordered_map<int64_t, int> landmark_cameras;                   // landmark id -> camera of the rig, if not 0
 };
 
 // An observation kept for the global bundle adjustment after its keyframe left the window. Only
