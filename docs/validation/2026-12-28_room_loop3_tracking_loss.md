@@ -100,4 +100,4 @@ ORB-SLAM3 只看執行結果與論文，沒有看原始碼（GPL）。
 
 ## 下一步
 
-已在 `fr1_desk`、`fr1_room` 過關，見 [A/B 紀錄](2026-12-28_more_features_fr1.md)。其餘三條 TUM 序列過關才改預設值。
+已在 `fr1_desk`、`fr1_room` 過關，見 [A/B 紀錄](2026-12-28_more_features_fr1.md)。後來[六條 TUM 都過關](2026-12-28_more_features_tum6.md)，預設值尚未改。
