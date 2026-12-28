@@ -10,6 +10,10 @@ namespace anchora {
 // differ for one RGB-D camera: see rgbdFrontendConfig().
 // See docs/design/04_frontend_tracking.md for what each one controls.
 struct FrontendConfig {
+  // How features are found again in the next frame: "klt" follows them with optical flow, "orb" matches ORB
+  // descriptors with those of the last frames (docs/design/21_orb_tracker.md).
+  std::string tracker = "klt";
+
   // Detection
   int max_features = 200;
   int grid_cols = 8;
@@ -52,8 +56,16 @@ struct FrontendConfig {
   double redetect_ratio = 0.85;
   int redetect_max_interval = 5;
 
-  // Preprocessing
+  // Preprocessing (klt)
   bool use_clahe = false;
+
+  // tracker "orb": of the parameters above it uses border_px and those of the outlier rejection.
+  int orb_features = 1000;     // per frame
+  int orb_memory_frames = 10;  // how long a track that is not found is searched for
+  int orb_max_hamming = 50;    // of 256 bits
+  double orb_max_ratio = 0.8;  // of the best distance to the second best
+  double orb_search_px = 40.0;  // around the place the rotation predicts
+  double orb_refine_px = 12.0;  // around the place corrected with the first matches
 };
 
 // The defaults for monocular odometry: a wider KLT window and a looser forward-backward check,

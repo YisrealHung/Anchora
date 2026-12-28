@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 
 namespace anchora {
@@ -16,11 +17,18 @@ namespace anchora {
 // again (docs/design/12_orb_keyframe_map.md).
 using Descriptor = std::array<uint8_t, 32>;
 inline int hammingDistance(const Descriptor& a, const Descriptor& b) {
-  int distance = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    for (unsigned x = static_cast<unsigned>(a[i] ^ b[i]); x != 0; x &= x - 1) ++distance;
+  uint64_t distance = 0;
+  for (size_t i = 0; i < a.size(); i += sizeof(uint64_t)) {
+    uint64_t x, y;
+    std::memcpy(&x, a.data() + i, sizeof(x));
+    std::memcpy(&y, b.data() + i, sizeof(y));
+    x ^= y;
+    // Counts the bits: in pairs, in fours, in bytes, then the sum of the bytes.
+    x -= (x >> 1) & 0x5555555555555555u;
+    x = (x & 0x3333333333333333u) + ((x >> 2) & 0x3333333333333333u);
+    distance += (((x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fu) * 0x0101010101010101u) >> 56;
   }
-  return distance;
+  return static_cast<int>(distance);
 }
 
 struct MapPoint {

@@ -34,6 +34,13 @@ FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig&
   FrontendConfig c = defaults;
   // Every accepted key and how to read it; anything else in the file is a typo.
   const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {
+      {"tracker", [&](const YAML::Node& n) { c.tracker = n.as<std::string>(); }},
+      {"orb_features", [&](const YAML::Node& n) { c.orb_features = n.as<int>(); }},
+      {"orb_memory_frames", [&](const YAML::Node& n) { c.orb_memory_frames = n.as<int>(); }},
+      {"orb_max_hamming", [&](const YAML::Node& n) { c.orb_max_hamming = n.as<int>(); }},
+      {"orb_max_ratio", [&](const YAML::Node& n) { c.orb_max_ratio = n.as<double>(); }},
+      {"orb_search_px", [&](const YAML::Node& n) { c.orb_search_px = n.as<double>(); }},
+      {"orb_refine_px", [&](const YAML::Node& n) { c.orb_refine_px = n.as<double>(); }},
       {"max_features", [&](const YAML::Node& n) { c.max_features = n.as<int>(); }},
       {"grid_cols", [&](const YAML::Node& n) { c.grid_cols = n.as<int>(); }},
       {"grid_rows", [&](const YAML::Node& n) { c.grid_rows = n.as<int>(); }},
@@ -81,7 +88,9 @@ FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig&
   if (c.max_features < 1 || c.grid_cols < 1 || c.grid_rows < 1 || c.klt_window < 5 || c.klt_levels < 0 ||
       c.klt_refine_window > c.klt_window || c.klt_refine_window < 0 || (c.klt_refine_window > 0 && c.klt_refine_window < 5) ||
       c.fb_threshold_px <= 0 || c.min_track_correlation < 0 || c.min_track_correlation >= 1 || c.ransac_threshold_px <= 0 ||
-      (c.ransac_method != "ransac" && c.ransac_method != "usac")) {
+      (c.ransac_method != "ransac" && c.ransac_method != "usac") || (c.tracker != "klt" && c.tracker != "orb") ||
+      c.orb_features < 1 || c.orb_memory_frames < 0 || c.orb_max_hamming < 0 || c.orb_max_hamming > 256 ||
+      c.orb_max_ratio <= 0 || c.orb_max_ratio > 1 || c.orb_search_px <= 0 || c.orb_refine_px <= 0) {
     throw std::runtime_error(path + ": frontend parameter out of range");
   }
   return c;

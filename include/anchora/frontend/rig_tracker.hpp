@@ -37,11 +37,11 @@ class RigTracker {
   TrackedFrame track(const std::vector<ImageFrame>& images);
   void reset();
   void setMotionPrior(const MotionPrior& prior);  // in the reference camera
-  void setBlindCheck(bool on);  // default: on with several cameras (CpuKltTracker::setBlindCheck)
+  void setBlindCheck(bool on);  // default: on with several cameras (IFeatureTracker::setBlindCheck)
 
  private:
   struct Camera {
-    std::unique_ptr<CpuKltTracker> tracker;
+    std::unique_ptr<IFeatureTracker> tracker;
     std::unique_ptr<DepthSampler> sampler;
     std::unique_ptr<DepthRegistration> registration;
     double depth_scale = 0.001;

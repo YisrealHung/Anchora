@@ -3,6 +3,7 @@
 
 #include "anchora/frontend/grid_detector.hpp"
 #include "anchora/geometry/rotation.hpp"
+#include "anchora/frontend/orb_tracker.hpp"
 #include "anchora/frontend/outlier_rejection.hpp"
 
 #include <opencv2/video/tracking.hpp>
@@ -71,8 +72,13 @@ double medianCorrelation(const cv::Mat& previous, const cv::Mat& current, const 
 
 }  // namespace
 
+std::unique_ptr<IFeatureTracker> makeFeatureTracker(const FrontendConfig& config, CameraModelPtr camera) {
+  if (config.tracker == "orb") return std::make_unique<OrbTracker>(config, std::move(camera));
+  return std::make_unique<CpuKltTracker>(config, std::move(camera));
+}
+
 CpuKltTracker::CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera)
-    : config_(config), camera_(std::move(camera)) {
+    : CameraTracker(std::move(camera)), config_(config) {
   if (config_.use_clahe) clahe_ = cv::createCLAHE(2.0, cv::Size(8, 8));
 }
 
@@ -85,7 +91,7 @@ void CpuKltTracker::reset() {
   detector_state_ = GridDetectorState{};
 }
 
-cv::Mat CpuKltTracker::toGray(const cv::Mat& image) const {
+cv::Mat CameraTracker::toGray(const cv::Mat& image) {
   cv::Mat gray;
   if (image.channels() == 3) {
     cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
@@ -103,7 +109,7 @@ cv::Mat CpuKltTracker::toGray(const cv::Mat& image) const {
   return gray;
 }
 
-bool CpuKltTracker::normalize(const cv::Point2f& pixel, int height, cv::Point2f* xy) const {
+bool CameraTracker::normalize(const cv::Point2f& pixel, int height, cv::Point2f* xy) const {
   Eigen::Vector3d bearing;
   if (!camera_ || !camera_->unproject(Eigen::Vector2d(pixel.x, pixel.y), &bearing)) return false;
   if (readout_s_ > 0.0 && prior_.valid) {
@@ -114,7 +120,7 @@ bool CpuKltTracker::normalize(const cv::Point2f& pixel, int height, cv::Point2f*
   return true;
 }
 
-bool CpuKltTracker::predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const {
+bool CameraTracker::predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const {
   Eigen::Vector3d bearing;
   if (!camera_ || !camera_->unproject(Eigen::Vector2d(pixel.x, pixel.y), &bearing)) return false;
   // The camera turns by exp(w dt), so a fixed direction appears rotated by exp(-w dt).

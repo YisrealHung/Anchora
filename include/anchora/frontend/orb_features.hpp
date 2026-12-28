@@ -30,4 +30,11 @@ struct OrbKeypoint {
 
 std::vector<OrbKeypoint> detectOrb(const cv::Mat& gray, const OrbConfig& config = OrbConfig{});
 
+// Moves keypoints of the finer levels from the pixel of their level onto the corner there.
+void refineOrb(const cv::Mat& gray, std::vector<OrbKeypoint>* keypoints);
+
+// The same kind of features for every frame, with the pyramid levels in parallel: about 60 % of the time.
+// Not the very same keypoints as detectOrb: in a blurred image it finds more, from weaker corners.
+std::vector<OrbKeypoint> detectOrbParallel(const cv::Mat& gray, const OrbConfig& config = OrbConfig{});
+
 }  // namespace anchora

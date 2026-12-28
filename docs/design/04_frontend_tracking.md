@@ -23,6 +23,9 @@ class IFeatureTracker {
 `TrackedFrame` 包含：時間戳、每個特徵的 `{id, 像素座標, 正規化座標, 年齡(已追蹤幀數)}`、
 以及統計數字（追蹤成功、前後向檢查剔除、RANSAC 剔除、新偵測、各階段耗時）。
 
+`CpuKltTracker`（光流，預設）由 `FrontendConfig::tracker` 選擇；另一個實作 `OrbTracker` 用 ORB 描述子比對，
+見 [設計說明 21](21_orb_tracker.md)。以下說明光流。
+
 `CpuKltTracker` 是第一個實作。之後 ARM（NEON）與 GPU（CUDA）版本實作同一介面，
 上層程式不需要改動（開發報告「運算層」）。
 

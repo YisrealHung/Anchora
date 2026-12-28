@@ -11,6 +11,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace anchora {
@@ -88,43 +89,57 @@ class IFeatureTracker {
   // Rotation expected until the next frame; used to predict feature positions and to
   // correct rolling shutter distortion. Cleared after each track() call.
   virtual void setMotionPrior(const MotionPrior& prior) = 0;
-};
-
-// Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.
-class CpuKltTracker : public IFeatureTracker {
- public:
-  // `camera` may be null: RANSAC then uses the fundamental matrix in pixels.
-  CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera);
-
-  TrackedFrame track(const ImageFrame& frame) override;
-  void reset() override;
-  void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
   // Rolling shutter readout of the camera (0 = global shutter, no correction).
-  void setRollingShutterReadout(double seconds) { readout_s_ = seconds; }
+  virtual void setRollingShutterReadout(double seconds) = 0;
   // Give no features while the image shows nothing but noise (FrontendConfig::min_track_correlation). Only
   // where something else can go on, an IMU or another camera: without that, the tracking would be lost.
-  void setBlindCheck(bool on) { blind_check_ = on; }
+  virtual void setBlindCheck(bool on) = 0;
+};
 
- private:
-  cv::Mat toGray(const cv::Mat& image) const;
+// The tracker that config.tracker names.
+std::unique_ptr<IFeatureTracker> makeFeatureTracker(const FrontendConfig& config, CameraModelPtr camera);
+
+// What the trackers share: the camera, its rotation and its rolling shutter.
+class CameraTracker : public IFeatureTracker {
+ public:
+  void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
+  void setRollingShutterReadout(double seconds) override { readout_s_ = seconds; }
+  void setBlindCheck(bool on) override { blind_check_ = on; }
+
+ protected:
+  explicit CameraTracker(CameraModelPtr camera) : camera_(std::move(camera)) {}
+  // An 8-bit image of its own: capture devices reuse theirs for the next frame.
+  static cv::Mat toGray(const cv::Mat& image);
   // Normalized coordinates of a pixel, corrected to the frame-center time when the
   // camera has a rolling shutter and the angular velocity is known.
   bool normalize(const cv::Point2f& pixel, int height, cv::Point2f* xy) const;
   // Where a feature at `pixel` should appear after rotating by the prior for dt seconds.
   bool predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const;
 
-  FrontendConfig config_;
   CameraModelPtr camera_;
+  MotionPrior prior_;
+  double readout_s_ = 0.0;
+  bool blind_check_ = false;
+};
+
+// Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.
+class CpuKltTracker : public CameraTracker {
+ public:
+  // `camera` may be null: RANSAC then uses the fundamental matrix in pixels.
+  CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera);
+
+  TrackedFrame track(const ImageFrame& frame) override;
+  void reset() override;
+
+ private:
+  FrontendConfig config_;
   cv::Ptr<cv::CLAHE> clahe_;
   std::vector<cv::Mat> previous_pyramid_;
   std::vector<TrackedFeature> previous_features_;
   GridDetectorState detector_state_;
   int64_t next_id_ = 0;
-  MotionPrior prior_;
-  double readout_s_ = 0.0;
   int64_t previous_timestamp_ns_ = 0;
   int frames_since_detection_ = 0;
-  bool blind_check_ = false;
   bool blind_ = false;  // see TrackerStats::blind
   double previous_contrast_ = 0.0;  // standard deviation of the image before; 0 = not known
 };

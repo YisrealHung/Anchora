@@ -94,7 +94,7 @@ RigTracker::RigTracker(const FrontendConfig& config, const std::vector<RigCamera
   for (const RigCameraSetup& c : cameras) {
     if (!c.calibration.depth) throw std::invalid_argument("camera " + c.name + " has no depth");
     Camera camera;
-    camera.tracker = std::make_unique<CpuKltTracker>(config, c.calibration.camera);
+    camera.tracker = makeFeatureTracker(config, c.calibration.camera);
     camera.tracker->setRollingShutterReadout(c.calibration.readout_s);
     camera.sampler = std::make_unique<DepthSampler>(*c.calibration.depth);
     if (c.calibration.depth_camera) {

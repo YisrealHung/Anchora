@@ -37,6 +37,8 @@ constexpr const char* kUsage = R"(anchora_run (--camera N | --euroc DIR | --tum 
 %SOURCES%Calibration:
   --rig rig.yaml          [--camera-name color] [--allow-rescale]
   --readout-s S           override the rolling shutter readout time from rig.yaml
+  --tracker klt|orb       how features are found again: optical flow, or matching ORB descriptors (RGB-D);
+                          default: `tracker` in the frontend settings, klt
   --no-motion-prior       no rotation prediction / rolling shutter correction (comparison)
 Several RGB-D cameras (docs/design/17_multi_rgbd.md):
   --rig-dir DIR           instead of --tum: DIR/<camera>/ is a TUM RGB-D sequence for each of the
@@ -191,7 +193,7 @@ int main(int argc, char** argv) {
     }
     args.allowOnly({"orbbec", "camera", "width", "height", "fps", "euroc", "cam", "tum", "rig", "camera-name",
                     "allow-rescale", "config", "init-config", "odometry-config", "trajectory", "refined-trajectory", "continuous-trajectory",
-                    "csv", "reuse-log", "headless", "max-frames", "realtime", "readout-s", "no-motion-prior", "mode",
+                    "csv", "reuse-log", "headless", "max-frames", "realtime", "readout-s", "tracker", "no-motion-prior", "mode",
                     "depth-check", "rig-dir", "cameras", "imu", "wheels", "help"});
 
     // With an IMU the rest is as without.
@@ -276,13 +278,19 @@ int main(int argc, char** argv) {
               << (use_motion_prior ? "on" : "off") << "\n";
     const FrontendConfig frontend_defaults =
         mode == Mode::Mono ? monocularFrontendConfig() : rgbdFrontendConfig(rig_cameras.size());
-    const FrontendConfig frontend_config =
+    FrontendConfig frontend_config =
         args.has("config") ? loadFrontendConfig(args.get("config"), frontend_defaults) : frontend_defaults;
-    CpuKltTracker tracker(frontend_config, camera);
+    if (args.has("tracker")) frontend_config.tracker = args.get("tracker");
+    if (frontend_config.tracker != "klt" && frontend_config.tracker != "orb") {
+      throw std::runtime_error("--tracker: klt or orb");
+    }
+    if (frontend_config.tracker == "orb" && mode != Mode::Rgbd) throw std::runtime_error("--tracker orb needs --mode rgbd or rgbd_imu");
+    std::cout << "tracker " << frontend_config.tracker << "\n";
+    const std::unique_ptr<IFeatureTracker> tracker = makeFeatureTracker(frontend_config, camera);
     std::unique_ptr<RigTracker> rig_tracker;
     if (rig_source) rig_tracker = std::make_unique<RigTracker>(frontend_config, rig_cameras);
     std::vector<ImageFrame> rig_images;
-    tracker.setRollingShutterReadout(readout_s);
+    tracker->setRollingShutterReadout(readout_s);
     const OdometryConfig odometry_defaults = mode == Mode::Mono ? monocularOdometryConfig() : OdometryConfig{};
     MonocularOdometry odometry(
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config"), odometry_defaults)
@@ -293,7 +301,7 @@ int main(int argc, char** argv) {
     if (use_wheels) odometry.useWheels();
     if (use_imu) {
       odometry.setImu(*calibration.imu);
-      tracker.setBlindCheck(true);
+      tracker->setBlindCheck(true);
       if (rig_tracker) rig_tracker->setBlindCheck(true);
     }
     odometry.setCamera(camera);
@@ -404,8 +412,8 @@ int main(int argc, char** argv) {
           tracked.stats.ms_total =
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rig_start).count();
         } else {
-          if (use_motion_prior) tracker.setMotionPrior(odometry.motionPrior(frame.timestamp_ns));
-          tracked = tracker.track(frame);
+          if (use_motion_prior) tracker->setMotionPrior(odometry.motionPrior(frame.timestamp_ns));
+          tracked = tracker->track(frame);
         }
         const auto depth_start = std::chrono::steady_clock::now();
         if (!rig_tracker && use_depth && !frame.depth.empty()) {

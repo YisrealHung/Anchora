@@ -66,6 +66,9 @@ TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   FrontendConfig other;
   other.max_features = 1;
   other.min_distance_px = 1.0;
+  other.tracker = "orb";
+  other.orb_features = other.orb_memory_frames = other.orb_max_hamming = 1;
+  other.orb_max_ratio = other.orb_search_px = other.orb_refine_px = 0.1;
   const FrontendConfig file = loadFrontendConfig(dir + "/frontend.yaml", other);
   EXPECT_EQ(file.max_features, want.max_features);
   EXPECT_EQ(file.min_distance_px, want.min_distance_px);
@@ -73,6 +76,13 @@ TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   EXPECT_EQ(file.klt_refine_window, want.klt_refine_window);
   EXPECT_EQ(file.klt_levels, want.klt_levels);
   EXPECT_EQ(file.fb_threshold_px, want.fb_threshold_px);
+  EXPECT_EQ(file.tracker, want.tracker);
+  EXPECT_EQ(file.orb_features, want.orb_features);
+  EXPECT_EQ(file.orb_memory_frames, want.orb_memory_frames);
+  EXPECT_EQ(file.orb_max_hamming, want.orb_max_hamming);
+  EXPECT_EQ(file.orb_max_ratio, want.orb_max_ratio);
+  EXPECT_EQ(file.orb_search_px, want.orb_search_px);
+  EXPECT_EQ(file.orb_refine_px, want.orb_refine_px);
   // The Orbbec file only switches CLAHE on: the number of features follows the number of cameras.
   EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", want).max_features, 800);
   EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", rgbdFrontendConfig(4)).max_features, 200);
