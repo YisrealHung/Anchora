@@ -14,6 +14,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <string>
 
 namespace anchora {
 namespace {
@@ -47,6 +48,43 @@ std::map<int64_t, cv::Point2f> byId(const TrackedFrame& frame) {
   std::map<int64_t, cv::Point2f> m;
   for (const auto& f : frame.features) m[f.id] = f.pixel;
   return m;
+}
+
+TEST(FrontendConfig, OnlyOneRgbdCameraTracksMoreFeatures) {
+  EXPECT_EQ(rgbdFrontendConfig().max_features, 800);
+  EXPECT_EQ(rgbdFrontendConfig().min_distance_px, 7.0);
+  for (const FrontendConfig& c : {monocularFrontendConfig(), rgbdFrontendConfig(2), rgbdFrontendConfig(4)}) {
+    EXPECT_EQ(c.max_features, 200);
+    EXPECT_EQ(c.min_distance_px, 15.0);
+  }
+}
+
+TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
+  const std::string dir = ANCHORA_CONFIG_DIR;
+  const FrontendConfig want = rgbdFrontendConfig();
+  // From other values, so that a key missing in the file shows as well.
+  FrontendConfig other;
+  other.max_features = 1;
+  other.min_distance_px = 1.0;
+  const FrontendConfig file = loadFrontendConfig(dir + "/frontend.yaml", other);
+  EXPECT_EQ(file.max_features, want.max_features);
+  EXPECT_EQ(file.min_distance_px, want.min_distance_px);
+  EXPECT_EQ(file.klt_window, want.klt_window);
+  EXPECT_EQ(file.klt_refine_window, want.klt_refine_window);
+  EXPECT_EQ(file.klt_levels, want.klt_levels);
+  EXPECT_EQ(file.fb_threshold_px, want.fb_threshold_px);
+  // The Orbbec file only switches CLAHE on: the number of features follows the number of cameras.
+  EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", want).max_features, 800);
+  EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", rgbdFrontendConfig(4)).max_features, 200);
+}
+
+// The smaller spacing leaves room for them.
+TEST(GridDetector, FindsMoreFeaturesWithTheRgbdDefaults) {
+  const cv::Mat image = texture(640, 480, 1);
+  const auto plain = detectGridFeatures(image, {}, FrontendConfig{});
+  const auto dense = detectGridFeatures(image, {}, rgbdFrontendConfig());
+  EXPECT_GT(dense.size(), 3 * plain.size());
+  EXPECT_LE(dense.size(), 800u);
 }
 
 TEST(GridDetector, SpreadsFeaturesOverEveryCell) {

@@ -169,6 +169,7 @@ if(ANCHORA_BUILD_TESTS)
                                      tests/test_place_loop.cpp tests/test_rgbd.cpp tests/test_rig.cpp
                                      tests/test_imu.cpp)
     target_link_libraries(anchora_vision_tests PRIVATE anchora_vision GTest::gtest_main)
+    target_compile_definitions(anchora_vision_tests PRIVATE ANCHORA_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
     gtest_discover_tests(anchora_vision_tests)
   endif()
 endif()

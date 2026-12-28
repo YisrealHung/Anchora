@@ -1,9 +1,12 @@
 # Front-end tracking parameters (docs/design/04_frontend_tracking.md).
 # Every key is optional; omitted keys keep their defaults (tuned for 640x480).
-max_features: 200
+# These are the defaults for one RGB-D camera. A slower computer: max_features 200 with min_distance_px 15, the
+# defaults for monocular odometry and for several cameras (docs/validation/2026-12-28_more_features_tum6.md).
+# Change the two together: at 15 px there is no room for more features.
+max_features: 800
 grid_cols: 8
 grid_rows: 6
-min_distance_px: 15
+min_distance_px: 7
 quality_level: 0.01
 min_response: 1.0e-5
 border_px: 8

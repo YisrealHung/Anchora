@@ -110,7 +110,8 @@ class AnchoraNode : public rclcpp::Node {
     if (mount) base_from_cam_ = Pose{mount->topLeftCorner<3, 3>(), mount->topRightCorner<3, 1>()};
 
     const std::string frontend = text("frontend_config", ""), config = text("odometry_config", "");
-    const FrontendConfig frontend_config = frontend.empty() ? FrontendConfig{} : loadFrontendConfig(frontend, FrontendConfig{});
+    const FrontendConfig frontend_defaults = rgbdFrontendConfig(cameras_.size());
+    const FrontendConfig frontend_config = frontend.empty() ? frontend_defaults : loadFrontendConfig(frontend, frontend_defaults);
     tracker_ = std::make_unique<RigTracker>(frontend_config, cameras_);
     const ResolvedCalibration& first = cameras_[0].calibration;
     odometry_ = std::make_unique<MonocularOdometry>(

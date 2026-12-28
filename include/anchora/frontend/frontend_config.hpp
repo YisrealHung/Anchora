@@ -1,11 +1,13 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace anchora {
 
-// Front-end tracking parameters; defaults are tuned for 640x480.
+// Front-end tracking parameters; defaults are tuned for 640x480. The number and spacing of the features
+// differ for one RGB-D camera: see rgbdFrontendConfig().
 // See docs/design/04_frontend_tracking.md for what each one controls.
 struct FrontendConfig {
   // Detection
@@ -56,9 +58,14 @@ struct FrontendConfig {
 
 // The defaults for monocular odometry: a wider KLT window and a looser forward-backward check,
 // so that tracks survive the fast, blurred motion where the map has no depth to fall back on
-// (docs/validation/2026-11-02_frontend_klt.md). RGB-D keeps the plain defaults, which are
+// (docs/validation/2026-11-02_frontend_klt.md). RGB-D keeps the plain KLT settings, which are
 // better for it.
 FrontendConfig monocularFrontendConfig();
+
+// The defaults for RGB-D odometry with this many cameras. One camera tracks 800 features, 7 px apart: with
+// 200, too few have depth in a fast turn and tracking is lost (docs/validation/2026-12-28_more_features_tum6.md).
+// Several cameras keep 200 each: they have more features together, and four of them leave no time to spare.
+FrontendConfig rgbdFrontendConfig(size_t cameras = 1);
 
 // Reads the keys present in a YAML file over `defaults`; unknown keys are an error.
 FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig& defaults = FrontendConfig{});

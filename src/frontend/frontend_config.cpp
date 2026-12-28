@@ -20,6 +20,16 @@ FrontendConfig monocularFrontendConfig() {
   return c;
 }
 
+FrontendConfig rgbdFrontendConfig(size_t cameras) {
+  FrontendConfig c;
+  if (cameras <= 1) {
+    // Both together: at 15 px there is no room for more features.
+    c.max_features = 800;
+    c.min_distance_px = 7.0;
+  }
+  return c;
+}
+
 FrontendConfig loadFrontendConfig(const std::string& path, const FrontendConfig& defaults) {
   FrontendConfig c = defaults;
   // Every accepted key and how to read it; anything else in the file is a typo.

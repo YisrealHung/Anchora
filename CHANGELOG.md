@@ -1,5 +1,11 @@
 # 版本紀錄
 
+## 未發布
+
+- 單台 RGB-D 的特徵數由 200 增為 800，最小間距由 15 改為 7 px：急轉彎較不容易跟丟，每幀約多 5–7 ms。
+  單目與多台 RGB-D 不變。較慢的電腦可在 `config/frontend.yaml` 改回 200 與 15。
+  見 [TUM 六條 A/B](docs/validation/2026-12-28_more_features_tum6.md)。
+
 ## v0.9.0（2026-12-27，預覽版）
 
 第一個有版本號的發布。測試結果與未達標項目見 [測試總報告](docs/validation/2026-12-27_test_report_v0.9.0.md)。

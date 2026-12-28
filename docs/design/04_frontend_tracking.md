@@ -77,9 +77,9 @@ class IFeatureTracker {
 
 | 參數 | 預設 | 說明 |
 | --- | --- | --- |
-| max_features | 200 | 全圖目標特徵數 |
+| max_features | 單台 RGB-D 800；單目、多台 RGB-D 每台 200 | 全圖目標特徵數。200 個時，急轉彎中有深度的特徵太少，會跟丟（`docs/validation/2026-12-28_more_features_tum6.md`） |
 | grid_cols × grid_rows | 8 × 6 | 配額網格 |
-| min_distance_px | 15 | 特徵最小間距 |
+| min_distance_px | 單台 RGB-D 7；單目、多台 RGB-D 15 | 特徵最小間距。要和 `max_features` 一起改，否則放不下更多特徵 |
 | quality_level | 0.01 | 相對全圖最大響應 |
 | min_response | 1e-5 | 絕對下限 |
 | border_px | 8 | 邊界內縮 |

@@ -1,5 +1,5 @@
 # Front-end parameters for the Orbbec Gemini Pro indoors: --config config/frontend_orbbec.yaml
-# Keys left out keep their defaults, the values in frontend.yaml.
+# Keys left out keep their defaults: with one camera, the values in frontend.yaml.
 # CLAHE keeps features on blurred, low-contrast frames (docs/validation/2026-12-24_map_merge_and_clahe.md).
 # It is used for tracking only; loop closure and map merging see the original image.
 # Not the general default: on TUM fr1 it does not help and may be slightly worse.
