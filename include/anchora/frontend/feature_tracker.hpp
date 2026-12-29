@@ -70,8 +70,7 @@ struct TrackedFrame {
   // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
   // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.
   cv::Mat depth_m;
-  // With setKeepKeypoints: the features with their descriptors (klt) or every keypoint of the image (orb), to find
-  // points of the local map in.
+  // With setKeepKeypoints: the features with their descriptors, to find points of the local map in.
   std::vector<OrbKeypoint> keypoints;
   std::vector<cv::Point2f> keypoints_normalized;  // NaN: outside the camera model's domain
   std::vector<CameraImages> other_cameras;  // cameras 1, 2, ... of a rig
@@ -104,19 +103,20 @@ class IFeatureTracker {
   virtual void setKeepKeypoints(bool on) = 0;
 };
 
-// The tracker that config.tracker names.
-std::unique_ptr<IFeatureTracker> makeFeatureTracker(const FrontendConfig& config, CameraModelPtr camera);
-
-// What the trackers share: the camera, its rotation and its rolling shutter.
-class CameraTracker : public IFeatureTracker {
+// Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.
+class CpuKltTracker : public IFeatureTracker {
  public:
+  // `camera` may be null: RANSAC then uses the fundamental matrix in pixels.
+  CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera);
+
+  TrackedFrame track(const ImageFrame& frame) override;
+  void reset() override;
   void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
   void setRollingShutterReadout(double seconds) override { readout_s_ = seconds; }
   void setBlindCheck(bool on) override { blind_check_ = on; }
   void setKeepKeypoints(bool on) override { keep_keypoints_ = on; }
 
- protected:
-  explicit CameraTracker(CameraModelPtr camera) : camera_(std::move(camera)) {}
+ private:
   // An 8-bit image of its own: capture devices reuse theirs for the next frame.
   static cv::Mat toGray(const cv::Mat& image);
   // Normalized coordinates of a pixel, corrected to the frame-center time when the
@@ -125,24 +125,12 @@ class CameraTracker : public IFeatureTracker {
   // Where a feature at `pixel` should appear after rotating by the prior for dt seconds.
   bool predict(const cv::Point2f& pixel, double dt, cv::Point2f* predicted) const;
 
+  FrontendConfig config_;
   CameraModelPtr camera_;
   MotionPrior prior_;
   double readout_s_ = 0.0;
   bool blind_check_ = false;
   bool keep_keypoints_ = false;
-};
-
-// Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.
-class CpuKltTracker : public CameraTracker {
- public:
-  // `camera` may be null: RANSAC then uses the fundamental matrix in pixels.
-  CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera);
-
-  TrackedFrame track(const ImageFrame& frame) override;
-  void reset() override;
-
- private:
-  FrontendConfig config_;
   cv::Ptr<cv::CLAHE> clahe_;
   std::vector<cv::Mat> previous_pyramid_;
   std::vector<TrackedFeature> previous_features_;

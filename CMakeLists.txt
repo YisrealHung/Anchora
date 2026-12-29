@@ -96,7 +96,6 @@ if(ANCHORA_BUILD_TOOLS)
     src/frontend/feature_tracker.cpp
     src/frontend/rig_tracker.cpp
     src/frontend/orb_features.cpp
-    src/frontend/orb_tracker.cpp
     src/frontend/xfeat.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
@@ -167,7 +166,7 @@ if(ANCHORA_BUILD_TESTS)
 
   if(ANCHORA_BUILD_TOOLS)
     add_executable(anchora_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
-                                     tests/test_io.cpp tests/test_odometry.cpp tests/test_orb_tracker.cpp tests/test_window_optimizer.cpp
+                                     tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp
                                      tests/test_pose_graph.cpp tests/test_global_ba.cpp tests/test_loop_evidence.cpp
                                      tests/test_place_loop.cpp tests/test_rgbd.cpp tests/test_rig.cpp
                                      tests/test_imu.cpp)

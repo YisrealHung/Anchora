@@ -3,13 +3,6 @@
 # These are the defaults for one RGB-D camera. A slower computer: max_features 200 with min_distance_px 15, the
 # defaults for monocular odometry and for several cameras (docs/validation/2026-12-28_more_features_tum6.md).
 # Change the two together: at 15 px there is no room for more features.
-
-# How features are found again in the next frame (docs/design/21_orb_tracker.md):
-#   klt: optical flow; the default
-#   orb: ORB descriptors compared with those of the last frames; RGB-D only
-# Also: anchora_run --tracker klt|orb
-tracker: klt
-
 max_features: 800
 grid_cols: 8
 grid_rows: 6
@@ -38,14 +31,3 @@ ransac_method: usac
 redetect_ratio: 0.85
 redetect_max_interval: 5
 use_clahe: false
-
-# tracker orb only; of the parameters above it uses border_px and those of the outlier rejection
-orb_features: 1000
-# how many frames a track that is not found is searched for
-orb_memory_frames: 10
-# descriptor distance (of 256 bits), and its ratio to the second best
-orb_max_hamming: 50
-orb_max_ratio: 0.8
-# search radius around the predicted place, and around the place corrected with the first matches
-orb_search_px: 40
-orb_refine_px: 12

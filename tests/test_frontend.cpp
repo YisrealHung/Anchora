@@ -66,9 +66,6 @@ TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   FrontendConfig other;
   other.max_features = 1;
   other.min_distance_px = 1.0;
-  other.tracker = "orb";
-  other.orb_features = other.orb_memory_frames = other.orb_max_hamming = 1;
-  other.orb_max_ratio = other.orb_search_px = other.orb_refine_px = 0.1;
   const FrontendConfig file = loadFrontendConfig(dir + "/frontend.yaml", other);
   EXPECT_EQ(file.max_features, want.max_features);
   EXPECT_EQ(file.min_distance_px, want.min_distance_px);
@@ -76,13 +73,6 @@ TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   EXPECT_EQ(file.klt_refine_window, want.klt_refine_window);
   EXPECT_EQ(file.klt_levels, want.klt_levels);
   EXPECT_EQ(file.fb_threshold_px, want.fb_threshold_px);
-  EXPECT_EQ(file.tracker, want.tracker);
-  EXPECT_EQ(file.orb_features, want.orb_features);
-  EXPECT_EQ(file.orb_memory_frames, want.orb_memory_frames);
-  EXPECT_EQ(file.orb_max_hamming, want.orb_max_hamming);
-  EXPECT_EQ(file.orb_max_ratio, want.orb_max_ratio);
-  EXPECT_EQ(file.orb_search_px, want.orb_search_px);
-  EXPECT_EQ(file.orb_refine_px, want.orb_refine_px);
   // The Orbbec file only switches CLAHE on: the number of features follows the number of cameras.
   EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", want).max_features, 800);
   EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", rgbdFrontendConfig(4)).max_features, 200);
@@ -390,6 +380,47 @@ TEST(CpuKltTracker, TheBlindCheckIsOnlyForThoseWhoCanGoOnWithoutFeatures) {
 
 // Fraction of the first frame's features that are tracked to where a pure rotation by
 // `angle` about y puts them (within 1 px), optionally with the matching motion prior.
+// For the local map (docs/design/22_fixed_keyframes.md).
+TEST(CpuKltTracker, KeepingTheKeypointsDoesNotChangeTheTracks) {
+  constexpr int64_t kFrameNs = 33'000'000;
+  const cv::Mat scene = texture(640, 480, 3);
+  CpuKltTracker plain(rgbdFrontendConfig(), pinhole()), keeping(rgbdFrontendConfig(), pinhole());
+  keeping.setKeepKeypoints(true);
+  std::map<int64_t, Descriptor> before;
+  for (int i = 0; i < 4; ++i) {
+    ImageFrame image;
+    image.timestamp_ns = i * kFrameNs;
+    image.image = withNoise(warp(scene, 7.0 * i, -4.0 * i, 0.0), static_cast<uint64_t>(i + 1));
+    const TrackedFrame a = plain.track(image), b = keeping.track(image);
+    EXPECT_TRUE(a.keypoints.empty());
+    ASSERT_EQ(a.features.size(), b.features.size());
+    ASSERT_EQ(b.keypoints.size(), b.keypoints_normalized.size());
+    std::map<int64_t, Descriptor> now;
+    int same = 0, compared = 0;
+    for (size_t k = 0; k < a.features.size(); ++k) {
+      const TrackedFeature& f = b.features[k];
+      ASSERT_EQ(a.features[k].id, f.id);
+      ASSERT_EQ(a.features[k].pixel, f.pixel);
+      EXPECT_EQ(a.features[k].keypoint, -1);
+      if (f.keypoint < 0) continue;
+      const auto key = static_cast<size_t>(f.keypoint);
+      EXPECT_EQ(b.keypoints[key].pixel, f.pixel);
+      EXPECT_EQ(b.keypoints_normalized[key], f.normalized);
+      now[f.id] = b.keypoints[key].descriptor;
+      if (!before.count(f.id)) continue;
+      ++compared;
+      same += hammingDistance(before[f.id], now[f.id]) <= 80 ? 1 : 0;
+    }
+    EXPECT_GT(now.size(), 0.8 * static_cast<double>(b.features.size()));
+    // A point looks the same in the next image.
+    if (i > 0) {
+      EXPECT_GT(compared, 100);
+    }
+    EXPECT_GE(same, 0.95 * compared);
+    before = now;
+  }
+}
+
 double trackedUnderRotation(double angle, bool with_prior) {
   const cv::Mat frame0 = texture(640, 480, 12);
   const Eigen::Matrix3d K = (Eigen::Matrix3d() << 500, 0, 319.5, 0, 500, 239.5, 0, 0, 1).finished();
@@ -579,6 +610,20 @@ TEST(OrbFeatures, SpreadOverTheImageAndFollowItThroughARotation) {
   std::printf("[ orb ] %zu keypoints; after a 30 deg roll %d of %d central ones found again\n", keypoints.size(),
               found, inner);
   EXPECT_GT(found, inner / 2);
+}
+
+TEST(OrbFeatures, HammingDistanceCountsTheDifferentBits) {
+  cv::RNG rng(7);
+  for (int n = 0; n < 200; ++n) {
+    Descriptor a, b;
+    int want = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      a[i] = static_cast<uint8_t>(rng.uniform(0, 256));
+      b[i] = static_cast<uint8_t>(n == 0 ? ~a[i] : n == 1 ? a[i] : rng.uniform(0, 256));
+      for (int bit = 0; bit < 8; ++bit) want += ((a[i] ^ b[i]) >> bit) & 1;
+    }
+    ASSERT_EQ(hammingDistance(a, b), want);
+  }
 }
 
 }  // namespace
