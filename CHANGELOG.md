@@ -2,6 +2,10 @@
 
 ## 未發布
 
+- 單台 RGB-D 可選的後端改動，預設關閉、結果不變：離開視窗的關鍵幀以固定位姿繼續支撐視窗（`fixed_older_keyframes`）、
+  每幀找回軌跡已中斷的點（`local_map_matching`）、專用的視窗求解器（`ba_fast_solver`）。三個一起開時，三條沒調過參數的 TUM
+  即時誤差是 0.63 倍（光流）與 0.52 倍（ORB）；ORB 每幀時間的 p95 略超過上限，`fr1_room` 沒有改善，所以預設不變。
+  見 [設計說明 22](docs/design/22_fixed_keyframes.md) 與 [比較紀錄](docs/validation/2026-12-29_fixed_keyframes.md)。
 - 每幀的追蹤方法可以選：光流（`tracker: klt`，預設，結果不變）或 ORB 描述子（`tracker: orb` 或 `--tracker orb`，只支援 RGB-D）。
   ORB 可以接回中斷幾幀的點，但即時誤差是光流的 1.1–2.0 倍，也無法確定急轉彎較少跟丟，所以預設不變。
   見 [設計說明 21](docs/design/21_orb_tracker.md) 與 [比較紀錄](docs/validation/2026-12-28_orb_tracker.md)。

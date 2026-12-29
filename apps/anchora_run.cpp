@@ -305,6 +305,8 @@ int main(int argc, char** argv) {
       if (rig_tracker) rig_tracker->setBlindCheck(true);
     }
     odometry.setCamera(camera);
+    tracker->setKeepKeypoints(odometry.usesLocalMap());
+    if (rig_tracker) rig_tracker->setKeepKeypoints(odometry.usesLocalMap());
 
     std::ofstream trajectory, continuous, csv, reuse_log;
     int continuous_segment = 0;
@@ -333,7 +335,8 @@ int main(int argc, char** argv) {
       if (!csv) throw std::runtime_error("cannot write " + args.get("csv"));
       csv << "timestamp_ns,state,event,segment,has_pose,features,pnp_correspondences,pnp_inliers,map_points,"
              "keyframe,new_points,ms_frontend,ms_depth,ms_odometry,ms_merge,ms_pnp,ms_keyframe,ba_ran,"
-             "ms_preprocess,ms_track,ms_ransac,ms_detect,rotation_only,inertial_only\n";
+             "ms_preprocess,ms_track,ms_ransac,ms_detect,rotation_only,inertial_only,"
+             "local_matches,local_inliers,local_merged,local_saved,ms_local,ba_outer_residuals,ba_outer_keyframes\n";
     }
     if (args.has("reuse-log")) {
       reuse_log.open(args.get("reuse-log"), std::ios::binary);
@@ -534,7 +537,9 @@ int main(int argc, char** argv) {
               << result.ms << "," << result.ms_merge << "," << result.ms_pnp << "," << result.ms_keyframe << ","
               << result.ba_ran << "," << tracked.stats.ms_preprocess << "," << tracked.stats.ms_track << ","
               << tracked.stats.ms_ransac << "," << tracked.stats.ms_detect << "," << result.rotation_only << ","
-              << result.inertial_only << "\n";
+              << result.inertial_only << "," << result.local_matches << "," << result.local_inliers << ","
+              << result.local_merged << "," << result.local_saved << "," << result.ms_local << ","
+              << result.ba.outer_residuals << "," << result.ba.outer_keyframes << "\n";
         }
 
         if (!headless) {

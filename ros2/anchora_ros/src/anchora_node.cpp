@@ -127,6 +127,7 @@ class AnchoraNode : public rclcpp::Node {
     use_wheels_ = declare_parameter<bool>("use_wheels", false);
     if (use_wheels_) odometry_->useWheels();
     odometry_->setCamera(first.camera);
+    tracker_->setKeepKeypoints(odometry_->usesLocalMap());
 
     map_frame_ = text("map_frame", "map");
     odom_frame_ = text("odom_frame", "odom");

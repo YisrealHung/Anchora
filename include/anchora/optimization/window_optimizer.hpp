@@ -28,6 +28,8 @@ struct BaConfig {
   bool enable_marginalization = true;
   // Ceres threads; the optimization runs beside the tracking thread, so it competes with it.
   int num_threads = 2;
+  // One camera: the window's own solver instead of Ceres (window_solver.hpp). Same cost, several times faster.
+  bool fast_solver = false;
   // RGB-D: depth residuals (z_pred - z_meas) / sigma(z_meas), sigma(z) = a + b z^2.
   bool use_depth = false;
   double depth_noise_a = 0.0015;
@@ -45,6 +47,19 @@ struct MarginalizationPrior {
   bool empty() const { return keyframes.empty(); }
 };
 
+// Keyframes that have left the window but saw points of it: their observations count, their poses are held fixed
+// (docs/design/22_fixed_keyframes.md).
+struct OuterView {
+  int64_t point = 0;
+  int64_t keyframe = 0;
+  float x = 0.0f, y = 0.0f, depth = 0.0f;  // normalized coordinates; sensor depth (m), 0 = none
+};
+struct OuterKeyframes {
+  std::unordered_map<int64_t, Pose> poses;
+  std::vector<OuterView> views;
+  std::vector<OuterView> rejected;  // out: the optimized map contradicts them (outlier_px)
+};
+
 struct BaStats {
   int keyframes = 0;
   int variable_points = 0;
@@ -54,6 +69,8 @@ struct BaStats {
   double final_cost = 0.0;
   int removed_observations = 0;
   int landmark_residuals = 0;  // of `residuals`, from landmark observations
+  int outer_residuals = 0;     // of `residuals`, from keyframes outside the window
+  int outer_keyframes = 0;
   double ms = 0.0;
 };
 
@@ -70,9 +87,11 @@ class WindowOptimizer {
   // the optimization exceeds outlier_px are removed from their keyframe.
   // `anchors`: ORB landmarks observed in the keyframes' landmark_observations; each is a
   // variable with its prior (or fixed), not written back.
+  // `outer`: older keyframes that hold the points they saw.
   BaStats optimize(std::deque<Keyframe>& keyframes, std::unordered_map<int64_t, MapPoint>& map,
                    const std::unordered_set<int64_t>& fixed,
-                   const std::unordered_map<int64_t, LandmarkAnchor>* anchors = nullptr);
+                   const std::unordered_map<int64_t, LandmarkAnchor>* anchors = nullptr,
+                   OuterKeyframes* outer = nullptr);
 
   // Folds the oldest keyframe (and the points it hosts) into the prior. Call before
   // removing keyframes.front(). The used observations of the hosted points are retired
@@ -90,6 +109,9 @@ class WindowOptimizer {
   const Eigen::Vector3d& origin() const { return origin_; }
 
  private:
+  struct Window;
+  void solveWithCeres(Window* window, BaStats* stats) const;
+  void solveFast(Window* window, BaStats* stats) const;
   // The window is solved in a world shifted to a place near it. A pose is R and t = -R c, so far from the
   // origin a small rotation comes with a large t: what the prior neglects as second order then moves the
   // whole window, by decimeters at 40 m.

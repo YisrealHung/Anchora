@@ -112,6 +112,45 @@ TEST(OrbTracker, ParallelDetectionSpreadsTheFeaturesLikeTheOther) {
   EXPECT_NO_THROW(detectOrbParallel(texture(70, 50, 2)));
 }
 
+TEST(OrbTracker, KeepingTheKeypointsDoesNotChangeTheTracks) {
+  const cv::Mat scene = texture(640, 480, 3);
+  for (const FrontendConfig& config : {rgbdFrontendConfig(), orbConfig()}) {
+    const auto plain = makeFeatureTracker(config, pinhole()), keeping = makeFeatureTracker(config, pinhole());
+    keeping->setKeepKeypoints(true);
+    std::map<int64_t, Descriptor> before;
+    for (int i = 0; i < 4; ++i) {
+      ImageFrame image;
+      image.timestamp_ns = i * kFrameNs;
+      image.image = view(scene, 7.0 * i, -4.0 * i, static_cast<uint64_t>(i + 1));
+      const TrackedFrame a = plain->track(image), b = keeping->track(image);
+      EXPECT_TRUE(a.keypoints.empty());
+      ASSERT_EQ(a.features.size(), b.features.size());
+      ASSERT_EQ(b.keypoints.size(), b.keypoints_normalized.size());
+      std::map<int64_t, Descriptor> now;
+      int same = 0, compared = 0;
+      for (size_t k = 0; k < a.features.size(); ++k) {
+        const TrackedFeature& f = b.features[k];
+        ASSERT_EQ(a.features[k].id, f.id);
+        ASSERT_EQ(a.features[k].pixel, f.pixel);
+        EXPECT_EQ(a.features[k].keypoint, -1);
+        if (f.keypoint < 0) continue;
+        const auto key = static_cast<size_t>(f.keypoint);
+        EXPECT_EQ(b.keypoints[key].pixel, f.pixel);
+        EXPECT_EQ(b.keypoints_normalized[key], f.normalized);
+        now[f.id] = b.keypoints[key].descriptor;
+        if (!before.count(f.id)) continue;
+        ++compared;
+        same += hammingDistance(before[f.id], now[f.id]) <= 80 ? 1 : 0;
+      }
+      EXPECT_GT(now.size(), 0.8 * static_cast<double>(b.features.size()));
+      // A point looks the same in the next image.
+      if (i > 0) EXPECT_GT(compared, 100);
+      EXPECT_GE(same, 0.95 * compared);
+      before = now;
+    }
+  }
+}
+
 TEST(OrbTracker, KeepsIdsAndPlaces) {
   const cv::Mat scene = texture(640, 480, 3);
   OrbTracker tracker(orbConfig(), pinhole());

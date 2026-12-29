@@ -335,6 +335,18 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   if (!blind_) {
     out.features = kept;
     out.gray = original;
+    if (keep_keypoints_ && camera_) {
+      std::vector<cv::Point2f> pixels;
+      for (const auto& f : out.features) pixels.push_back(f.pixel);
+      std::vector<bool> ok;
+      out.keypoints = describeAt(original, pixels, &ok);
+      out.keypoints_normalized.assign(pixels.size(), {NAN, NAN});  // no descriptor: not to be matched
+      for (size_t i = 0; i < pixels.size(); ++i) {
+        if (!ok[i]) continue;
+        out.keypoints_normalized[i] = out.features[i].normalized;
+        out.features[i].keypoint = static_cast<int>(i);
+      }
+    }
   }
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);

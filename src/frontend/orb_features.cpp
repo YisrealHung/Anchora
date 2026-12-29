@@ -191,4 +191,45 @@ std::vector<OrbKeypoint> detectOrbParallel(const cv::Mat& gray, const OrbConfig&
   return out;
 }
 
+std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::Point2f>& pixels, std::vector<bool>* ok) {
+  constexpr int kHalf = 15;     // radius of the patch
+  constexpr int kBorder = 24;   // the rotated sampling pattern has to fit in
+  static const std::vector<int> reach = [] {
+    std::vector<int> u;
+    for (int v = 0; v <= kHalf; ++v) u.push_back(static_cast<int>(std::sqrt(static_cast<double>(kHalf * kHalf - v * v))));
+    return u;
+  }();
+  std::vector<OrbKeypoint> out(pixels.size());
+  ok->assign(pixels.size(), false);
+  std::vector<cv::KeyPoint> points;
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    out[i].pixel = pixels[i];
+    const int x = cvRound(pixels[i].x), y = cvRound(pixels[i].y);
+    if (x < kBorder || y < kBorder || x >= gray.cols - kBorder || y >= gray.rows - kBorder) continue;
+    int m01 = 0, m10 = 0;  // intensity centroid
+    for (int v = -kHalf; v <= kHalf; ++v) {
+      const uchar* row = gray.ptr<uchar>(y + v) + x;
+      const int r = reach[static_cast<size_t>(std::abs(v))];
+      int sum = 0;
+      for (int u = -r; u <= r; ++u) {
+        sum += row[u];
+        m10 += u * row[u];
+      }
+      m01 += v * sum;
+    }
+    cv::KeyPoint k(pixels[i], 31.0f, cv::fastAtan2(static_cast<float>(m01), static_cast<float>(m10)), 0.0f, 0, static_cast<int>(i));
+    points.push_back(k);
+  }
+  if (points.empty()) return out;
+  thread_local const cv::Ptr<cv::ORB> orb = cv::ORB::create(1000, 1.2f, 1, 23, 0, 2, cv::ORB::HARRIS_SCORE, 31);
+  cv::Mat descriptors;
+  orb->compute(gray, points, descriptors);
+  for (size_t k = 0; k < points.size(); ++k) {
+    const auto i = static_cast<size_t>(points[k].class_id);
+    std::memcpy(out[i].descriptor.data(), descriptors.ptr(static_cast<int>(k)), 32);
+    (*ok)[i] = true;
+  }
+  return out;
+}
+
 }  // namespace anchora

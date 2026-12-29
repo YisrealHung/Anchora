@@ -151,6 +151,8 @@ void RigTracker::setBlindCheck(bool on) {
   for (Camera& c : cameras_) c.tracker->setBlindCheck(on);
 }
 
+void RigTracker::setKeepKeypoints(bool on) { cameras_.front().tracker->setKeepKeypoints(on); }
+
 void RigTracker::setMotionPrior(const MotionPrior& prior) {
   for (Camera& c : cameras_) {
     MotionPrior in_camera = prior;

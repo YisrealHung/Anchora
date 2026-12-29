@@ -37,4 +37,8 @@ void refineOrb(const cv::Mat& gray, std::vector<OrbKeypoint>* keypoints);
 // Not the very same keypoints as detectOrb: in a blurred image it finds more, from weaker corners.
 std::vector<OrbKeypoint> detectOrbParallel(const cv::Mat& gray, const OrbConfig& config = OrbConfig{});
 
+// Descriptors at given pixels of the image itself (level 0), one per pixel; `ok` false near the border, where there
+// is none.
+std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::Point2f>& pixels, std::vector<bool>* ok);
+
 }  // namespace anchora

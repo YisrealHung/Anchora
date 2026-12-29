@@ -72,6 +72,13 @@ struct OdometryConfig {
   // min_inlier_ratio or more disables it.
   double rgbd_min_inlier_ratio = 0.35;
   BaConfig ba;
+  // One RGB-D camera (docs/design/22_fixed_keyframes.md), off by default. Keyframes that have left the window hold
+  // the points they saw, at their fixed poses, instead of the marginalization prior.
+  bool fixed_older_keyframes = false;
+  // One RGB-D camera: points whose track has ended are searched for in every frame, by descriptor around the place
+  // where the pose expects them, and go on under the new track. The tracker has to describe its features
+  // (IFeatureTracker::setKeepKeypoints(usesLocalMap())); without that, nothing is found.
+  bool local_map_matching = false;
   // Background work (window optimization, landmark updates) runs below normal priority, so
   // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).
   bool background_low_priority = true;
@@ -304,6 +311,12 @@ struct OdometryResult {
   // RGB-D: fraction of the PnP inliers with a depth whose depth agrees with the pose
   // (computed only when the inlier tests fail while tracking; -1 otherwise).
   double depth_agreement = -1.0;
+  // With local_map_matching:
+  int local_matches = 0, local_inliers = 0;  // landmarks of the local map found in this frame; those the pose explains
+  int local_merged = 0;                      // of these, joined with the track that shows them now
+  bool local_predicted = false;              // searched for around the predicted pose: the tracks gave none
+  bool local_saved = false;                  // the tracks alone would have been a loss
+  double ms_local = 0.0;
   bool keyframe_inserted = false;
   int new_points = 0;
   int map_points = 0;
@@ -386,6 +399,8 @@ class MonocularOdometry {
   // The camera of the tracked images: map reuse turns keyframe ORB keypoints into normalized
   // coordinates with it.
   void setCamera(CameraModelPtr camera) { camera_ = std::move(camera); }
+  // Whether local_map_matching applies here (after enableDepth and setRig): the tracker then has to keep its keypoints.
+  bool usesLocalMap() const;
 
   OdometryState state() const { return state_; }
   // Angular velocity from the last two posed frames, for the front end's next frame
@@ -450,12 +465,15 @@ class MonocularOdometry {
     bool marginalize = true;
     bool keep_observations = false;
     std::unordered_map<int64_t, LandmarkAnchor> anchors;
+    bool use_outer = false;  // fixed_older_keyframes
+    OuterKeyframes outer;
   };
   struct BaJobResult {
     std::deque<Keyframe> keyframes;
     std::unordered_map<int64_t, MapPoint> map;
     std::vector<int64_t> removed_keyframes;  // marginalized or dropped, oldest first
     std::vector<Pose> removed_poses;          // their optimized poses
+    std::vector<OuterView> outer_rejected;    // observations of older keyframes that no longer fit
     std::vector<Keyframe> removed_cleaned;    // with global_ba: the same without rejected observations
     BaStats stats;
   };
@@ -616,6 +634,66 @@ class MonocularOdometry {
     std::vector<Descriptor> descriptors;
     PlaceLoop loop;  // the outcome
   };
+  // --- Older keyframes and the local map (local_map.cpp; docs/design/22_fixed_keyframes.md).
+  // A point as it was last seen, to find it again.
+  struct LocalLandmark {
+    Eigen::Vector3d position = Eigen::Vector3d::Zero(), normal = Eigen::Vector3d::Zero();  // world; towards the point
+    Descriptor descriptor{};
+    int octave = 0;
+    double distance = 0.0;  // from the camera
+    int64_t last_keyframe = 0;
+    int64_t id = 0;
+    // Points whose track has ended: relative to a keyframe, so that they follow it when the map is moved, with what
+    // the keyframes outside the window saw of them.
+    int64_t reference = -1;
+    Eigen::Vector3d in_reference = Eigen::Vector3d::Zero(), normal_in_reference = Eigen::Vector3d::Zero();
+    std::shared_ptr<std::vector<OuterView>> views;
+  };
+  struct LocalMatch {
+    int keypoint = 0;
+    Eigen::Vector3d position;
+    Eigen::Vector2d observed;
+    int64_t id = 0;
+  };
+  // The frame's correspondences between tracks and the map, as process() collects them.
+  struct TrackedPoints {
+    const std::vector<int64_t>& ids;
+    const std::vector<cv::Point3d>& object;
+    const std::vector<cv::Point2d>& image;
+    const std::vector<bool>& provisional;
+    double threshold;  // inliers, in normalized coordinates
+  };
+  bool holdsOlderKeyframes() const;
+  void recordViews(const Keyframe& kf);  // into views_, before the keyframe leaves
+  void refreshLocalMap(const std::vector<int64_t>& tracked);
+  // Landmarks of the local map among the frame's keypoints, near where `pose` puts them.
+  std::vector<LocalMatch> matchLocalMap(const TrackedFrame& frame, const Pose& pose, double radius_px,
+                                        const std::vector<bool>& used) const;
+  // The pose from the tracks and the local map together; the landmarks it explains go to `found`. True if these alone
+  // show that the camera is not lost.
+  bool refineWithLocalMap(const TrackedFrame& frame, const TrackedPoints& tracks, bool* ok, cv::Mat* rvec, cv::Mat* tvec,
+                          std::vector<int>* inliers, std::vector<LocalMatch>* found, OdometryResult* result) const;
+  // Joins the landmarks found with their new tracks and notes how the points in use look now.
+  void updateLocalMap(const TrackedFrame& frame, const Pose& pose, const std::vector<LocalMatch>& found,
+                      OdometryResult* result);
+  // `track` shows the point that had the id `old`: one point from now on, under the id of the track.
+  bool mergePoint(int64_t old, int64_t track, const Pose& pose, OdometryResult* result);
+  static void rename(Keyframe* kf, int64_t from, int64_t to);
+  void retirePoint(int64_t id, const MapPoint& point, int64_t reference);  // into retired_
+  void retireWindow();  // before the window is dropped and seeded again in the same world
+  void resumePoints(const std::unordered_set<int64_t>& ids);  // after that: these go on as they were
+  void limitRetired();
+  std::vector<LocalLandmark> local_map_;  // to be searched for in the current frame
+  // How the points in use looked last, and the points whose track has ended (map_ no longer has them).
+  std::unordered_map<int64_t, LocalLandmark> looks_, retired_;
+  int local_epoch_ = -1, local_version_ = -1;  // of the map retired_ belongs to
+  std::vector<int64_t> near_;  // of retired_, what the newest keyframe may see
+  int64_t near_keyframe_ = -1;
+  std::unordered_map<int64_t, std::vector<OuterView>> views_;  // of the points in map_, from keyframes outside the window
+  std::vector<std::pair<int64_t, int64_t>> renamed_during_ba_;  // old point, the track that shows it now
+  Pose last_motion_;  // camera to camera, between the last two frames
+  int64_t last_motion_ns_ = -1;  // of the later one; -1: none
+
   struct LandmarkResult {
     std::unique_ptr<PlaceSearch> place_search;  // to be started
     int epoch = 0;

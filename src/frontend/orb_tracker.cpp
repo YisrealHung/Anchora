@@ -168,6 +168,7 @@ TrackedFrame OrbTracker::track(const ImageFrame& frame) {
       continue;
     }
     taken[static_cast<size_t>(found[i])] = true;
+    now[i].keypoint = keep_keypoints_ ? found[i] : -1;
     ++now[i].age;
     if (tracks_[i].unseen > 0) continue;
     consecutive.push_back(i);
@@ -231,6 +232,7 @@ TrackedFrame OrbTracker::track(const ImageFrame& frame) {
     if (taken[k] || !usable(keypoints[k].pixel, &t.feature)) continue;
     const cv::Point2f& p = keypoints[k].pixel;
     if (occupied.at<uchar>(static_cast<int>(p.y), static_cast<int>(p.x))) continue;
+    t.feature.keypoint = keep_keypoints_ ? static_cast<int>(k) : -1;
     t.feature.id = next_id_++;
     t.descriptor = keypoints[k].descriptor;
     t.octave = keypoints[k].octave;
@@ -241,6 +243,13 @@ TrackedFrame OrbTracker::track(const ImageFrame& frame) {
     ++stats.detected;
   }
   tracks_ = std::move(next);
+  if (keep_keypoints_) {
+    out.keypoints_normalized.resize(keypoints.size());
+    for (size_t k = 0; k < keypoints.size(); ++k) {
+      if (!normalize(keypoints[k].pixel, gray.rows, &out.keypoints_normalized[k])) out.keypoints_normalized[k] = {NAN, NAN};
+    }
+    out.keypoints = std::move(keypoints);
+  }
   previous_timestamp_ns_ = frame.timestamp_ns;
   prior_ = MotionPrior{};
   stats.ms_total = millisecondsSince(start);

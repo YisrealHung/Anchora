@@ -4,6 +4,7 @@
 #include "anchora/camera/camera_model.hpp"
 #include "anchora/frontend/frontend_config.hpp"
 #include "anchora/frontend/grid_detector.hpp"
+#include "anchora/frontend/orb_features.hpp"
 #include "anchora/io/image_source.hpp"
 
 #include <Eigen/Core>
@@ -26,6 +27,7 @@ struct TrackedFeature {
   // Sensor depth in meters at this feature (RGB-D only; 0 = none). Filled after
   // tracking by fillFeatureDepths (docs/design/10_rgbd.md).
   float depth_m = 0.0f;
+  int keypoint = -1;  // index in TrackedFrame::keypoints, with setKeepKeypoints
 };
 
 struct TrackerStats {
@@ -68,6 +70,10 @@ struct TrackedFrame {
   // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
   // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.
   cv::Mat depth_m;
+  // With setKeepKeypoints: the features with their descriptors (klt) or every keypoint of the image (orb), to find
+  // points of the local map in.
+  std::vector<OrbKeypoint> keypoints;
+  std::vector<cv::Point2f> keypoints_normalized;  // NaN: outside the camera model's domain
   std::vector<CameraImages> other_cameras;  // cameras 1, 2, ... of a rig
 };
 
@@ -94,6 +100,8 @@ class IFeatureTracker {
   // Give no features while the image shows nothing but noise (FrontendConfig::min_track_correlation). Only
   // where something else can go on, an IMU or another camera: without that, the tracking would be lost.
   virtual void setBlindCheck(bool on) = 0;
+  // Fill TrackedFrame::keypoints (MonocularOdometry::usesLocalMap). Off by default; the tracks are the same.
+  virtual void setKeepKeypoints(bool on) = 0;
 };
 
 // The tracker that config.tracker names.
@@ -105,6 +113,7 @@ class CameraTracker : public IFeatureTracker {
   void setMotionPrior(const MotionPrior& prior) override { prior_ = prior; }
   void setRollingShutterReadout(double seconds) override { readout_s_ = seconds; }
   void setBlindCheck(bool on) override { blind_check_ = on; }
+  void setKeepKeypoints(bool on) override { keep_keypoints_ = on; }
 
  protected:
   explicit CameraTracker(CameraModelPtr camera) : camera_(std::move(camera)) {}
@@ -120,6 +129,7 @@ class CameraTracker : public IFeatureTracker {
   MotionPrior prior_;
   double readout_s_ = 0.0;
   bool blind_check_ = false;
+  bool keep_keypoints_ = false;
 };
 
 // Pyramidal KLT with forward-backward check, epipolar RANSAC and grid detection.

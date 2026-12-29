@@ -100,9 +100,11 @@ if(ANCHORA_BUILD_TOOLS)
     src/frontend/xfeat.cpp
     src/initialization/monocular_initializer.cpp
     src/odometry/monocular_odometry.cpp
+    src/odometry/local_map.cpp
     src/odometry/place_loop.cpp
     src/odometry/rig_pnp.cpp
     src/optimization/window_optimizer.cpp
+    src/optimization/window_solver.cpp
     src/optimization/pose_graph.cpp
     src/optimization/global_ba.cpp
     src/depth/depth_image.cpp

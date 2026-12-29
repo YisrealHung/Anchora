@@ -4,9 +4,11 @@
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -372,6 +374,142 @@ TEST(WindowOptimizer, TheOriginOfTheWorldMayBeFarAway) {
   EXPECT_LT(apart, 0.01);
   std::printf("[ window  ] largest shift %.3f m at the origin, %.3f m far away; the paths are %.3f m apart\n", near_shift,
               far_shift, apart);
+}
+
+// Sensor depths for every observation of the window, `scale` times the true ones.
+void addDepths(Window& w, double scale = 1.0) {
+  std::mt19937 rng(77);
+  std::normal_distribution<double> noise(0.0, 1.0);
+  for (size_t i = 0; i < w.keyframes.size(); ++i) {
+    for (const auto& entry : w.keyframes[i].observations) {
+      const double z = w.truth[i].apply(w.true_points.at(entry.first)).z();
+      w.keyframes[i].depths[entry.first] = scale * z + (0.0015 + 0.0019 * z * z) * noise(rng);
+    }
+  }
+}
+
+// The first `n` keyframes leave the window and become older ones that hold what they saw.
+OuterKeyframes leave(Window& w, int n) {
+  OuterKeyframes outer;
+  for (int k = 0; k < n; ++k) {
+    const Keyframe& kf = w.keyframes.front();
+    outer.poses[kf.index] = kf.cam_from_world;
+    for (const auto& [id, x] : kf.observations) {
+      const auto depth = kf.depths.find(id);
+      outer.views.push_back({id, kf.index, static_cast<float>(x.x()), static_cast<float>(x.y()),
+                             depth != kf.depths.end() ? static_cast<float>(depth->second) : 0.0f});
+    }
+    w.keyframes.pop_front();
+  }
+  return outer;
+}
+
+TEST(WindowOptimizer, TheFastSolverFindsTheOptimumOfCeres) {
+  // Everything the cost can hold: depths, outliers, a fixed keyframe or the prior, landmarks with and without a prior,
+  // and older keyframes.
+  for (const bool depth : {false, true}) {
+    for (const char* extra : {"fixed", "prior", "landmarks", "older"}) {
+      Window w = makeWindow(0.5, 3);
+      if (depth) addDepths(w);
+      for (int64_t id = 0; id < 240; id += 30) w.keyframes.back().observations.at(id) += Eigen::Vector2d(0.04, -0.03);
+      const std::string kind = extra;
+      BaConfig config = thorough();
+      config.use_depth = depth;
+      WindowOptimizer ceres(config, kFocal);
+      config.fast_solver = true;
+      WindowOptimizer fast(config, kFocal);
+      std::unordered_set<int64_t> fixed = {4, 5};
+      std::unordered_map<int64_t, LandmarkAnchor> anchors;
+      OuterKeyframes outer;
+      if (kind == "prior") {
+        for (WindowOptimizer* o : {&ceres, &fast}) {
+          Window copy = w;
+          o->marginalizeOldest(copy.keyframes, copy.map, fixed);
+          if (o == &fast) w = copy;
+        }
+        w.keyframes.pop_front();
+      } else if (kind == "landmarks") {
+        for (int64_t id = 0; id < 40; ++id) {
+          LandmarkAnchor a;
+          a.position = w.true_points.at(id) + Eigen::Vector3d(0.004, -0.003, 0.005);
+          a.information = Eigen::Vector3d(4e4, 4e4, 1e4).asDiagonal();
+          a.fixed = id % 4 == 0;
+          anchors[id] = a;
+          for (auto& kf : w.keyframes) {
+            const auto it = kf.observations.find(id);
+            if (it == kf.observations.end()) continue;
+            kf.landmark_observations[id] = it->second;
+            if (depth) kf.landmark_depths[id] = kf.depths.at(id);
+            kf.observations.erase(it);
+            kf.depths.erase(id);
+          }
+        }
+      } else if (kind == "older") {
+        outer = leave(w, 2);
+        fixed.clear();
+      }
+      perturb(w, fixed, 0.005, 4);
+      Window v = w;
+      OuterKeyframes outer_v = outer;
+      const BaStats a = ceres.optimize(w.keyframes, w.map, fixed, &anchors, &outer);
+      const BaStats b = fast.optimize(v.keyframes, v.map, fixed, &anchors, &outer_v);
+      double pose = 0.0, point = 0.0;
+      for (size_t i = 0; i < w.keyframes.size(); ++i) {
+        pose = std::max(pose, poseDistance(w.keyframes[i].cam_from_world, v.keyframes[i].cam_from_world));
+      }
+      for (const auto& [id, p] : w.map) point = std::max(point, (p.position - v.map.at(id).position).norm());
+      std::printf("[ window   ] %s%s: %d residuals, cost %.6f -> %.6f (Ceres %.6f), poses differ by %.1e, points by %.1e, "
+                  "%.1f ms (Ceres %.1f ms)\n",
+                  extra, depth ? " with depth" : "", b.residuals, b.initial_cost, b.final_cost, a.final_cost, pose, point,
+                  b.ms, a.ms);
+      EXPECT_EQ(a.residuals, b.residuals);
+      EXPECT_EQ(a.variable_points, b.variable_points);
+      EXPECT_EQ(a.landmark_residuals, b.landmark_residuals);
+      EXPECT_EQ(a.outer_residuals, b.outer_residuals);
+      EXPECT_EQ(b.outer_keyframes, kind == "older" ? 2 : 0);
+      EXPECT_NEAR(b.initial_cost, a.initial_cost, 1e-9 * a.initial_cost);
+      EXPECT_NEAR(b.final_cost, a.final_cost, 1e-5 * a.final_cost);
+      EXPECT_LT(b.final_cost, 0.2 * b.initial_cost);
+      EXPECT_LT(pose, 1e-4);
+      if (depth) EXPECT_LT(point, 1e-3);  // without it the cost is nearly flat along the ray
+    }
+  }
+}
+
+TEST(WindowOptimizer, OlderKeyframesHoldTheWindow) {
+  for (const bool fast : {false, true}) {
+    BaConfig config;
+    config.use_depth = true;
+    config.max_iterations = 50;
+    config.fast_solver = fast;
+    Window w = makeWindow(0.5, 3);
+    addDepths(w);
+    OuterKeyframes outer = leave(w, 2);
+    const OuterKeyframes before = outer;
+    // The whole window has drifted. Nothing in it can tell, only the older keyframes.
+    const Eigen::Vector3d drift(0.05, -0.02, 0.03);
+    for (auto& kf : w.keyframes) kf.cam_from_world.t -= kf.cam_from_world.R * drift;
+    for (auto& entry : w.map) entry.second.position += drift;
+    // One observation of an older keyframe that belongs to another point.
+    const int64_t wrong = outer.views.front().point;
+    outer.views.front().x += 0.1f;
+    outer.views.front().depth = 0.0f;
+    Window alone = w;
+    WindowOptimizer(config, kFocal).optimize(alone.keyframes, alone.map, {alone.keyframes.front().index});
+    const BaStats stats = WindowOptimizer(config, kFocal).optimize(w.keyframes, w.map, {}, nullptr, &outer);
+    const auto error = [](const Window& x) {
+      return (x.keyframes.back().cam_from_world.centerInA() - x.truth.back().centerInA()).norm();
+    };
+    std::printf("[ window   ] drift of 6.2 cm: %.4f m left with %d observations by %d older keyframes, %.4f m without them\n",
+                error(w), stats.outer_residuals, stats.outer_keyframes, error(alone));
+    EXPECT_GT(error(alone), 0.05);
+    EXPECT_LT(error(w), 0.005);
+    EXPECT_EQ(stats.outer_keyframes, 2);
+    EXPECT_EQ(std::count_if(outer.rejected.begin(), outer.rejected.end(),
+                            [&](const OuterView& v) { return v.point == wrong && v.keyframe == before.views.front().keyframe; }),
+              1);
+    EXPECT_LT(outer.rejected.size(), 5u);
+  }
 }
 
 TEST(WindowOptimizer, RemovesGrossOutliers) {

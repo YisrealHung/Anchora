@@ -7,6 +7,8 @@
 #include "anchora/odometry/loop_evidence.hpp"
 #include "anchora/odometry/rig_pnp.hpp"
 
+#include "odometry_helpers.hpp"
+
 #include <Eigen/Geometry>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
@@ -30,11 +32,6 @@ namespace anchora {
 
 namespace {
 
-Pose inverse(const Pose& p) { return {p.R.transpose(), -p.R.transpose() * p.t}; }
-
-// (a * b)(x) = a(b(x))
-Pose compose(const Pose& a, const Pose& b) { return {a.R * b.R, a.R * b.t + a.t}; }
-
 double median(std::vector<double> v) {
   if (v.empty()) return 0.0;
   const auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
@@ -44,19 +41,6 @@ double median(std::vector<double> v) {
 
 // Two loop detections at most this many keyframes apart have to agree.
 constexpr int64_t kLoopFollowKeyframes = 15;
-
-// SQPnP RANSAC on normalized coordinates. A degenerate minimal sample can trip an assertion
-// inside OpenCV's SQPnP (seen on TUM fr1_rpy); that counts as no pose rather than an abort.
-bool solvePnPRansacSafe(const std::vector<cv::Point3d>& object, const std::vector<cv::Point2d>& image, int iterations,
-                        double threshold, cv::Mat* rvec, cv::Mat* tvec, std::vector<int>* inliers) {
-  try {
-    return cv::solvePnPRansac(object, image, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), *rvec, *tvec, false,
-                              iterations, static_cast<float>(threshold), 0.999, *inliers, cv::SOLVEPNP_SQPNP);
-  } catch (const cv::Exception&) {
-    inliers->clear();
-    return false;
-  }
-}
 
 Keyframe makeKeyframe(int64_t index, const TrackedFrame& frame, const Pose& pose) {
   Keyframe kf;
@@ -134,6 +118,9 @@ OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig&
       {"ba_max_iterations", [&](const YAML::Node& n) { c.ba.max_iterations = n.as<int>(); }},
       {"ba_outlier_px", [&](const YAML::Node& n) { c.ba.outlier_px = n.as<double>(); }},
       {"enable_marginalization", [&](const YAML::Node& n) { c.ba.enable_marginalization = n.as<bool>(); }},
+      {"ba_fast_solver", [&](const YAML::Node& n) { c.ba.fast_solver = n.as<bool>(); }},
+      {"fixed_older_keyframes", [&](const YAML::Node& n) { c.fixed_older_keyframes = n.as<bool>(); }},
+      {"local_map_matching", [&](const YAML::Node& n) { c.local_map_matching = n.as<bool>(); }},
       {"ba_num_threads", [&](const YAML::Node& n) { c.ba.num_threads = n.as<int>(); }},
       {"synchronous_ba", [&](const YAML::Node& n) { c.synchronous_ba = n.as<bool>(); }},
       {"background_low_priority", [&](const YAML::Node& n) { c.background_low_priority = n.as<bool>(); }},
@@ -306,6 +293,8 @@ void MonocularOdometry::dropMap() {
   pollLandmarks(nullptr, true);
   ++landmark_epoch_;
   map_.clear();
+  views_.clear();
+  renamed_during_ba_.clear();
   removed_during_ba_.clear();
   anchors_.clear();
   for (const auto& kf : keyframes_) retireKeyframe(kf);
@@ -647,7 +636,9 @@ void MonocularOdometry::chain(double scale, const Pose& reference, bool ignore_g
 
 MonocularOdometry::BaJobResult MonocularOdometry::runBaJob(WindowOptimizer& optimizer, BaJob job) {
   BaJobResult result;
-  result.stats = optimizer.optimize(job.keyframes, job.map, job.fixed, &job.anchors);
+  result.stats =
+      optimizer.optimize(job.keyframes, job.map, job.fixed, &job.anchors, job.use_outer ? &job.outer : nullptr);
+  result.outer_rejected = std::move(job.outer.rejected);
   while (static_cast<int>(job.keyframes.size()) > job.max_keyframes) {
     if (job.marginalize) optimizer.marginalizeOldest(job.keyframes, job.map, job.fixed_keyframes);
     job.fixed_keyframes.erase(job.keyframes.front().index);
@@ -662,6 +653,21 @@ MonocularOdometry::BaJobResult MonocularOdometry::runBaJob(WindowOptimizer& opti
 }
 
 void MonocularOdometry::mergeBa(BaJobResult result) {
+  // Points that got another track meanwhile.
+  for (const auto& [from, to] : renamed_during_ba_) {
+    for (auto& kf : result.keyframes) rename(&kf, from, to);
+    for (auto& kf : result.removed_cleaned) rename(&kf, from, to);
+    for (OuterView& v : result.outer_rejected) v.point = v.point == from ? to : v.point;
+  }
+  renamed_during_ba_.clear();
+  for (const OuterView& v : result.outer_rejected) {
+    const auto it = views_.find(v.point);
+    if (it == views_.end()) continue;
+    auto& views = it->second;
+    views.erase(std::remove_if(views.begin(), views.end(), [&](const OuterView& w) { return w.keyframe == v.keyframe; }),
+                views.end());
+    if (views.empty()) views_.erase(it);
+  }
   // Keyframe poses and the observations the optimization rejected.
   for (auto& optimized : result.keyframes) {
     for (auto& kf : keyframes_) {
@@ -749,6 +755,34 @@ void MonocularOdometry::maybeStartBa(OdometryResult* result) {
                   : std::unordered_set<int64_t>{keyframes_[0].index, keyframes_[1].index};
   job.max_keyframes = config_.max_keyframes;
   job.marginalize = config_.ba.enable_marginalization;
+  if (holdsOlderKeyframes()) {
+    // Older keyframes hold the window instead of the prior (docs/design/22_fixed_keyframes.md).
+    constexpr size_t kPerPoint = 10;
+    job.marginalize = false;
+    job.use_outer = true;
+    int observed = 0;
+    for (const auto& entry : views_) {
+      const auto& views = entry.second;
+      if (!job.map.count(entry.first)) continue;
+      // Spread over the time, the first one always.
+      const size_t n = std::min(views.size(), kPerPoint);
+      for (size_t k = 0; k < n; ++k) {
+        OuterView v = views[k * views.size() / n];
+        v.point = entry.first;
+        if (!job.outer.poses.count(v.keyframe)) {
+          Pose p;
+          if (!keyframePose(v.keyframe, &p)) continue;
+          job.outer.poses[v.keyframe] = p;
+        }
+        job.outer.views.push_back(v);
+        ++observed;
+      }
+    }
+    // Without enough of them the oldest keyframe of the window holds the rest.
+    constexpr int kHold = 60;
+    job.fixed.clear();
+    if (observed < kHold) job.fixed.insert(keyframes_.front().index);
+  }
   job.keep_observations = keepObservations();
   // The landmarks the window refers to; the others are no longer needed.
   if (!anchors_.empty()) {
@@ -1024,6 +1058,17 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       }
     }
   }
+  // --- The landmarks near here, also those no track has shown for a while: they add to the pose and to the
+  // decision whether it is lost.
+  bool local_confirms = false;
+  std::vector<LocalMatch> local_found;
+  if (usesLocalMap() && camera_ && !frame.keypoints.empty()) {
+    const auto local_start = std::chrono::steady_clock::now();
+    refreshLocalMap(ids);
+    local_confirms = refineWithLocalMap(frame, {ids, object, image, provisional, threshold}, &ok, &rvec, &tvec, &inliers,
+                                        &local_found, &result);
+    result.ms_local = since(local_start);
+  }
   result.pnp_inliers = static_cast<int>(inliers.size());
   // Provisional points are expected to turn into outliers once the camera translates, so
   // they count when they agree with the pose but not against it when they do not.
@@ -1033,6 +1078,10 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   const int judged = static_cast<int>(ids.size()) - (provisional_total - provisional_inliers);
   const double ratio = judged > 0 ? static_cast<double>(inliers.size()) / judged : 0.0;
   bool failed = !ok || result.pnp_inliers < config_.min_pnp_inliers || ratio < config_.min_inlier_ratio;
+  if (failed && ok && local_confirms && state_ == OdometryState::Tracking) {
+    failed = false;
+    result.local_saved = true;
+  }
   // End of probation: the map must have explained the images well on average.
   if (!failed && state_ == OdometryState::Probation) {
     probation_ratio_sum_ += ratio;
@@ -1111,7 +1160,15 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       for (size_t i = 0; i < ids.size(); ++i) {
         if (!is_inlier[i]) outliers.insert(ids[i]);
       }
-      seedFromDepth(frame, pose, outliers);
+      if (usesLocalMap()) {
+        std::unordered_set<int64_t> agreeing;
+        for (int i : inliers) agreeing.insert(ids[static_cast<size_t>(i)]);
+        retireWindow();
+        seedFromDepth(frame, pose, outliers);
+        resumePoints(agreeing);
+      } else {
+        seedFromDepth(frame, pose, outliers);
+      }
       if (reuseEnabled()) updateLandmarks(frame, keyframes_.back(), &result);
       result.event = OdometryEvent::Reanchored;
       result.has_pose = true;
@@ -1196,12 +1253,18 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       }
     }
   }
+  if (usesLocalMap() && !frame.keypoints.empty()) updateLocalMap(frame, pose, local_found, &result);
   pruneMap(alive);
 
   if (state_ == OdometryState::Probation && ++frames_since_init_ >= config_.probation_frames) {
     state_ = OdometryState::Tracking;
   }
   if (state_ == OdometryState::Tracking) {
+    last_motion_ns_ = -1;
+    if (has_last_good_ && last_good_timestamp_ns_ == last_frame_ns_) {
+      last_motion_ = compose(pose, inverse(last_good_pose_));
+      last_motion_ns_ = frame.timestamp_ns;
+    }
     has_last_good_ = true;
     last_good_pose_ = pose;
     last_good_timestamp_ns_ = frame.timestamp_ns;
@@ -1526,9 +1589,21 @@ void MonocularOdometry::pruneMap(const std::unordered_set<int64_t>& alive) {
     const bool keep = alive.count(it->first) ||
                       (!it->second.provisional && seen != newest_observation.end() &&
                        seen->second > it->second.marginalized_until);
-    if (!keep && ba_job_.valid()) removed_during_ba_.insert(it->first);
+    if (!keep) {
+      if (ba_job_.valid()) removed_during_ba_.insert(it->first);
+      if (usesLocalMap()) {
+        const bool in_window = seen != newest_observation.end();
+        if (in_window || views_.count(it->first)) {
+          retirePoint(it->first, it->second, in_window ? seen->second : views_.at(it->first).back().keyframe);
+        }
+        looks_.erase(it->first);
+      }
+      views_.erase(it->first);
+    }
     it = keep ? std::next(it) : map_.erase(it);
   }
+  for (auto it = views_.begin(); it != views_.end();) it = map_.count(it->first) ? std::next(it) : views_.erase(it);
+  limitRetired();
 }
 
 bool MonocularOdometry::mapRunningLow(int tracked, size_t features) const {
@@ -3220,8 +3295,24 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
   return true;
 }
 
+bool MonocularOdometry::holdsOlderKeyframes() const { return config_.fixed_older_keyframes && rgbd_ && rig_.single(); }
+
+bool MonocularOdometry::usesLocalMap() const { return config_.local_map_matching && rgbd_ && rig_.single(); }
+
+void MonocularOdometry::recordViews(const Keyframe& kf) {
+  if (!holdsOlderKeyframes() && !usesLocalMap()) return;
+  for (const auto& [id, observed] : kf.observations) {
+    const auto it = map_.find(id);
+    if (it == map_.end() || it->second.provisional) continue;
+    const auto depth = kf.depths.find(id);
+    views_[id].push_back({id, kf.index, static_cast<float>(observed.x()), static_cast<float>(observed.y()),
+                          depth != kf.depths.end() ? static_cast<float>(depth->second) : 0.0f});
+  }
+}
+
 void MonocularOdometry::retireKeyframe(const Keyframe& kf) {
   retired_keyframes_[kf.index] = kf.cam_from_world;
+  recordViews(kf);
   if (keepObservations()) storeObservations(kf.index, trackObservations(kf));
 }
 

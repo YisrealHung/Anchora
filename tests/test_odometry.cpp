@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -427,6 +428,7 @@ struct RgbdRun {
   std::vector<OdometryEvent> events;
   int last_segment = 0;
   TrajectorySegment estimate, truth;
+  std::map<int64_t, std::vector<KeyframeObservation>> stored;
 };
 
 // RGB-D run where frame `bad` has more than half of its observations moved to random
@@ -457,6 +459,7 @@ RgbdRun runWithBadFrame(const OdometryConfig& config, double depth_factor, int b
       run.truth.push_back(sequence.truth(i));
     }
   }
+  run.stored = odometry.storedObservations();
   return run;
 }
 
@@ -500,6 +503,28 @@ TEST(MonocularOdometry, RgbdReanchorsInsteadOfStartingANewSegment) {
   std::printf("[ odometry ] rgbd re-anchor: %zu poses, SE(3) ATE %.4f m (%.2f%%)\n", run.estimate.size(),
               e.ate_rmse_m, 100 * e.ate_rmse_m / e.length_m);
   EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
+}
+
+TEST(MonocularOdometry, ReanchoringStoresTheObservationsOfAKeyframeOnce) {
+  for (const bool local_map : {false, true}) {
+    OdometryConfig config = strictRatio();
+    config.local_map_matching = config.fixed_older_keyframes = local_map;
+    const RgbdRun run = runWithBadFrame(config, 1.0);
+    ASSERT_EQ(run.events.size(), 2u);
+    EXPECT_EQ(run.events[1], OdometryEvent::Reanchored);
+    size_t stored = 0;
+    for (const auto& [index, observations] : run.stored) {
+      std::set<int64_t> points;
+      for (const KeyframeObservation& o : observations) points.insert(o.point);
+      EXPECT_EQ(points.size(), observations.size()) << "keyframe " << index << ", local map " << local_map;
+      stored += observations.size();
+    }
+    EXPECT_GT(stored, 500u);
+    EvaluationOptions rigid;
+    rigid.with_scale = false;
+    const SegmentEvaluation e = evaluateSegment(run.estimate, run.truth, rigid);
+    EXPECT_LT(e.ate_rmse_m, 0.01 * e.length_m);
+  }
 }
 
 TEST(MonocularOdometry, RgbdWithoutReanchoringTheBadFrameStartsANewSegment) {
@@ -630,6 +655,20 @@ StampedPose outAndBack(int i) {
   return p;
 }
 
+// What a tracker does with setKeepKeypoints.
+void describeFeatures(TrackedFrame* frame) {
+  std::vector<cv::Point2f> pixels;
+  for (const auto& f : frame->features) pixels.push_back(f.pixel);
+  std::vector<bool> ok;
+  frame->keypoints = describeAt(frame->gray, pixels, &ok);
+  frame->keypoints_normalized.assign(pixels.size(), {NAN, NAN});
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    if (!ok[i]) continue;
+    frame->keypoints_normalized[i] = frame->features[i].normalized;
+    frame->features[i].keypoint = static_cast<int>(i);
+  }
+}
+
 struct ReuseRun {
   // By keyframe, as kept for the global bundle adjustment at the end of the run.
   std::map<int64_t, std::vector<KeyframeObservation>> stored;
@@ -647,6 +686,8 @@ struct ReuseRun {
   int stale = 0;
   size_t max_inactive = 0;
   int loops_closed = 0, loops_rejected = 0;
+  int merged = 0;                // local_map_matching: points found again under a new track
+  int most_older_keyframes = 0;  // fixed_older_keyframes: that held one window
   int online_ended = 0;  // background global bundle adjustments, applied or not
   MonocularOdometry::ReuseCounts counts;
   TrajectorySegment estimate, truth;
@@ -672,8 +713,12 @@ ReuseRun runWall(OdometryConfig config, const std::function<StampedPose(int)>& p
       wall.setTexture(52);
       swap_ns = pose.timestamp_ns;
     }
-    const OdometryResult r = odometry.process(wall.frame(pose));
+    TrackedFrame frame = wall.frame(pose);
+    if (odometry.usesLocalMap()) describeFeatures(&frame);
+    const OdometryResult r = odometry.process(frame);
     if (r.event == OdometryEvent::TrackingLost || r.event == OdometryEvent::InitializationRejected) ++run.lost;
+    run.merged += r.local_merged;
+    run.most_older_keyframes = std::max(run.most_older_keyframes, r.ba.outer_keyframes);
     if (r.has_pose) {
       run.estimate.push_back(worldFromCam(r.timestamp_ns, r.cam_from_world));
       run.truth.push_back(pose);
@@ -735,6 +780,42 @@ TEST(MonocularOdometry, MapReuseFindsLandmarksAgainOnTheWayBack) {
   EXPECT_GT(run.accepted_late, 100);  // the way back sees the first half of the wall again
   EXPECT_GE(run.correct, 0.98 * run.accepted);
   EXPECT_GE(run.correct_late, 0.98 * run.accepted_late);
+}
+
+TEST(MonocularOdometry, TheLocalMapFindsPointsAgainUnderTheirNewTracks) {
+  // Out and back: on the way back every point has a new track. Without the ORB landmarks and loops, only the local map
+  // can tell that it is an old one.
+  const auto run = [](bool older, bool local, bool fast, int swap = -1) {
+    OdometryConfig config = synchronous();
+    config.reuse_mode = "rgbd";
+    config.loop_closure = config.global_ba = false;
+    config.fixed_older_keyframes = older;
+    config.local_map_matching = local;
+    config.ba.fast_solver = fast;
+    const ReuseRun r = runWall(config, outAndBack, 240, swap);
+    EvaluationOptions rigid;
+    rigid.with_scale = false;
+    const double ate = evaluateSegment(r.estimate, r.truth, rigid).ate_rmse_m;
+    const double end = (r.estimate.back().p - r.estimate.front().p - (r.truth.back().p - r.truth.front().p)).norm();
+    std::printf("[ odometry ] out and back, older keyframes %d, local map %d, fast solver %d: %d points merged, at most %d older "
+                "keyframes, ATE %.4f m, end %.4f m, %d lost\n",
+                older, local, fast, r.merged, r.most_older_keyframes, ate, end, r.lost);
+    EXPECT_EQ(r.lost, 0);
+    return std::make_pair(r, ate);
+  };
+  const auto [plain, plain_ate] = run(false, false, false);
+  EXPECT_EQ(plain.merged, 0);
+  EXPECT_EQ(plain.most_older_keyframes, 0);
+  for (const bool fast : {false, true}) {
+    const auto [both, ate] = run(true, true, fast);
+    EXPECT_GT(both.merged, 150);
+    EXPECT_GT(both.most_older_keyframes, 5);
+    EXPECT_LT(ate, std::max(plain_ate, 0.005));
+  }
+  // With another texture on the way back there is nothing to be found again but what is still in view at the turn.
+  const auto [swapped, swapped_ate] = run(true, true, true, 120);
+  EXPECT_LT(swapped.merged, 20);
+  EXPECT_LT(swapped_ate, 0.02);
 }
 
 TEST(MonocularOdometry, MapReuseDoesNotFindLandmarksWhoseAppearanceChanged) {
@@ -892,6 +973,28 @@ TEST(MonocularOdometry, GlobalBaThinsOutTheObservationsEvenly) {
   EXPECT_LE(count(thinned), static_cast<size_t>(config.global_ba_max_observations));
   EXPECT_LT(thinned.stored.size(), all.stored.size());
   EXPECT_LE(longest, 2);
+}
+
+TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOffByDefaultAndForOneRgbdCamera) {
+  const auto off = [](const OdometryConfig& c) {
+    return !c.ba.fast_solver && !c.fixed_older_keyframes && !c.local_map_matching;
+  };
+  EXPECT_TRUE(off(OdometryConfig{}));
+  EXPECT_TRUE(off(monocularOdometryConfig()));
+  EXPECT_TRUE(off(loadOdometryConfig(std::string(ANCHORA_CONFIG_DIR) + "/odometry.yaml")));
+  const std::string path = ::testing::TempDir() + "fixed_keyframes.yaml";
+  std::ofstream(path) << "ba_fast_solver: true\nfixed_older_keyframes: true\nlocal_map_matching: true\n";
+  const OdometryConfig config = loadOdometryConfig(path);
+  EXPECT_TRUE(config.ba.fast_solver && config.fixed_older_keyframes && config.local_map_matching);
+
+  MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
+  EXPECT_FALSE(odometry.usesLocalMap());  // monocular
+  odometry.enableDepth(kinectNoise());
+  EXPECT_TRUE(odometry.usesLocalMap());
+  RigGeometry two;
+  two.cameras.resize(2);
+  odometry.setRig(two);
+  EXPECT_FALSE(odometry.usesLocalMap());
 }
 
 TEST(MonocularOdometry, GlobalBaSettingsAreReadFromTheFile) {
