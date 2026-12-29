@@ -11,6 +11,7 @@ Anchora 是只用 CPU 的即時 RGB-D 視覺里程計：輸入彩色與深度影
 | 單目 | 可用，沒有公尺尺度，精度不如 RGB-D |
 
 目前版本是 v0.9.0 預覽版。測試結果與未達標的項目見 [測試總報告](docs/validation/2026-12-27_test_report_v0.9.0.md)，版本差異見 [CHANGELOG.md](CHANGELOG.md)。
+試過哪些做法、採用或放棄的原因，見 [研究總表](docs/validation/2026-12-29_research_overview.md)。
 
 ## 核心想法
 
@@ -21,20 +22,20 @@ Anchora 是只用 CPU 的即時 RGB-D 視覺里程計：輸入彩色與深度影
 
 角點位置準，但軌跡斷了就接不回來；ORB 認得回來，但位置較粗。分工後，每一幀的位姿較準，地圖仍能長期重用。
 
-每一幀的追蹤也可以改用 ORB 描述子（`--tracker orb`，只支援 RGB-D）。預設是光流，因為實測的即時誤差較小，見[前端追蹤](#1-前端追蹤)。
+單台 RGB-D 時，軌跡斷掉的點也會在每一幀用描述子找回來，見[找回中斷的點](#找回中斷的點)。
 
 ## 系統架構
 
 ```mermaid
 flowchart TB
   A["彩色 + 深度影像"] --> B["KLT 光流追蹤，取特徵深度"]
-  B --> C["PnP 求位姿"]
+  B --> C["PnP 求位姿<br/>單台 RGB-D：找回中斷的點後再解一次"]
   C --> D["輸出位姿"]
   C -->|跟丟| R["用 ORB 地標重新定位"]
   C -->|關鍵幀| G["以深度建立地圖點"]
   G --> I["背景：ORB 地標地圖<br/>找回舊地標"]
   G --> J["背景：依地點找迴路"]
-  I -->|舊地標當錨點| H["背景：視窗 BA<br/>最近 10 個關鍵幀"]
+  I -->|舊地標當錨點| H["背景：視窗 BA<br/>最近 10 個關鍵幀＋固定的舊關鍵幀"]
   J -->|找到迴路| L["位姿圖修正"]
   L --> K["背景：全域 BA"]
   H --> M["更新地圖，下一幀使用"]
@@ -54,19 +55,7 @@ flowchart TB
 3. 先用 21 px 的大視窗找到位置，再用 9 px 的小視窗求精。大視窗會同時包到前景與背景，單獨使用會讓位移偏小、軌跡偏短。
 4. 反向再追一次，差超過 1 px 就剔除；再以對極幾何（USAC）剔除其餘的錯誤追蹤。
 
-**光流或 ORB，可以自己選**：設定檔寫 `tracker: klt` 或 `tracker: orb`，或執行時加 `--tracker orb`。
-ORB 每幀找約 1000 個特徵，用描述子和最近 10 幀的軌跡比對，中斷幾幀的點可以接回；後端完全相同。
-
-| 單台 RGB-D | 光流（預設） | ORB |
-| --- | --- | --- |
-| 即時誤差，TUM 六條 | **1.2–12.3 cm** | 光流的 1.1–2.0 倍 |
-| 修正後誤差，TUM 六條 | **1.1–5.7 cm** | 光流的 0.9–1.3 倍 |
-| 有跟丟的執行（`room_loop3` 前 2300 幀） | 40 次中 14 次 | 50 次中 14 次（每批差很多，差異不顯著） |
-| 每幀平均時間，單獨執行 | 11–15 ms | 12–13 ms |
-
-一般情況建議用光流。詳見[比較紀錄](docs/validation/2026-12-28_orb_tracker.md)。
-
-設計說明：[前端追蹤](docs/design/04_frontend_tracking.md)、[快速旋轉](docs/design/09_fast_rotation.md)、[ORB 追蹤](docs/design/21_orb_tracker.md)
+設計說明：[前端追蹤](docs/design/04_frontend_tracking.md)、[快速旋轉](docs/design/09_fast_rotation.md)
 
 ### 2. 深度與位姿
 
@@ -78,24 +67,42 @@ ORB 每幀找約 1000 個特徵，用描述子和最近 10 幀的軌跡比對，
 
 $$\sigma(z) = a + b z^2$$
 
-設計說明：[RGB-D](docs/design/10_rgbd.md)、[追蹤與關鍵幀](docs/design/06_tracking_and_keyframes.md)
+#### 找回中斷的點
+
+光流的點只要有一幀跟不上，軌跡就斷了。單台 RGB-D 時，每一幀還會：
+
+1. 記住每個點最後的 ORB 描述子、距離與觀看方向。軌跡斷掉後，點仍留在清單裡。
+2. 用剛算出的位姿把這些點投影到影像，在 8 px 內找描述子與深度都相符的特徵。
+3. 找到的點和光流的點一起重新求位姿。符合的點變多才採用，並接回原來的地圖點，不另建新的點。
+
+光流的點太少、但有 20 個以上找回的點支持時，不算跟丟。
+
+設計說明：[RGB-D](docs/design/10_rgbd.md)、[追蹤與關鍵幀](docs/design/06_tracking_and_keyframes.md)、[固定的舊關鍵幀與區域地圖比對](docs/design/22_fixed_keyframes.md)
 
 ### 3. 視窗 BA
 
 每次插入關鍵幀，就在背景同時調整最近 10 個關鍵幀的位姿與地圖點，讓下式最小：
 
-$$\sum \rho\left(\lVert f(\pi(RX+t)-x)\rVert^2\right) + \sum \rho\left(\left(\frac{z_{pred}-z}{\sigma(z)}\right)^2\right) + E_{prior} + E_{anchor}$$
+$$\sum \rho\left(\lVert f(\pi(RX+t)-x)\rVert^2\right) + \sum \rho\left(\left(\frac{z_{pred}-z}{\sigma(z)}\right)^2\right) + E_{old} + E_{anchor}$$
 
 | 項目 | 意思 |
 | --- | --- |
 | 第一項 | 重投影誤差：地圖點投影到影像，和實際看到的位置差多少像素 |
 | 第二項 | 深度誤差：預測的深度和量到的差幾個標準差。它讓尺度維持在公尺 |
-| $E_{prior}$ | 離開視窗的關鍵幀不直接丟掉，用 Schur 補濃縮成先驗 |
+| $E_{old}$ | 離開視窗的關鍵幀仍要發揮作用，做法見下 |
 | $E_{anchor}$ | 找回的舊地標應該留在原來的位置，見下一節 |
 
 $\rho$ 是 Huber 函數，降低離群值的影響。求解前會把原點移到視窗附近，否則離起點很遠時，一點點轉動就會讓整個視窗平移數十公分。
 
-設計說明：[視窗 BA](docs/design/07_sliding_window_ba.md)、[背景執行](docs/design/08_async_ba_and_robustness.md)
+**離開視窗的舊關鍵幀**（ $E_{old}$ ）有兩種做法：
+
+- **單台 RGB-D，沒有接 IMU 與輪子**：舊關鍵幀的位姿固定不動，但它們看過的點仍參與計算，每個點最多取 10 筆，平均分布在不同時間。
+  這樣長軌跡不會被切斷，漂移明顯較小：三條沒有調過參數的 TUM，即時誤差平均降為 0.63 倍。
+- **其他組合**：用 Schur 補濃縮成先驗（邊緣化）。新做法在這些組合還沒有量過，所以沒有啟用。
+
+第一種做法使用自己寫的求解器（Schur 補＋Levenberg–Marquardt），其他組合使用 Ceres，成本函數相同。
+
+設計說明：[固定的舊關鍵幀](docs/design/22_fixed_keyframes.md)、[視窗 BA](docs/design/07_sliding_window_ba.md)、[背景執行](docs/design/08_async_ba_and_robustness.md)
 
 ### 4. ORB 地標與錨定
 
@@ -172,30 +179,26 @@ $\alpha$ 不設成無限大，因為舊地標本身也有誤差。
 
 ### 精度與速度
 
-![TUM 六條序列的誤差](docs/validation/images/v0.9.0_tum.png)
-
 | 項目 | Anchora | ORB-SLAM3 v1.0 |
 | --- | --- | --- |
-| `fr1_xyz` | 1.2 cm | **1.0 cm** |
-| `fr1_desk` | 2.0 cm | **1.7 cm** |
-| `fr1_rpy` | **2.0 cm** | 2.3 cm |
-| `fr1_room` | **5.5 cm** | 8.0 cm |
-| `fr2_desk` | **1.4 cm** | 1.9 cm |
-| `fr3_long_office` | 1.9 cm | **1.1 cm** |
-| 每幀平均時間（實機錄影 `room_loop2`） | **10.1–10.3 ms** | 12.0–13.0 ms |
-| 每幀平均時間（實機錄影 `room_loop3`） | **10.2–10.4 ms** | 13.5–13.9 ms |
-| 有位姿的影像（`room_loop2`） | **89.9%** | 87.5% |
-| 有位姿的影像（`room_loop3`） | 99.6–100% | **100%** |
-| 有跟丟的執行（`room_loop3`） | 20 次中 8 次 | **11 次中 0 次** |
+| `fr1_xyz` | 1.0 cm | 1.0 cm |
+| `fr1_desk` | 1.9 cm | **1.7 cm** |
+| `fr1_rpy`（v0.9.0 的結果，新版未重測） | **2.0 cm** | 2.3 cm |
+| `fr1_room` | **5.6 cm** | 8.0 cm |
+| `fr2_desk` | **1.3 cm** | 1.9 cm |
+| `fr3_long_office` | 1.6 cm | **1.1 cm** |
+| 每幀平均時間（實機錄影 `room_loop2`） | 12.9–13.1 ms | 12.0–13.0 ms |
+| 每幀平均時間（實機錄影 `room_loop3`） | 13.7–14.2 ms | 13.5–13.9 ms |
+| 有位姿的影像（`room_loop2`） | **90.2%** | 87.5% |
+| 有跟丟的執行（`room_loop3`） | 15 次中 1 次 | 11 次中 0 次 |
 | 授權 | **Apache-2.0** | GPLv3 |
 
-- 精度各有勝負；Anchora 每幀較快，ORB-SLAM3 較不容易跟丟。
-- Anchora 在 `room_loop3` 跟丟都發生在急轉彎。追蹤在半秒內恢復，但會另開地圖，通常約 20 秒後才接回原地圖。原本 200 個特徵時 7 次全部跟丟。見 [跟丟次數](docs/validation/2026-12-28_more_features_default.md)。
-- 速度是電腦空著、單獨執行的結果（16 個邏輯核心，各 2 次）。同時跑 4 個程式時 Anchora 反而較慢，見 [速度比較](docs/validation/2026-12-28_more_features_default.md)。
-- 表與圖中的誤差是 v0.9.0（200 個特徵）的結果。改為 800 個後，依序為 1.1、2.0、（`fr1_rpy` 未重測）、5.6、1.3、1.7 cm，見 [A/B](docs/validation/2026-12-28_more_features_tum6.md)。
-- 數字是 TUM RGB-D 修正後軌跡的 ATE 中位數，SE(3) 對齊，兩者在同一台電腦、用同一個程式評估，但不是同一天執行。
+- 精度各有勝負，每幀時間相近。
+- 速度是電腦空著、單獨執行的結果（16 個邏輯核心，各 2 次）。電腦忙碌時 Anchora 變慢較多，同時跑 2 個程式時，`fr1_room` 有 11–24% 的影像超過 33 ms。見 [新預設值的驗證](docs/validation/2026-12-29_new_defaults.md)。
+- `room_loop3` 的跟丟次數來自不同批次，而且次數不多，不能說兩者有差別。
+- 誤差是 TUM RGB-D 修正後軌跡的 ATE 中位數，SE(3) 對齊。`fr1_room` 執行 12 次，其他各 3 次（[紀錄](docs/validation/2026-12-29_raco.md)的角點版）。兩者在同一台電腦、用同一個程式評估，但不是同一天執行。
 - 兩邊都沒有開 `-march=native`。ORB-SLAM3 官方預設有開，原廠設定下可能更快。
-- 以上是修正後的誤差。Anchora 當下拿到的即時誤差較大，這六條序列為 1.4–10.6 cm。
+- 以上是修正後的誤差。Anchora 當下拿到的即時誤差較大，表中五條重測的序列為 1.1–9.6 cm。
 - 在真實超市（146 m）兩者的誤差相近（1.85 m 與 2.1 m），但調整尺度後 ORB-SLAM3 的路線形狀明顯較準（0.4 m 對 1.75 m）。
 
 ### 做法的差異
@@ -203,10 +206,10 @@ $\alpha$ 不設成無限大，因為舊地標本身也有誤差。
 | | Anchora | ORB-SLAM3 |
 | --- | --- | --- |
 | 每幀的特徵 | Shi–Tomasi 角點，單台 RGB-D 最多 800 個 | ORB，約 1000 個 |
-| 每幀的對應 | KLT 光流，只對上一幀（可改用 ORB 描述子） | 描述子比對，對上一幀與局部地圖 |
+| 每幀的對應 | KLT 光流對上一幀；單台 RGB-D 再用描述子找回中斷的點 | 描述子比對，對上一幀與局部地圖 |
 | 位姿 | PnP + RANSAC，不依賴運動預測 | 從預測的位姿開始，只最佳化位姿 |
 | 局部最佳化範圍 | 依時間：最近 10 個關鍵幀 | 依內容：看到相同地方的關鍵幀 |
-| 舊資訊 | 濃縮成先驗，加上舊地標錨定 | 外圍關鍵幀固定不動，但參與計算 |
+| 舊資訊 | 單台 RGB-D：最近 10 個以外的關鍵幀固定不動，但參與計算；其他組合：濃縮成先驗。都加上舊地標錨定 | 外圍關鍵幀固定不動，但參與計算 |
 | 地圖點 | 兩組：光流用的點、ORB 地標 | 一組，所有工作共用 |
 | 找迴路 | 對所有地標比對描述子並投票，不需要詞彙表 | DBoW2 詞袋，需要詞彙表檔案 |
 | IMU | 鬆耦合，影像失效時接手 | 緊耦合，一起最佳化 |
@@ -215,10 +218,10 @@ $\alpha$ 不設成無限大，因為舊地標本身也有誤差。
 
 **各自適合的情況**
 
-- **Anchora**：需要低延遲、商用授權、多台 RGB-D，或要搭配輪子的機器人。
+- **Anchora**：需要商用授權、多台 RGB-D，或要搭配輪子的機器人。
 - **ORB-SLAM3**：需要緊耦合的視覺慣性、雙目或魚眼相機，而且能接受 GPLv3。
 
-ORB-SLAM3 的做法取自它的論文，沒有看原始碼。逐部分的說明見 [架構比較](docs/validation/2026-12-24_architecture_vs_orbslam3.md)。
+ORB-SLAM3 的做法取自它的論文（原始碼的接觸範圍見「授權與依據」）。逐部分的說明見 [架構比較](docs/validation/2026-12-24_architecture_vs_orbslam3.md)。
 
 ## 已知限制
 
@@ -344,7 +347,6 @@ ros2 launch anchora_ros anchora.launch.py rig:=rig.yaml anchora:=SOURCE_TREE cam
 | `--trajectory FILE` | 每幀當下的位姿（TUM 格式，`# segment N` 分段） |
 | `--refined-trajectory FILE` | 同樣的幀，改以參考關鍵幀的最終位姿重新組合（與離線系統的輸出方式相同） |
 | `--continuous-trajectory FILE` | 每幀當下的連續位姿：不受地圖修正影響，不會跳動，但會慢慢漂移（給控制器用） |
-| `--tracker klt\|orb` | 每幀的追蹤方法：光流（預設）或 ORB 描述子，只支援 RGB-D |
 | `--csv FILE` | 每幀分項耗時（前端各步驟、深度、PnP、關鍵幀、BA 合併） |
 | `--reuse-log FILE` | 關鍵幀的地標配對（含已知正確的對照組），用於離線檢查 |
 
@@ -353,6 +355,7 @@ ros2 launch anchora_ros anchora.launch.py rig:=rig.yaml anchora:=SOURCE_TREE cam
 
 | 參數 | 預設 | 說明 |
 | --- | --- | --- |
+| `ba_fast_solver`、`fixed_older_keyframes`、`local_map_matching` | 單台 RGB-D、沒有 IMU 與輪子時 true，其他 false | 專用求解器、固定的舊關鍵幀、每幀找回中斷的點。三個要一起開或一起關 |
 | `reuse_mode` | `anchor` | `off` / `rgbd`（只統計）/ `anchor`（地標錨定視窗 BA），只在 RGB-D 作用 |
 | `reuse_prior_weight` | 0.3 | 地標位置先驗的權重；負值表示固定不動 |
 | `orb_features` | 500 | 每個關鍵幀的 ORB 數量 |
@@ -399,7 +402,7 @@ include/anchora/io              網路攝影機、EuRoC、TUM、錄影
 include/anchora/frontend        網格角點、KLT 追蹤、對極 RANSAC、關鍵幀 ORB
 include/anchora/geometry        兩視圖幾何、旋轉工具
 include/anchora/initialization  單目初始化
-include/anchora/odometry        追蹤、關鍵幀、地圖、ORB 地標、重新定位
+include/anchora/odometry        追蹤、關鍵幀、地圖、ORB 地標、找回中斷的點、重新定位
 include/anchora/optimization    滑動視窗 BA 與邊緣化
 include/anchora/depth           深度處理與對齊
 include/anchora/evaluation      軌跡讀寫、對齊、ATE / RPE
@@ -420,7 +423,7 @@ Anchora 的流程依公開論文自行實作，主要參考：
 
 - **前端**：Shi–Tomasi 角點（1994）、金字塔 KLT（Lucas–Kanade 1981、Bouguet 2000）、前後向檢查（Kalal 2010）。
 - **位姿**：SQPnP（Terzakis & Lourakis 2020）、RANSAC（Fischler & Bolles 1981）。
-- **架構與地圖**：追蹤與建圖分開執行取自 PTAM（Klein & Murray 2007）；ORB 特徵（Rublee 2011）；用投影找回舊地標取自 ORB-SLAM 論文（Mur-Artal 2015）。
+- **架構與地圖**：追蹤與建圖分開執行取自 PTAM（Klein & Murray 2007）；ORB 特徵（Rublee 2011）；用投影找回舊地標、把外圍關鍵幀固定不動取自 ORB-SLAM 論文（Mur-Artal 2015）。
 - **最佳化**：Bundle Adjustment（Triggs 2000）、滑動視窗與邊緣化（Sibley 2010、OKVIS 2015、DSO 2018）。
 - **深度與 IMU**：深度雜訊模型（Nguyen 2012）、IMU 預積分（Forster 2017）。
 
@@ -428,7 +431,9 @@ Anchora 的流程依公開論文自行實作，主要參考：
 完整文獻列在各份[設計說明](docs/design/)。
 
 - KLT、SQPnP、RANSAC 與 ORB 的基本運算使用 OpenCV（Apache-2.0），非線性最佳化使用 Ceres（BSD-3-Clause）。
-- 參考 ORB-SLAM 時只看論文，沒有看原始碼。ORB-SLAM3（GPLv3）只當作外部評測對象，
+- 演算法依 ORB-SLAM 系列論文實作，沒有參考原始碼。目前找到唯一查過原始碼的紀錄，是 2026-12-24 排查評測問題：
+  看了 `Tracking.cc` 記錄影格時間附近的幾行，以及範例程式 `rgbd_tum.cc` 的修改差異，沒有用在 Anchora。
+- ORB-SLAM3（GPLv3）只當作外部評測對象，
   Anchora 不連結、不包含、不改寫它的程式碼，也不使用它的詞彙表 `ORBvoc.txt`。
 - `scripts/check_licenses.py` 檢查相依套件不得為 GPL / LGPL / AGPL，並檢查原始碼中疑似複製的文字；
   `setup_deps.ps1` 每次安裝後都會執行。新增相依套件時也要在 `THIRD_PARTY_NOTICES.md` 加上一列。

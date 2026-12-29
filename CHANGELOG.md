@@ -2,10 +2,13 @@
 
 ## 未發布
 
-- 單台 RGB-D 可選的後端改動，預設關閉、結果不變：離開視窗的關鍵幀以固定位姿繼續支撐視窗（`fixed_older_keyframes`）、
-  每幀找回軌跡已中斷的點（`local_map_matching`）、專用的視窗求解器（`ba_fast_solver`）。三個一起開時，三條沒調過參數的 TUM
-  即時誤差是 0.63 倍（光流）與 0.52 倍（ORB）；ORB 每幀時間的 p95 略超過上限，`fr1_room` 沒有改善，所以預設不變。
-  見 [設計說明 22](docs/design/22_fixed_keyframes.md) 與 [比較紀錄](docs/validation/2026-12-29_fixed_keyframes.md)。
+試過的做法與採用、放棄的原因，見 [研究總表](docs/validation/2026-12-29_research_overview.md)。
+
+- **單台 RGB-D（沒有接 IMU 與輪子）換了後端**：離開視窗的關鍵幀以固定位姿繼續支撐視窗（`fixed_older_keyframes`）、
+  每幀找回軌跡已中斷的點（`local_map_matching`）、專用的視窗求解器（`ba_fast_solver`）。三條沒調過參數的 TUM，
+  即時誤差平均是原本的 0.63 倍；`fr1_room` 沒有明顯改善。每幀平均由約 10 ms 增為 13–14 ms。要回到原本的做法，把這三個參數都設為 `false`。單目、多台相機、有 IMU 或輪子時不變。
+  見 [設計說明 22](docs/design/22_fixed_keyframes.md) 、[比較紀錄](docs/validation/2026-12-29_fixed_keyframes.md) 與 [新預設值的驗證](docs/validation/2026-12-29_new_defaults.md)。
+- 自己寫程式呼叫時，單台 RGB-D 的預設值要用 `rgbdOdometryConfig()` 取得，並呼叫 `tracker.setKeepKeypoints(odometry.usesLocalMap())`；`OdometryConfig{}` 維持原本的做法。
 - 移除用 ORB 描述子追蹤的選項（`tracker`、`--tracker`、前端設定的 `orb_*`）：六條 TUM 的即時誤差都比光流差，跟丟與速度也沒有優勢。
   光流的結果不變；關鍵幀的 ORB 特徵照舊。前端設定檔若寫了這些參數，要刪掉，否則會回報不認得的參數。
   見 [設計說明 21](docs/design/21_orb_tracker.md)。
