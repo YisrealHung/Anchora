@@ -91,6 +91,12 @@ OdometryConfig monocularOdometryConfig() {
   return c;
 }
 
+OdometryConfig rgbdOdometryConfig(size_t cameras, bool imu_or_wheels) {
+  OdometryConfig c;
+  if (cameras <= 1 && !imu_or_wheels) c.ba.fast_solver = c.fixed_older_keyframes = c.local_map_matching = true;
+  return c;
+}
+
 OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig& defaults) {
   OdometryConfig c = defaults;
   const std::map<std::string, std::function<void(const YAML::Node&)>> fields = {

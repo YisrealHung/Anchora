@@ -283,7 +283,8 @@ int main(int argc, char** argv) {
     if (rig_source) rig_tracker = std::make_unique<RigTracker>(frontend_config, rig_cameras);
     std::vector<ImageFrame> rig_images;
     tracker.setRollingShutterReadout(readout_s);
-    const OdometryConfig odometry_defaults = mode == Mode::Mono ? monocularOdometryConfig() : OdometryConfig{};
+    const OdometryConfig odometry_defaults = mode == Mode::Mono ? monocularOdometryConfig()
+                                                                : rgbdOdometryConfig(rig_cameras.size(), use_imu || use_wheels);
     MonocularOdometry odometry(
         args.has("odometry-config") ? loadOdometryConfig(args.get("odometry-config"), odometry_defaults)
                                     : odometry_defaults,

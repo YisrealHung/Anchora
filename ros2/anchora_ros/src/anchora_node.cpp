@@ -114,8 +114,10 @@ class AnchoraNode : public rclcpp::Node {
     const FrontendConfig frontend_config = frontend.empty() ? frontend_defaults : loadFrontendConfig(frontend, frontend_defaults);
     tracker_ = std::make_unique<RigTracker>(frontend_config, cameras_);
     const ResolvedCalibration& first = cameras_[0].calibration;
+    use_wheels_ = declare_parameter<bool>("use_wheels", false);
+    const OdometryConfig odometry_defaults = rgbdOdometryConfig(cameras_.size(), use_imu_ || use_wheels_);
     odometry_ = std::make_unique<MonocularOdometry>(
-        config.empty() ? OdometryConfig{} : loadOdometryConfig(config, OdometryConfig{}), InitializerConfig{},
+        config.empty() ? odometry_defaults : loadOdometryConfig(config, odometry_defaults), InitializerConfig{},
         first.camera->fx());
     odometry_->enableDepth(*first.depth);
     if (cameras_.size() > 1) odometry_->setRig(rigGeometry(cameras_), rigImaging(cameras_));
@@ -124,7 +126,6 @@ class AnchoraNode : public rclcpp::Node {
       tracker_->setBlindCheck(true);
       imu_offset_ns_ = std::llround(first.imu->time_offset_s * 1e9);
     }
-    use_wheels_ = declare_parameter<bool>("use_wheels", false);
     if (use_wheels_) odometry_->useWheels();
     odometry_->setCamera(first.camera);
     tracker_->setKeepKeypoints(odometry_->usesLocalMap());

@@ -975,17 +975,24 @@ TEST(MonocularOdometry, GlobalBaThinsOutTheObservationsEvenly) {
   EXPECT_LE(longest, 2);
 }
 
-TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOffByDefaultAndForOneRgbdCamera) {
+TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOnForOneRgbdCameraAlone) {
   const auto off = [](const OdometryConfig& c) {
     return !c.ba.fast_solver && !c.fixed_older_keyframes && !c.local_map_matching;
   };
   EXPECT_TRUE(off(OdometryConfig{}));
   EXPECT_TRUE(off(monocularOdometryConfig()));
-  EXPECT_TRUE(off(loadOdometryConfig(std::string(ANCHORA_CONFIG_DIR) + "/odometry.yaml")));
-  const std::string path = ::testing::TempDir() + "fixed_keyframes.yaml";
-  std::ofstream(path) << "ba_fast_solver: true\nfixed_older_keyframes: true\nlocal_map_matching: true\n";
-  const OdometryConfig config = loadOdometryConfig(path);
+  EXPECT_TRUE(off(rgbdOdometryConfig(2)));
+  EXPECT_TRUE(off(rgbdOdometryConfig(1, true)));
+  const OdometryConfig config = rgbdOdometryConfig();
   EXPECT_TRUE(config.ba.fast_solver && config.fixed_older_keyframes && config.local_map_matching);
+  // The file of the defaults leaves them as they are for the sensors in use.
+  const std::string defaults = std::string(ANCHORA_CONFIG_DIR) + "/odometry.yaml";
+  EXPECT_TRUE(off(loadOdometryConfig(defaults)));
+  const OdometryConfig kept = loadOdometryConfig(defaults, rgbdOdometryConfig());
+  EXPECT_TRUE(kept.ba.fast_solver && kept.fixed_older_keyframes && kept.local_map_matching);
+  const std::string path = ::testing::TempDir() + "fixed_keyframes.yaml";
+  std::ofstream(path) << "ba_fast_solver: false\nfixed_older_keyframes: false\nlocal_map_matching: false\n";
+  EXPECT_TRUE(off(loadOdometryConfig(path, rgbdOdometryConfig())));
 
   MonocularOdometry odometry(config, InitializerConfig{}, kFocal);
   EXPECT_FALSE(odometry.usesLocalMap());  // monocular

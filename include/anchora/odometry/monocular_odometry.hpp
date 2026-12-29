@@ -72,7 +72,7 @@ struct OdometryConfig {
   // min_inlier_ratio or more disables it.
   double rgbd_min_inlier_ratio = 0.35;
   BaConfig ba;
-  // One RGB-D camera (docs/design/22_fixed_keyframes.md), off by default. Keyframes that have left the window hold
+  // One RGB-D camera (docs/design/22_fixed_keyframes.md), on with rgbdOdometryConfig(). Keyframes that have left the window hold
   // the points they saw, at their fixed poses, instead of the marginalization prior.
   bool fixed_older_keyframes = false;
   // One RGB-D camera: points whose track has ended are searched for in every frame, by descriptor around the place
@@ -256,6 +256,11 @@ struct OdometryConfig {
 // back (docs/validation/2026-11-02_landmark_cull.md). RGB-D has depth for the scale and keeps the
 // plain defaults.
 OdometryConfig monocularOdometryConfig();
+
+// The defaults for RGB-D odometry with this many cameras. One camera without an IMU or wheels turns on ba.fast_solver,
+// fixed_older_keyframes and local_map_matching (docs/validation/2026-12-29_fixed_keyframes.md); the other combinations
+// have not been measured with them.
+OdometryConfig rgbdOdometryConfig(size_t cameras = 1, bool imu_or_wheels = false);
 
 // Reads the keys present in a YAML file over `defaults`; unknown keys are an error.
 OdometryConfig loadOdometryConfig(const std::string& path, const OdometryConfig& defaults = OdometryConfig{});

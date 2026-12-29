@@ -1,6 +1,7 @@
-# 設計說明 22：固定的舊關鍵幀與區域地圖比對（可選）
+# 設計說明 22：固定的舊關鍵幀與區域地圖比對
 
-狀態：已實作，預設關閉。只支援單台 RGB-D；其他組合會忽略這兩個開關。
+狀態：已實作。**單台 RGB-D、沒有接 IMU 與輪子時預設開啟**（2026-12-29 起）；接了 IMU 或輪子時預設關閉，因為還沒有量過。
+多台相機與單目會忽略後兩個開關。
 依據：下列公開論文；未參考任何 GPL 專案原始碼。
 實測：[固定的舊關鍵幀](../validation/2026-12-29_fixed_keyframes.md)。
 
@@ -12,23 +13,23 @@
 
 ## 開關
 
-寫在里程計設定檔，用 `--odometry-config`（ROS 2 節點用參數 `odometry_config`）指定：
+要關閉時，寫在里程計設定檔，用 `--odometry-config`（ROS 2 節點用參數 `odometry_config`）指定：
 
 ```yaml
-ba_fast_solver: true
-fixed_older_keyframes: true
-local_map_matching: true
+ba_fast_solver: false
+fixed_older_keyframes: false
+local_map_matching: false
 ```
 
-| 開關 | 預設 | 作用 |
-| --- | --- | --- |
-| `ba_fast_solver` | `false` | 視窗最佳化改用專用的求解器，成本函數相同。單台相機都可用，含單目 |
-| `fixed_older_keyframes` | `false` | 舊關鍵幀以固定位姿參與視窗最佳化，取代邊緣化（此時 `enable_marginalization` 沒有作用） |
-| `local_map_matching` | `false` | 每幀尋找軌跡已中斷的點，找到就接回原來的點 |
+| 開關 | 作用 |
+| --- | --- |
+| `ba_fast_solver` | 視窗最佳化改用專用的求解器，成本函數相同。單台相機都可用，含單目 |
+| `fixed_older_keyframes` | 舊關鍵幀以固定位姿參與視窗最佳化，取代邊緣化（此時 `enable_marginalization` 沒有作用） |
+| `local_map_matching` | 每幀尋找軌跡已中斷的點，找到就接回原來的點 |
 
 **三個一起開才有正式比較過。** 只加後兩項、不加快速求解器時，`fr1_desk` 的光流在單次開發測試中反而變差。
 
-自己寫程式呼叫時，要在 `setCamera` 之後加一行 `tracker->setKeepKeypoints(odometry.usesLocalMap())`，否則找不到任何點。
+自己寫程式呼叫時，用 `rgbdOdometryConfig()` 取得預設值（`OdometryConfig{}` 仍是全關），並在 `setCamera` 之後加一行 `tracker->setKeepKeypoints(odometry.usesLocalMap())`，否則找不到任何點。
 `anchora_run` 與 ROS 2 節點已經加好。
 
 ## 一、固定的舊關鍵幀
@@ -73,10 +74,10 @@ Levenberg-Marquardt，導數用解析式；每個點用自己的 3×3 區塊消�
 - `OlderKeyframesHoldTheWindow`：整個視窗偏 6 cm，只有舊關鍵幀能拉回來；錯的舊觀測會被挑出。
 - `TheLocalMapFindsPointsAgainUnderTheirNewTracks`：來回走一趟，回程的點接回舊點；換了紋理就不接。
 - `ReanchoringStoresTheObservationsOfAKeyframeOnce`：重新定錨時，觀測只存一次。
-- `KeepingTheKeypointsDoesNotChangeTheTracks`、`TheFixedKeyframeSwitchesAreOffByDefaultAndForOneRgbdCamera`。
+- `KeepingTheKeypointsDoesNotChangeTheTracks`、`TheFixedKeyframeSwitchesAreOnForOneRgbdCameraAlone`。
 
-把三個開關改成預設開啟時，`RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike` 會失敗。它故意關掉迴路檢查，要求錯誤的迴路把地圖拉歪；
-舊觀測推翻了那個迴路，前提不成立。預設關閉時不受影響，所以測試沒有改；要改預設值時再改寫。
+把測試用的 `OdometryConfig{}` 也改成全開時，`RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike` 會失敗。它故意關掉迴路檢查，要求錯誤的迴路把地圖拉歪；
+舊觀測推翻了那個迴路，前提不成立。這個測試檢查的是迴路檢查本身，所以維持全關。
 
 ## 參考文獻
 
