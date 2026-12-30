@@ -59,12 +59,18 @@ double WindowSolver::cost(const std::vector<State>& pose, const std::vector<Eige
     }
     for (const View& v : p.views) {
       const State& T = pose[static_cast<size_t>(v.pose)];
-      const Eigen::Vector3d q = T.R * X[i] + T.t;
+      Eigen::Vector3d q = T.R * X[i] + T.t;
+      double focal = focal_;
+      if (v.camera > 0) {
+        const RigCamera& camera = rig_->cameras[static_cast<size_t>(v.camera)];
+        q = camera.cam_from_ref.apply(q);
+        focal = camera.focal_px;
+      }
       if (q.z() < 1e-6) {
         sum += 1e6;
         continue;
       }
-      const double r0 = focal_ * (q.x() / q.z() - v.x), r1 = focal_ * (q.y() / q.z() - v.y);
+      const double r0 = focal * (q.x() / q.z() - v.x), r1 = focal * (q.y() / q.z() - v.y);
       sum += loss(r0 * r0 + r1 * r1);
       if (v.inv_sigma > 0.0) {
         const double r = (q.z() - v.depth) * v.inv_sigma;
@@ -113,12 +119,15 @@ WindowSolver::Summary WindowSolver::solve(int max_iterations) {
         for (const View& v : p.views) {
           const size_t k = at++;
           const State& T = pose[static_cast<size_t>(v.pose)];
-          const Eigen::Vector3d RX = T.R * X[i], q = RX + T.t;
+          const Eigen::Vector3d RX = T.R * X[i];
+          const RigCamera* const camera = v.camera > 0 ? &rig_->cameras[static_cast<size_t>(v.camera)] : nullptr;
+          const Eigen::Vector3d q = camera ? camera->cam_from_ref.apply(RX + T.t) : Eigen::Vector3d(RX + T.t);
+          const double focal = camera ? camera->focal_px : focal_;
           const int col = column_[static_cast<size_t>(v.pose)];
           column[k] = col;
           const double iz = 1.0 / std::max(q.z(), 1e-6), x = q.x() * iz, y = q.y() * iz;
-          const double r0 = focal_ * (x - v.x), r1 = focal_ * (y - v.y);
-          const double w = weight(r0 * r0 + r1 * r1), a = focal_ * iz;
+          const double r0 = focal * (x - v.x), r1 = focal * (y - v.y);
+          const double w = weight(r0 * r0 + r1 * r1), a = focal * iz;
           // Information of q: w * Jq^T Jq with Jq = a [1 0 -x; 0 1 -y].
           Eigen::Matrix3d Q;
           const double wa = w * a * a;
@@ -128,6 +137,11 @@ WindowSolver::Summary WindowSolver::solve(int max_iterations) {
             const double r = (q.z() - v.depth) * v.inv_sigma, wd = weight(r * r);
             Q(2, 2) += wd * v.inv_sigma * v.inv_sigma;
             g.z() += wd * v.inv_sigma * r;
+          }
+          if (camera) {  // from this camera's axes to those of the reference, whose pose is solved for
+            const Eigen::Matrix3d& C = camera->cam_from_ref.R;
+            Q = (C.transpose() * Q * C).eval();
+            g = (C.transpose() * g).eval();
           }
           const Eigen::Matrix3d QR = Q * T.R;
           if (!p.constant) {

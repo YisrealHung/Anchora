@@ -26,6 +26,8 @@ FrontendConfig rgbdFrontendConfig(size_t cameras) {
     // Both together: at 15 px there is no room for more features.
     c.max_features = 800;
     c.min_distance_px = 7.0;
+  } else if (cameras > 2) {
+    c.max_features = 140;  // of each: with more, four cameras cannot keep up with 30 Hz on eight threads
   }
   return c;
 }

@@ -248,7 +248,7 @@ void WindowOptimizer::solveWithCeres(Window* window, BaStats* stats) const {
 }
 
 void WindowOptimizer::solveFast(Window* window, BaStats* stats) const {
-  WindowSolver solver(focal_px_, config_.huber_px);
+  WindowSolver solver(focal_px_, config_.huber_px, &rig_);
   std::unordered_map<int64_t, int> slot, outer_slot;
   for (auto& [index, pose] : window->poses) slot[index] = solver.addPose(&pose, window->fixed.count(index) > 0);
   for (auto& [index, pose] : window->outer_poses) outer_slot[index] = solver.addPose(&pose, true);
@@ -264,9 +264,9 @@ void WindowOptimizer::solveFast(Window* window, BaStats* stats) const {
     points[i].position = &window->points.at(order[i]);
     points[i].constant = window->count.at(order[i]) < 2;
   }
-  const auto view = [&](int pose, double x, double y, double depth) {
+  const auto view = [&](int pose, int camera, double x, double y, double depth) {
     const bool measured = config_.use_depth && depth > 0.0;
-    return WindowSolver::View{pose, x, y, depth, measured ? 1.0 / depthSigma(depth, 0) : 0.0};
+    return WindowSolver::View{pose, x, y, depth, measured ? 1.0 / depthSigma(depth, camera) : 0.0, camera};
   };
   const auto residuals = [](const WindowSolver::View& v) { return v.inv_sigma > 0.0 ? 2 : 1; };
   for (const auto& kf : window->keyframes) {
@@ -274,7 +274,7 @@ void WindowOptimizer::solveFast(Window* window, BaStats* stats) const {
       const auto it = at.find(id);
       if (it == at.end() || !usable(kf, window->map.at(id))) continue;
       const auto depth = kf.depths.find(id);
-      const auto v = view(slot.at(kf.index), observed.x(), observed.y(), depth != kf.depths.end() ? depth->second : 0.0);
+      const auto v = view(slot.at(kf.index), cameraOfTrack(id), observed.x(), observed.y(), depth != kf.depths.end() ? depth->second : 0.0);
       points[it->second].views.push_back(v);
       stats->residuals += residuals(v);
     }
@@ -285,7 +285,7 @@ void WindowOptimizer::solveFast(Window* window, BaStats* stats) const {
       const auto it = at.find(o.point);
       const auto pose = outer_slot.find(o.keyframe);
       if (it == at.end() || pose == outer_slot.end()) continue;
-      const auto v = view(pose->second, o.x, o.y, o.depth);
+      const auto v = view(pose->second, cameraOfTrack(o.point), o.x, o.y, o.depth);
       points[it->second].views.push_back(v);
       stats->outer_residuals += residuals(v);
       used.insert(o.keyframe);
@@ -300,7 +300,9 @@ void WindowOptimizer::solveFast(Window* window, BaStats* stats) const {
       for (const auto& [id, observed] : kf.landmark_observations) {
         if (!window->anchors->count(id)) continue;
         const auto depth = kf.landmark_depths.find(id);
-        const auto v = view(slot.at(kf.index), observed.x(), observed.y(), depth != kf.landmark_depths.end() ? depth->second : 0.0);
+        const auto seen_by = kf.landmark_cameras.find(id);
+        const int camera = seen_by != kf.landmark_cameras.end() ? seen_by->second : 0;
+        const auto v = view(slot.at(kf.index), camera, observed.x(), observed.y(), depth != kf.landmark_depths.end() ? depth->second : 0.0);
         seen[id].push_back(v);
         stats->landmark_residuals += residuals(v);
       }
@@ -347,6 +349,47 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   auto& points = window.points;
   for (const auto& kf : keyframes) poses[kf.index] = poseToVector(toLocal(kf.cam_from_world));
 
+  // An observation of a point behind its camera cannot be right. With Ceres one of them makes the whole solve
+  // fail, with the fast solver it pulls at the poses.
+  const auto behind = [&](int camera, const Pose& pose, const Eigen::Vector3d& point) {
+    return !(rig_.camFromWorld(camera, pose).apply(point).z() >= kMinDepthM);
+  };
+  for (auto& kf : keyframes) {
+    for (auto it = kf.observations.begin(); it != kf.observations.end();) {
+      const auto point = map.find(it->first);
+      if (point != map.end() && usable(kf, point->second) &&
+          behind(cameraOfTrack(it->first), kf.cam_from_world, point->second.position)) {
+        kf.depths.erase(it->first);
+        it = kf.observations.erase(it);
+        ++stats.removed_observations;
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = kf.landmark_observations.begin(); anchors && it != kf.landmark_observations.end();) {
+      const auto anchor = anchors->find(it->first);
+      const auto camera = kf.landmark_cameras.find(it->first);
+      if (anchor != anchors->end() && behind(camera != kf.landmark_cameras.end() ? camera->second : 0, kf.cam_from_world,
+                                             anchor->second.position)) {
+        kf.landmark_depths.erase(it->first);
+        it = kf.landmark_observations.erase(it);
+        ++stats.removed_observations;
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (outer) {
+    const auto wrong = std::stable_partition(outer->views.begin(), outer->views.end(), [&](const OuterView& v) {
+      const auto point = map.find(v.point);
+      const auto pose = outer->poses.find(v.keyframe);
+      return point == map.end() || pose == outer->poses.end() ||
+             !behind(cameraOfTrack(v.point), pose->second, point->second.position);
+    });
+    outer->rejected.insert(outer->rejected.end(), wrong, outer->views.end());
+    outer->views.erase(wrong, outer->views.end());
+  }
+
   // Usable observations per point decide whether the point can move this time.
   for (const auto& kf : keyframes) {
     for (const auto& entry : kf.observations) {
@@ -367,7 +410,7 @@ BaStats WindowOptimizer::optimize(std::deque<Keyframe>& keyframes, std::unordere
   }
   for (const auto& entry : count) points[entry.first] = map.at(entry.first).position - origin_;
 
-  if (config_.fast_solver && rig_.single()) {
+  if (config_.fast_solver) {
     solveFast(&window, &stats);
   } else {
     solveWithCeres(&window, &stats);

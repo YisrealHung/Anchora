@@ -4,6 +4,7 @@
 #include "anchora/calibration/rig_io.hpp"
 
 #include <Eigen/LU>
+#include <opencv2/core/utility.hpp>
 
 #include <algorithm>
 #include <future>
@@ -107,6 +108,9 @@ RigTracker::RigTracker(const FrontendConfig& config, const std::vector<RigCamera
     cameras_.push_back(std::move(camera));
   }
   setBlindCheck(cameras_.size() > 1);
+  // Every camera has a thread of its own. OpenCV's would only compete with them, most of all while they wait for work.
+  // With two there is still room for both.
+  if (cameras_.size() > 2) cv::setNumThreads(1);
 }
 
 TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {

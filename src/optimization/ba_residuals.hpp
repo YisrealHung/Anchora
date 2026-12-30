@@ -10,6 +10,10 @@
 
 namespace anchora {
 
+// An observation closer than this (or behind the camera) cannot be right, and the reprojection
+// residual is undefined behind the camera: one at the start would make the whole solve fail.
+constexpr double kMinDepthM = 0.1;
+
 // Pixel reprojection error of a world point in a keyframe; pose = [angle-axis, t].
 struct ReprojectionError {
   ReprojectionError(const Eigen::Vector2d& observed, double focal) : observed_(observed), focal_(focal) {}

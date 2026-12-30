@@ -19,9 +19,6 @@ namespace {
 
 using Vector6d = Eigen::Matrix<double, 6, 1>;
 
-// An observation closer than this (or behind the camera) cannot be right, and the reprojection
-// residual is undefined behind the camera: one at the start would make the whole solve fail.
-constexpr double kMinDepthM = 0.1;
 // Neighbouring keyframes that share fewer points than this are tied by their current relative pose.
 // The tie is soft: it only has to keep poses from floating, the measurements should decide.
 constexpr int kMinSharedPoints = 15;

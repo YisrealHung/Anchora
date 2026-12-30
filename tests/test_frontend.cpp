@@ -53,7 +53,9 @@ std::map<int64_t, cv::Point2f> byId(const TrackedFrame& frame) {
 TEST(FrontendConfig, OnlyOneRgbdCameraTracksMoreFeatures) {
   EXPECT_EQ(rgbdFrontendConfig().max_features, 800);
   EXPECT_EQ(rgbdFrontendConfig().min_distance_px, 7.0);
-  for (const FrontendConfig& c : {monocularFrontendConfig(), rgbdFrontendConfig(2), rgbdFrontendConfig(4)}) {
+  EXPECT_EQ(rgbdFrontendConfig(4).max_features, 140);
+  EXPECT_EQ(rgbdFrontendConfig(4).min_distance_px, 15.0);
+  for (const FrontendConfig& c : {monocularFrontendConfig(), rgbdFrontendConfig(2)}) {
     EXPECT_EQ(c.max_features, 200);
     EXPECT_EQ(c.min_distance_px, 15.0);
   }
@@ -75,7 +77,7 @@ TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   EXPECT_EQ(file.fb_threshold_px, want.fb_threshold_px);
   // The Orbbec file only switches CLAHE on: the number of features follows the number of cameras.
   EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", want).max_features, 800);
-  EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", rgbdFrontendConfig(4)).max_features, 200);
+  EXPECT_EQ(loadFrontendConfig(dir + "/frontend_orbbec.yaml", rgbdFrontendConfig(4)).max_features, 140);
 }
 
 // The smaller spacing leaves room for them.

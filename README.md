@@ -50,7 +50,7 @@ flowchart TB
 
 ### 1. 前端追蹤
 
-1. 影像切成 8×6 格，每格補上 Shi–Tomasi 角點，讓特徵分布均勻。單台 RGB-D 最多 800 個；單目與多台 RGB-D 每台最多 200 個。
+1. 影像切成 8×6 格，每格補上 Shi–Tomasi 角點，讓特徵分布均勻。單台 RGB-D 最多 800 個；單目與兩台 RGB-D 每台最多 200 個，三台以上每台最多 140 個。
 2. 用上一刻的角速度（有 IMU 時用陀螺儀）預測特徵會移到哪裡，再以金字塔 KLT 追蹤。
 3. 先用 21 px 的大視窗找到位置，再用 9 px 的小視窗求精。大視窗會同時包到前景與背景，單獨使用會讓位移偏小、軌跡偏短。
 4. 反向再追一次，差超過 1 px 就剔除；再以對極幾何（USAC）剔除其餘的錯誤追蹤。
@@ -100,7 +100,7 @@ $\rho$ 是 Huber 函數，降低離群值的影響。求解前會把原點移到
   這樣長軌跡不會被切斷，漂移明顯較小：三條沒有調過參數的 TUM，即時誤差平均降為 0.63 倍。
 - **其他組合**：用 Schur 補濃縮成先驗（邊緣化）。新做法在這些組合還沒有量過，所以沒有啟用。
 
-第一種做法使用自己寫的求解器（Schur 補＋Levenberg–Marquardt），其他組合使用 Ceres，成本函數相同。
+沒有 IMU 與輪子的 RGB-D 或雙目，不論幾台相機，都使用自己寫的求解器（Schur 補＋Levenberg–Marquardt）；其他組合使用 Ceres。兩者的成本函數相同。
 
 設計說明：[固定的舊關鍵幀](docs/design/22_fixed_keyframes.md)、[視窗 BA](docs/design/07_sliding_window_ba.md)、[背景執行](docs/design/08_async_ba_and_robustness.md)
 
@@ -355,7 +355,8 @@ ros2 launch anchora_ros anchora.launch.py rig:=rig.yaml anchora:=SOURCE_TREE cam
 
 | 參數 | 預設 | 說明 |
 | --- | --- | --- |
-| `ba_fast_solver`、`fixed_older_keyframes`、`local_map_matching` | 單台 RGB-D、沒有 IMU 與輪子時 true，其他 false | 專用求解器、固定的舊關鍵幀、每幀找回中斷的點。三個要一起開或一起關 |
+| `ba_fast_solver` | RGB-D、沒有 IMU 與輪子時 true，其他 false | 專用求解器，1–4 台相機都可用 |
+| `fixed_older_keyframes`、`local_map_matching` | 單台 RGB-D、沒有 IMU 與輪子時 true，其他 false | 固定的舊關鍵幀、每幀找回中斷的點。單台時三個要一起開或一起關 |
 | `reuse_mode` | `anchor` | `off` / `rgbd`（只統計）/ `anchor`（地標錨定視窗 BA），只在 RGB-D 作用 |
 | `reuse_prior_weight` | 0.3 | 地標位置先驗的權重；負值表示固定不動 |
 | `orb_features` | 500 | 每個關鍵幀的 ORB 數量 |

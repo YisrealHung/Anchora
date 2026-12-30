@@ -10,7 +10,7 @@
 
 namespace anchora {
 
-// Levenberg-Marquardt for the sliding window of one camera, on the same cost as the Ceres problem of WindowOptimizer:
+// Levenberg-Marquardt for the sliding window of one camera or a rig, on the same cost as the Ceres problem of WindowOptimizer:
 // reprojection and depth errors with a Huber loss each, point priors, and the marginalization prior. Analytic
 // derivatives; every point is eliminated by its own 3x3 block and the poses that are left are solved densely, which
 // takes a fraction of Ceres' time for ten poses and a few thousand points (docs/design/22_fixed_keyframes.md).
@@ -22,6 +22,7 @@ class WindowSolver {
     double x = 0.0, y = 0.0;  // normalized coordinates
     double depth = 0.0;
     double inv_sigma = 0.0;  // of the depth; 0: no depth
+    int camera = 0;          // of the rig
   };
   struct Point {
     Eigen::Vector3d* position = nullptr;  // start value and result
@@ -36,7 +37,9 @@ class WindowSolver {
     double initial_cost = 0.0, final_cost = 0.0;
   };
 
-  WindowSolver(double focal_px, double huber_px) : focal_(focal_px), huber_(huber_px) {}
+  // `rig` may be empty: one camera. It must outlive solve().
+  WindowSolver(double focal_px, double huber_px, const RigGeometry* rig = nullptr)
+      : focal_(focal_px), huber_(huber_px), rig_(rig) {}
 
   // Angle-axis and translation (poseToVector), start value and result. Returns its index for View::pose.
   int addPose(Vector6d* pose, bool constant);
@@ -56,6 +59,7 @@ class WindowSolver {
   Eigen::VectorXd priorResidual(const std::vector<State>& poses, Eigen::MatrixXd* jacobian) const;
 
   double focal_, huber_;
+  const RigGeometry* rig_;
   std::vector<Vector6d*> poses_;
   std::vector<int> column_;  // of each pose among the variable ones; -1: constant
   int variable_poses_ = 0;

@@ -15,37 +15,49 @@ namespace {
 // first + 1, ... Both patches are taken without their mean: the exposures may differ.
 void correlateRow(const cv::Mat& a, const cv::Mat& b, int x, int y, int radius, int first, int count,
                   std::vector<float>* scores) {
-  const int side = 2 * radius + 1;
+  const int side = 2 * radius + 1, width = count + side - 1;
   const auto n = static_cast<float>(side * side);
-  std::vector<float> patch;
-  patch.reserve(static_cast<size_t>(side * side));
-  float sum = 0.0f, squares = 0.0f;
+  // Whole numbers, and all places at once for each pixel of the patch: several times faster than place by place.
+  thread_local std::vector<int> cross, sums, squares;
+  cross.assign(static_cast<size_t>(count), 0);
+  sums.assign(static_cast<size_t>(width), 0);
+  squares.assign(static_cast<size_t>(width), 0);
+  int sum = 0, square = 0;
   for (int dy = -radius; dy <= radius; ++dy) {
     const uchar* row = a.ptr<uchar>(y + dy) + x - radius;
-    for (int i = 0; i < side; ++i) {
-      patch.push_back(row[i]);
-      sum += row[i];
-      squares += static_cast<float>(row[i]) * row[i];
-    }
+    for (int i = 0; i < side; ++i) sum += row[i], square += row[i] * row[i];
   }
-  const float variance = squares - sum * sum / n;
+  const float variance = static_cast<float>(square) - static_cast<float>(sum) * static_cast<float>(sum) / n;
   scores->assign(static_cast<size_t>(count), -1.0f);
   if (variance < n) return;  // flat
-  for (int c = 0; c < count; ++c) {
-    int s = 0, ss = 0;
-    float cross = 0.0f;
-    const float* p = patch.data();
-    for (int dy = -radius; dy <= radius; ++dy, p += side) {
-      const uchar* row = b.ptr<uchar>(y + dy) + first + c - radius;
-      for (int i = 0; i < side; ++i) {
-        s += row[i];
-        ss += row[i] * row[i];
-        cross += p[i] * static_cast<float>(row[i]);
-      }
+  for (int dy = -radius; dy <= radius; ++dy) {
+    const uchar* patch = a.ptr<uchar>(y + dy) + x - radius;
+    const uchar* row = b.ptr<uchar>(y + dy) + first - radius;
+    for (int i = 0; i < side; ++i) {
+      const auto p = static_cast<unsigned short>(patch[i]);
+      const uchar* __restrict q = row + i;
+      int* __restrict out = cross.data();
+      for (int c = 0; c < count; ++c) out[c] += static_cast<unsigned short>(p * q[c]);
     }
+    int *__restrict s = sums.data(), *__restrict ss = squares.data();
+    for (int i = 0; i < width; ++i) {
+      const auto q = static_cast<unsigned short>(row[i]);
+      s[i] += q;
+      ss[i] += static_cast<unsigned short>(q * q);
+    }
+  }
+  int s = 0, ss = 0;
+  for (int i = 0; i < side - 1; ++i) s += sums[static_cast<size_t>(i)], ss += squares[static_cast<size_t>(i)];
+  for (int c = 0; c < count; ++c) {
+    s += sums[static_cast<size_t>(c + side - 1)];
+    ss += squares[static_cast<size_t>(c + side - 1)];
     const float v = static_cast<float>(ss) - static_cast<float>(s) * static_cast<float>(s) / n;
-    if (v < n) continue;
-    (*scores)[static_cast<size_t>(c)] = (cross - sum * static_cast<float>(s) / n) / std::sqrt(v * variance);
+    if (v >= n) {
+      (*scores)[static_cast<size_t>(c)] = (static_cast<float>(cross[static_cast<size_t>(c)]) -
+                                           static_cast<float>(sum) * static_cast<float>(s) / n) / std::sqrt(v * variance);
+    }
+    s -= sums[static_cast<size_t>(c)];
+    ss -= squares[static_cast<size_t>(c)];
   }
 }
 

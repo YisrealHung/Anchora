@@ -93,7 +93,8 @@ OdometryConfig monocularOdometryConfig() {
 
 OdometryConfig rgbdOdometryConfig(size_t cameras, bool imu_or_wheels) {
   OdometryConfig c;
-  if (cameras <= 1 && !imu_or_wheels) c.ba.fast_solver = c.fixed_older_keyframes = c.local_map_matching = true;
+  if (!imu_or_wheels) c.ba.fast_solver = true;
+  if (cameras <= 1 && !imu_or_wheels) c.fixed_older_keyframes = c.local_map_matching = true;
   return c;
 }
 

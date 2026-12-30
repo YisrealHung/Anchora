@@ -404,13 +404,49 @@ OuterKeyframes leave(Window& w, int n) {
   return outer;
 }
 
+// Every other point becomes one of the second camera, with the same noise as before.
+void moveToSecondCamera(Window& w, const Pose& second) {
+  for (int64_t id = 1; id < 240; id += 2) {
+    const int64_t to = rigTrackId(1, id);
+    const Eigen::Vector3d X = w.true_points.at(id);
+    w.map[to] = w.map.at(id);
+    w.true_points[to] = X;
+    w.map.erase(id);
+    w.true_points.erase(id);
+    for (size_t i = 0; i < w.keyframes.size(); ++i) {
+      Keyframe& kf = w.keyframes[i];
+      const auto it = kf.observations.find(id);
+      if (it == kf.observations.end()) continue;
+      const Eigen::Vector3d p = w.truth[i].apply(X), q = second.apply(p);
+      const Eigen::Vector2d noise = it->second - p.head<2>() / p.z();
+      kf.observations.erase(it);
+      kf.observations[to] = q.head<2>() / q.z() + noise;
+      const auto depth = kf.depths.find(id);
+      if (depth == kf.depths.end()) continue;
+      const double noise_z = depth->second - p.z();
+      kf.depths.erase(depth);
+      kf.depths[to] = q.z() + noise_z;
+    }
+  }
+}
+
 TEST(WindowOptimizer, TheFastSolverFindsTheOptimumOfCeres) {
   // Everything the cost can hold: depths, outliers, a fixed keyframe or the prior, landmarks with and without a prior,
   // and older keyframes.
+  // The same with every other point seen by the second camera of a rig, which has another lens.
+  RigGeometry rig;
+  rig.cameras.resize(2);
+  rig.cameras[0].focal_px = kFocal;
+  rig.cameras[1].focal_px = 400.0;
+  rig.cameras[1].cam_from_ref.R = Eigen::AngleAxisd(0.3, Eigen::Vector3d(0.2, 1.0, 0.1).normalized()).toRotationMatrix();
+  rig.cameras[1].cam_from_ref.t = Eigen::Vector3d(0.1, -0.05, 0.2);
+  for (const int cameras : {1, 2})
   for (const bool depth : {false, true}) {
     for (const char* extra : {"fixed", "prior", "landmarks", "older"}) {
       Window w = makeWindow(0.5, 3);
       if (depth) addDepths(w);
+      const auto track = [&](int64_t id) { return cameras > 1 && id % 2 == 1 ? rigTrackId(1, id) : id; };
+      if (cameras > 1) moveToSecondCamera(w, rig.cameras[1].cam_from_ref);
       for (int64_t id = 0; id < 240; id += 30) w.keyframes.back().observations.at(id) += Eigen::Vector2d(0.04, -0.03);
       const std::string kind = extra;
       BaConfig config = thorough();
@@ -418,6 +454,7 @@ TEST(WindowOptimizer, TheFastSolverFindsTheOptimumOfCeres) {
       WindowOptimizer ceres(config, kFocal);
       config.fast_solver = true;
       WindowOptimizer fast(config, kFocal);
+      if (cameras > 1) ceres.setRig(rig), fast.setRig(rig);
       std::unordered_set<int64_t> fixed = {4, 5};
       std::unordered_map<int64_t, LandmarkAnchor> anchors;
       OuterKeyframes outer;
@@ -431,17 +468,18 @@ TEST(WindowOptimizer, TheFastSolverFindsTheOptimumOfCeres) {
       } else if (kind == "landmarks") {
         for (int64_t id = 0; id < 40; ++id) {
           LandmarkAnchor a;
-          a.position = w.true_points.at(id) + Eigen::Vector3d(0.004, -0.003, 0.005);
+          a.position = w.true_points.at(track(id)) + Eigen::Vector3d(0.004, -0.003, 0.005);
           a.information = Eigen::Vector3d(4e4, 4e4, 1e4).asDiagonal();
           a.fixed = id % 4 == 0;
           anchors[id] = a;
           for (auto& kf : w.keyframes) {
-            const auto it = kf.observations.find(id);
+            const auto it = kf.observations.find(track(id));
             if (it == kf.observations.end()) continue;
             kf.landmark_observations[id] = it->second;
-            if (depth) kf.landmark_depths[id] = kf.depths.at(id);
+            if (cameras > 1) kf.landmark_cameras[id] = cameraOfTrack(track(id));
+            if (depth) kf.landmark_depths[id] = kf.depths.at(track(id));
             kf.observations.erase(it);
-            kf.depths.erase(id);
+            kf.depths.erase(track(id));
           }
         }
       } else if (kind == "older") {
@@ -458,9 +496,9 @@ TEST(WindowOptimizer, TheFastSolverFindsTheOptimumOfCeres) {
         pose = std::max(pose, poseDistance(w.keyframes[i].cam_from_world, v.keyframes[i].cam_from_world));
       }
       for (const auto& [id, p] : w.map) point = std::max(point, (p.position - v.map.at(id).position).norm());
-      std::printf("[ window   ] %s%s: %d residuals, cost %.6f -> %.6f (Ceres %.6f), poses differ by %.1e, points by %.1e, "
+      std::printf("[ window   ] %d camera(s), %s%s: %d residuals, cost %.6f -> %.6f (Ceres %.6f), poses differ by %.1e, points by %.1e, "
                   "%.1f ms (Ceres %.1f ms)\n",
-                  extra, depth ? " with depth" : "", b.residuals, b.initial_cost, b.final_cost, a.final_cost, pose, point,
+                  cameras, extra, depth ? " with depth" : "", b.residuals, b.initial_cost, b.final_cost, a.final_cost, pose, point,
                   b.ms, a.ms);
       EXPECT_EQ(a.residuals, b.residuals);
       EXPECT_EQ(a.variable_points, b.variable_points);
@@ -509,6 +547,23 @@ TEST(WindowOptimizer, OlderKeyframesHoldTheWindow) {
                             [&](const OuterView& v) { return v.point == wrong && v.keyframe == before.views.front().keyframe; }),
               1);
     EXPECT_LT(outer.rejected.size(), 5u);
+  }
+}
+
+// One point that ended up behind a camera must not stop the whole optimization.
+TEST(WindowOptimizer, APointBehindTheCameraDoesNotStopTheSolve) {
+  for (const bool fast : {false, true}) {
+    Window w = makeWindow(0.0, 6);
+    perturb(w, {0, 1}, 0.002, 7);
+    w.map.begin()->second.position.z() = -2.0;
+    BaConfig config = thorough();
+    config.fast_solver = fast;
+    WindowOptimizer optimizer(config, kFocal);
+    const BaStats stats = optimizer.optimize(w.keyframes, w.map, {0, 1});
+    EXPECT_LT(stats.final_cost, stats.initial_cost);
+    EXPECT_GE(stats.removed_observations, 1);
+    for (size_t i = 0; i < w.keyframes.size(); ++i)
+      EXPECT_LT(poseDistance(w.keyframes[i].cam_from_world, w.truth[i]), 1e-3) << "fast " << fast << " keyframe " << i;
   }
 }
 

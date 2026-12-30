@@ -981,7 +981,10 @@ TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOnForOneRgbdCameraAlone) {
   };
   EXPECT_TRUE(off(OdometryConfig{}));
   EXPECT_TRUE(off(monocularOdometryConfig()));
-  EXPECT_TRUE(off(rgbdOdometryConfig(2)));
+  // Several cameras have the fast solver only.
+  const OdometryConfig several = rgbdOdometryConfig(2);
+  EXPECT_TRUE(several.ba.fast_solver && !several.fixed_older_keyframes && !several.local_map_matching);
+  EXPECT_TRUE(off(rgbdOdometryConfig(2, true)));
   EXPECT_TRUE(off(rgbdOdometryConfig(1, true)));
   const OdometryConfig config = rgbdOdometryConfig();
   EXPECT_TRUE(config.ba.fast_solver && config.fixed_older_keyframes && config.local_map_matching);
