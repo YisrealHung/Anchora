@@ -26,7 +26,7 @@ from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import Image, Imu
 
 NAMES = ("front", "back", "left", "right")
-FOCAL, CX, CY = 525.0, 319.5, 239.5  # pixel centers are at whole numbers, as in OpenCV: the middle of 640 is 319.5
+CX, CY = 319.5, 239.5  # pixel centers are at whole numbers, as in OpenCV: the middle of 640 is 319.5
 STEPS = 20  # per image
 DEPTH_A, DEPTH_B, DEPTH_MAX = 0.0015, 0.0019, 6.5  # m: noise a + b z^2; farther is not kept
 DEPTH_UNIT = 0.002  # m; finer would only store more noise
@@ -95,6 +95,7 @@ class Recorder(Node):
         self.out = pathlib.Path(text("out")).expanduser()
         self.seed = self.declare_parameter("seed", 1).value
         self.limit = self.declare_parameter("max_seconds", 0.0).value
+        self.focal = self.declare_parameter("focal", 525.0).value
         route = yaml.safe_load(open(text("route")))
         self.dark = route.get("dark", [])
         self.follower = Follower(route["points"], route.get("speed", 1.0))
@@ -104,7 +105,10 @@ class Recorder(Node):
         self.cameras = [n for n in NAMES if n in links]
         self.base_from_camera = {n: links[n] @ matrix(OPTICAL, [0, 0, 0]) for n in self.cameras}
         self.base_from_imu = links.get("imu")
-        self.images = {(n, k): {} for n in self.cameras for k in ("image", "depth_image")}
+        # Meters to the second camera on the right of each, 0: none. It hangs on the first one.
+        self.baseline = -links[self.cameras[0] + "_right"][1, 3] if self.cameras[0] + "_right" in links else 0.0
+        self.kinds = {"rgb": "image", "depth": "depth_image", **({"right": "right_image"} if self.baseline else {})}
+        self.images = {(n, k): {} for n in self.cameras for k in self.kinds.values()}
         self.truth, self.wheels, self.imu = {}, {}, collections.deque()
         self.offset = None
         qos = QoSProfile(depth=100)
@@ -133,7 +137,7 @@ class Recorder(Node):
     def next_images(self, settling=False):
         """Advances to the next image; returns its time and the messages. The poses start after the first image."""
         self.step(STEPS)
-        self.wait(lambda: all(self.images.values()), 30, "images of " + ", ".join(sorted("/".join(k) for k, v in self.images.items() if not v)))
+        self.wait(lambda: all(self.images.values()), 120 if settling else 30, "images of " + ", ".join(sorted("/".join(k) for k, v in self.images.items() if not v)))
         stamps = {min(v) for v in self.images.values()}
         if len(stamps) != 1:
             raise RuntimeError(f"the cameras are not synchronous: {sorted(stamps)}")
@@ -142,17 +146,23 @@ class Recorder(Node):
             self.wait(lambda: stamp in self.truth and stamp in self.wheels, 10, "poses at the time of the images")
         return stamp, {k: v.pop(stamp) for k, v in self.images.items()}
 
-    def save(self, index, seconds, name, image, depth):
-        rng = np.random.default_rng([self.seed, NAMES.index(name), index])
+    def color(self, seconds, rng, image):
         rgb = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * 3].reshape(image.height, image.width, 3)
         if any(a <= seconds < a + n for a, n in self.dark):  # the lights are off; the depth camera has its own
             rgb = np.clip(rng.normal(2.0, 2.0, rgb.shape), 0, 255).astype(np.uint8)
+        return rgb[..., ::-1]
+
+    def save(self, index, seconds, name, image, depth, right=None):
+        rng = np.random.default_rng([self.seed, NAMES.index(name), index])
+        bgr = self.color(seconds, rng, image)
         z = np.frombuffer(depth.data, np.float32).reshape(depth.height, depth.width)
         valid = np.isfinite(z) & (z > 0) & (z < DEPTH_MAX)
         z = np.where(valid, z, 0.0)
         noisy = z + (DEPTH_A + DEPTH_B * z * z) * rng.standard_normal(z.shape, np.float32)
         folder = self.out / name
-        ok = cv2.imwrite(str(folder / f"rgb/{index:05d}.jpg"), rgb[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+        ok = cv2.imwrite(str(folder / f"rgb/{index:05d}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if right is not None:
+            ok &= cv2.imwrite(str(folder / f"right/{index:05d}.jpg"), self.color(seconds, rng, right), [cv2.IMWRITE_JPEG_QUALITY, 95])
         ok &= cv2.imwrite(str(folder / f"depth/{index:05d}.png"), np.where(valid, np.round(noisy / DEPTH_UNIT), 0).astype(np.uint16),
                           [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
@@ -162,7 +172,7 @@ class Recorder(Node):
         numbers = lambda T: "[" + ", ".join(f"{v:.12g}" for v in T.ravel()) + "]"
         lines = ["version: 1", "rig_name: gazebo_robot", "cameras:"]
         for n in self.cameras:
-            lines.append(f"  {n}: {{model: pinhole_radtan, resolution: [640, 480], K: [{FOCAL}, {FOCAL}, {CX}, {CY}], D: [0, 0, 0, 0, 0], "
+            lines.append(f"  {n}: {{model: pinhole_radtan, resolution: [640, 480], K: [{self.focal}, {self.focal}, {CX}, {CY}], D: [0, 0, 0, 0, 0], "
                          f"rolling_shutter: false, T_rig_cam: {numbers(self.base_from_camera[n])}}}")
         lines.append(f"rgbd_cameras: [{', '.join(self.cameras)}]")
         lines.append(f"depth: {{registered_to: {self.cameras[0]}, scale: {DEPTH_UNIT}, range: [0.3, 6.0], noise: {{a: {DEPTH_A}, b: {DEPTH_B}}}}}")
@@ -171,6 +181,8 @@ class Recorder(Node):
             lines.append("imu: {rate_hz: 200, gyro_noise: 0.0002, gyro_walk: 0.00002, acc_noise: 0.003, acc_walk: 0.0003, "
                          f"T_cam_imu: {numbers(T)}}}")
         (self.out / "rig.yaml").write_text("\n".join(lines) + "\n")
+        if self.baseline:
+            (self.out / "stereo.yaml").write_text(f"baseline: {self.baseline:.6g}  # m, from every camera to the one on its right\n")
 
     def take_imu(self, file):
         """Averages three samples of 600 Hz to one of 200 Hz, at the time of the middle one."""
@@ -181,13 +193,13 @@ class Recorder(Node):
 
     def run(self):
         for n in self.cameras:
-            for k in ("rgb", "depth"):
+            for k in self.kinds:
                 (self.out / n / k).mkdir(parents=True)
         self.write_rig()
         if not self.world.wait_for_service(60):
             raise RuntimeError("Gazebo does not answer")
         self.wait(lambda: all(self.count_publishers(f"/{n}/{k}") for n, k in self.images), 30, "camera topics")
-        lists = {(n, k): open(self.out / n / f"{k}.txt", "w") for n in self.cameras for k in ("rgb", "depth")}
+        lists = {(n, k): open(self.out / n / f"{k}.txt", "w") for n in self.cameras for k in self.kinds}
         truth, wheels = open(self.out / "groundtruth.txt", "w"), open(self.out / "wheel_odometry.txt", "w")
         imu = open(self.out / "imu.txt", "w") if self.base_from_imu is not None else None
         if imu:
@@ -223,9 +235,9 @@ class Recorder(Node):
                 self.take_imu(imu)
             seconds = (stamp - first) * 1e-9
             for n in self.cameras:
-                pending.append(pool.submit(self.save, index, seconds, n, images[n, "image"], images[n, "depth_image"]))
-                lists[n, "rgb"].write(f"{stamp * 1e-9:.6f} rgb/{index:05d}.jpg\n")
-                lists[n, "depth"].write(f"{stamp * 1e-9:.6f} depth/{index:05d}.png\n")
+                pending.append(pool.submit(self.save, index, seconds, n, *(images[n, k] for k in self.kinds.values())))
+                for k in self.kinds:
+                    lists[n, k].write(f"{stamp * 1e-9:.6f} {k}/{index:05d}.{'png' if k == 'depth' else 'jpg'}\n")
             while len(pending) > 64 or (pending and pending[0].done()):
                 pending.popleft().result()
             command = None if self.limit and seconds >= self.limit else self.follower.command(base) if seconds >= 1.0 else (0.0, 0.0)

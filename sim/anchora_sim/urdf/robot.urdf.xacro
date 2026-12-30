@@ -1,18 +1,22 @@
 <?xml version="1.0"?>
 <!-- Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
      A differential-drive robot with 1-4 RGB-D cameras (front, back, left, right) and an optional IMU.
-     xacro robot.urdf.xacro cameras:=4 imu:=true seed:=1
+     xacro robot.urdf.xacro cameras:=4 imu:=true seed:=1 stereo:=0 focal:=525
+     `stereo`: meters from every camera to a second one on its right, parallel to it; 0: none. `focal`: in pixels.
      `seed` moves and turns the mounts a little and sets the bias of the IMU and the error of the wheels:
      the same seed gives the same robot. -->
 <robot name="anchora_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="cameras" default="4"/>
   <xacro:arg name="imu" default="true"/>
   <xacro:arg name="seed" default="1"/>
+  <xacro:arg name="stereo" default="0"/>
+  <xacro:arg name="focal" default="525"/>
   <xacro:property name="n_cameras" value="$(arg cameras)"/>
   <xacro:property name="seed" value="$(arg seed)"/>
   <xacro:property name="wheel_radius" value="0.1"/>
   <xacro:property name="wheel_separation" value="0.4"/>
-  <xacro:property name="fov" value="${2 * atan(320 / 525)}"/>  <!-- 525 px focal length -->
+  <xacro:property name="stereo" value="$(arg stereo)"/>
+  <xacro:property name="fov" value="${2 * atan(320 / $(arg focal))}"/>
 
   <!-- u: a number in [-1, 1) that depends on the seed and on k. -->
   <xacro:macro name="number" params="k">
@@ -86,6 +90,28 @@
         </camera>
       </sensor>
     </gazebo>
+    <xacro:if value="${stereo > 0}">
+      <link name="${name}_right"/>
+      <joint name="${name}_right_mount" type="fixed">
+        <parent link="${name}"/>
+        <child link="${name}_right"/>
+        <origin xyz="0 ${-stereo} 0" rpy="0 0 0"/>
+      </joint>
+      <gazebo reference="${name}_right">
+        <sensor name="${name}_right" type="camera">
+          <always_on>1</always_on>
+          <update_rate>30</update_rate>
+          <topic>${name}/right_image</topic>
+          <gz_frame_id>${name}_right</gz_frame_id>
+          <camera>
+            <horizontal_fov>${fov}</horizontal_fov>
+            <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+            <clip><near>0.05</near><far>60</far></clip>
+            <noise><type>gaussian</type><mean>0</mean><stddev>0.007</stddev></noise>
+          </camera>
+        </sensor>
+      </gazebo>
+    </xacro:if>
   </xacro:macro>
   <xacro:rgbd_camera name="front" k="0" x="0.18" y="0" yaw="0"/>
   <xacro:if value="${n_cameras > 1}"><xacro:rgbd_camera name="back" k="1" x="-0.18" y="0" yaw="${pi}"/></xacro:if>

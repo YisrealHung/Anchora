@@ -71,6 +71,32 @@ def center(image, depth, truth, mount, K, pairs, gap=15):
     return solve(groups), np.linalg.norm(solve(groups[::2]) - solve(groups[1::2])) / 2, len(groups)
 
 
+def check_stereo(root, name, lists, n, K, pairs, scale, expect):
+    """Points of the left image are in the same row of the right one, as far to the left as their depth says."""
+    baseline = yaml.safe_load((root / "stereo.yaml").read_text())["baseline"]
+    right = [l.split() for l in open(root / name / "right.txt")]
+    expect([a for a, _ in right] == [a for a, _ in lists["rgb"]], f"{name}: {len(right)} right images at the times of the left ones")
+    off = []
+    for i in np.linspace(0, n - 1, pairs).astype(int):
+        a, b = (cv2.imread(str(root / name / l[i][1]), cv2.IMREAD_GRAYSCALE) for l in (lists["rgb"], right))
+        z = cv2.medianBlur((cv2.imread(str(root / name / lists["depth"][i][1]), cv2.IMREAD_UNCHANGED) * scale).astype(np.float32), 5)
+        corners = cv2.goodFeaturesToTrack(a, 200, 0.02, 12)
+        if a.mean() < 10 or corners is None:
+            continue
+        p = corners[:, 0]
+        d = z[p[:, 1].astype(int), p[:, 0].astype(int)]
+        p, d = p[(d > 0.5) & (d < 6)], d[(d > 0.5) & (d < 6)]
+        if len(p) == 0:
+            continue
+        q = (p - np.column_stack([K[0] * baseline / d, 0 * d])).astype(np.float32)
+        found, status, _ = cv2.calcOpticalFlowPyrLK(a, b, p.reshape(-1, 1, 2), q.reshape(-1, 1, 2).copy(), winSize=(15, 15), maxLevel=1,
+                                                    flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
+        off += list((found[:, 0] - q)[(status[:, 0] == 1) & (q[:, 0] > 15)])
+    m, s = np.median(off, axis=0), np.median(np.abs(off), axis=0)
+    expect(len(off) >= 200 and np.all(abs(m) < 0.15) and np.all(s < 0.4),
+           f"{name}: right image off by {m[0]:+.2f} {m[1]:+.2f} px from what the depth says (typically {s[0]:.2f} {s[1]:.2f}), {len(off)} points")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dir", type=pathlib.Path)
@@ -132,6 +158,8 @@ def main():
         expect(len(errors) >= 50 and np.median(errors) < 0.5 and np.percentile(errors, 75) < 1.0,
                f"{name}: points {np.median(errors):.2f} px from where they should be 3 images later (75 %: {np.percentile(errors, 75):.2f}, "
                f"offset {off[0]:+.2f} {off[1]:+.2f}), {len(errors)} points; {black} dark, depth in {100 * np.mean(filled):.0f} %")
+        if (root / "stereo.yaml").exists():
+            check_stereo(root, name, lists, len(t), K, args.pairs, rig["depth"]["scale"], expect)
         depth = lambda i: cv2.imread(str(root / name / lists["depth"][i][1]), cv2.IMREAD_UNCHANGED) * rig["depth"]["scale"]
         c, uncertain, used = center(image, depth, truth, mount, K, 5 * args.pairs)
         if uncertain > 0.15:
