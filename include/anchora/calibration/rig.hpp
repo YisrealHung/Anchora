@@ -24,6 +24,12 @@ struct DepthCalibration {
   double noise_b = 0.0;
   // Only when registered_to is a separate depth camera: X_color = T_color_depth * X_depth.
   std::optional<Eigen::Matrix4d> T_color_depth;
+  // > 0: no depth image but the image of a second camera this many meters to the right, both rectified
+  // (docs/design/23_stereo.md). `scale` has no meaning then.
+  double stereo_baseline_m = 0.0;
+  double disparity_noise_px = 0.3;  // gives noise_a and noise_b where they are not set
+  double focal_px = 0.0;            // of the pair; set by resolveCalibration
+  bool stereo() const { return stereo_baseline_m > 0.0; }
   std::string source;
 };
 

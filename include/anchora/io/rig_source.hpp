@@ -13,7 +13,9 @@ namespace anchora {
 // camera sets the pace; the others give their image nearest in time, none if that is over max_dt_s away.
 class RigSource {
  public:
-  RigSource(const std::string& root, const std::vector<std::string>& cameras, double max_dt_s = 0.005);
+  // `stereo`: for every camera, whether it has a right image instead of depth (default: none has).
+  RigSource(const std::string& root, const std::vector<std::string>& cameras, double max_dt_s = 0.005,
+            const std::vector<bool>& stereo = {});
   bool next(std::vector<ImageFrame>* images);
   const TumSource& camera(size_t i) const { return *cameras_[i]; }
 

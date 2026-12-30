@@ -26,7 +26,7 @@ cameras:
     rolling_shutter: true
     readout_s: 0.0               # 選填：rolling shutter 讀出時間（設計說明 09）
     source: ros_camera_calibration
-depth:                            # 選填
+depth:                            # 選填；雙目改用 stereo_baseline，見 23_stereo.md
   registered_to: color
   scale: 0.001
   range: [0.3, 5.0]

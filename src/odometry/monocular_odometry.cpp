@@ -1795,21 +1795,22 @@ bool MonocularOdometry::poseAmongLandmarks(const std::vector<cv::Point3d>& objec
   return true;
 }
 
-MonocularOdometry::KeyframeOrb MonocularOdometry::detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m,
-                                                                    int camera) const {
+MonocularOdometry::KeyframeOrb MonocularOdometry::detectKeyframeOrb(const CameraImages& images, int camera) const {
   KeyframeOrb orb;
-  if (gray.empty()) return orb;
+  if (images.gray.empty()) return orb;
   const CameraModelPtr& model = camera == 0 ? camera_ : rig_imaging_[static_cast<size_t>(camera)].camera;
   const DepthSampler* sampler = camera == 0 ? depth_sampler_.get() : rig_samplers_[static_cast<size_t>(camera)].get();
-  orb.keypoints = detectOrb(gray, config_.orb);
+  orb.keypoints = detectOrb(images.gray, config_.orb);
+  std::vector<cv::Point2f> pixels;
   for (const OrbKeypoint& k : orb.keypoints) {
     Eigen::Vector3d bearing;
     const bool ok = model->unproject(Eigen::Vector2d(k.pixel.x, k.pixel.y), &bearing) && bearing.z() > 1e-9;
     orb.valid.push_back(ok);
     orb.normalized.push_back(ok ? Eigen::Vector2d(bearing.head<2>() / bearing.z()) : Eigen::Vector2d::Zero());
-    orb.depth.push_back(sampler && !depth_m.empty() ? sampler->sample(depth_m, k.pixel) : 0.0);
+    pixels.push_back(k.pixel);
     orb.camera.push_back(static_cast<uint8_t>(camera));
   }
+  orb.depth = sampler ? sampler->sample(images, pixels) : std::vector<double>(pixels.size(), 0.0);
   return orb;
 }
 
@@ -1831,8 +1832,7 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
 
   LandmarkJob job;
   job.epoch = landmark_epoch_;
-  job.gray = frame.gray;  // both images are fresh buffers per frame: sharing them is safe
-  job.depth_m = frame.depth_m;
+  job.images = {frame.gray, frame.depth_m, frame.right};  // fresh buffers per frame: sharing them is safe
   job.cam_from_world = kf.cam_from_world;
   job.keyframe = kf.index;
   job.timestamp_ns = kf.timestamp_ns;
@@ -1842,8 +1842,7 @@ void MonocularOdometry::updateLandmarks(const TrackedFrame& frame, const Keyfram
     if (c <= frame.other_cameras.size() && !frame.other_cameras[c - 1].gray.empty()) {
       LandmarkJob other;
       other.camera = static_cast<int>(c);
-      other.gray = frame.other_cameras[c - 1].gray;
-      other.depth_m = frame.other_cameras[c - 1].depth_m;
+      other.images = frame.other_cameras[c - 1];
       other.cam_from_world = rig_.camFromWorld(other.camera, kf.cam_from_world);
       other.keyframe = kf.index;
       other.timestamp_ns = kf.timestamp_ns;
@@ -1955,8 +1954,8 @@ void MonocularOdometry::reportLandmarks(LandmarkResult done, OdometryResult* res
 }
 
 MonocularOdometry::KeyframeOrb MonocularOdometry::updateLandmarksOf(const LandmarkJob& job, LandmarkResult* out) {
-  if (job.gray.empty()) return {};  // a black image: it neither shows landmarks nor says that they are gone
-  const KeyframeOrb orb = detectKeyframeOrb(job.gray, job.depth_m, job.camera);
+  if (job.images.gray.empty()) return {};  // a black image: it neither shows landmarks nor says that they are gone
+  const KeyframeOrb orb = detectKeyframeOrb(job.images, job.camera);
   std::vector<bool> matched(orb.keypoints.size(), false);
   std::vector<Eigen::Vector2d> projected;
   searchInactive(job, orb, &matched, &projected, out);
@@ -3213,11 +3212,11 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
   if (othersMakeLandmarks()) {
     for (size_t c = 1; c <= frame.other_cameras.size() && c < rig_.cameras.size(); ++c) {
       others.push_back(std::async(std::launch::async, [this, &images = frame.other_cameras[c - 1], c]() {
-        return detectKeyframeOrb(images.gray, images.depth_m, static_cast<int>(c));
+        return detectKeyframeOrb(images, static_cast<int>(c));
       }));
     }
   }
-  KeyframeOrb orb = detectKeyframeOrb(frame.gray, frame.depth_m);
+  KeyframeOrb orb = detectKeyframeOrb({frame.gray, frame.depth_m, frame.right});
   for (auto& other : others) orb.append(other.get());
   if (orb.keypoints.size() < static_cast<size_t>(config_.relocalize_min_inliers)) return false;
 

@@ -55,6 +55,7 @@ struct TrackerStats {
 struct CameraImages {
   cv::Mat gray;     // as TrackedFrame::gray
   cv::Mat depth_m;  // as TrackedFrame::depth_m
+  cv::Mat right;    // as TrackedFrame::right
 };
 
 struct TrackedFrame {
@@ -70,6 +71,8 @@ struct TrackedFrame {
   // RGB-D: depth in meters on the color image grid (CV_32F, 0 = none), set together with
   // the features' depth_m (fillFeatureDepths); for keypoints other than the tracked ones.
   cv::Mat depth_m;
+  // Stereo: the 8-bit image of the right camera instead (fillStereoDepths).
+  cv::Mat right;
   // With setKeepKeypoints: the features with their descriptors, to find points of the local map in.
   std::vector<OrbKeypoint> keypoints;
   std::vector<cv::Point2f> keypoints_normalized;  // NaN: outside the camera model's domain

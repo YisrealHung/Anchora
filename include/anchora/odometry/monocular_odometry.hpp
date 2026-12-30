@@ -563,7 +563,7 @@ class MonocularOdometry {
     std::vector<uint8_t> camera;  // of the rig
     void append(const KeyframeOrb& other);
   };
-  KeyframeOrb detectKeyframeOrb(const cv::Mat& gray, const cv::Mat& depth_m, int camera = 0) const;
+  KeyframeOrb detectKeyframeOrb(const CameraImages& images, int camera = 0) const;
   bool othersMakeLandmarks() const {
     return config_.rig_landmarks && !rig_.single() && rig_imaging_.size() == rig_.cameras.size();
   }
@@ -585,7 +585,7 @@ class MonocularOdometry {
   struct LandmarkJob {
     int epoch = 0;
     int camera = 0;
-    cv::Mat gray, depth_m;
+    CameraImages images;
     Pose cam_from_world;
     int64_t keyframe = 0;
     int64_t timestamp_ns = 0;

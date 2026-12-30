@@ -12,6 +12,8 @@ struct ImageFrame {
   cv::Mat image;
   // Raw depth paired with the image (CV_16U, sensor units; empty when there is none).
   cv::Mat depth;
+  // Stereo: the image of the camera to the right, taken at the same time (empty when there is none).
+  cv::Mat right;
 };
 
 // A stream of timestamped images (live sensor or recorded sequence).

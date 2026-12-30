@@ -5,10 +5,14 @@
 
 #include "anchora/calibration/rig.hpp"
 #include "anchora/camera/camera_model.hpp"
+#include "anchora/depth/stereo.hpp"
 #include "anchora/frontend/feature_tracker.hpp"
 #include "anchora/geometry/two_view.hpp"
 
 #include <opencv2/core.hpp>
+
+#include <optional>
+#include <vector>
 
 namespace anchora {
 
@@ -40,9 +44,13 @@ class DepthSampler {
   // Depth at a raw (distorted) color pixel, or 0 when missing, out of range, or on a
   // depth discontinuity (the 3x3 neighborhood disagrees by more than max(3 sigma, 2%)).
   double sample(const cv::Mat& depth_m, const cv::Point2f& pixel) const;
+  // The same for many pixels, from the depth image or, for a stereo pair, from its two images (0 without them).
+  bool stereo() const { return matcher_.has_value(); }
+  std::vector<double> sample(const CameraImages& images, const std::vector<cv::Point2f>& pixels) const;
 
  private:
   DepthCalibration calibration_;
+  std::optional<StereoMatcher> matcher_;
 };
 
 // How one RGB-D camera of a rig sees.
@@ -53,5 +61,7 @@ struct RigImaging {
 
 // Sets TrackedFeature::depth_m for every feature of the frame, and the frame's depth_m.
 void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthSampler& sampler);
+// The same from the right image of a stereo pair (8 or 16 bit, grey or color); sets the frame's `right`.
+void fillStereoDepths(TrackedFrame* frame, const cv::Mat& right, const DepthSampler& sampler);
 
 }  // namespace anchora

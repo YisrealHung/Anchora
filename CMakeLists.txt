@@ -107,6 +107,7 @@ if(ANCHORA_BUILD_TOOLS)
     src/optimization/pose_graph.cpp
     src/optimization/global_ba.cpp
     src/depth/depth_image.cpp
+    src/depth/stereo.cpp
   )
   target_link_libraries(anchora_vision PUBLIC anchora_core ${OpenCV_LIBS} Ceres::ceres)
   target_include_directories(anchora_vision PUBLIC ${OpenCV_INCLUDE_DIRS})
@@ -168,7 +169,7 @@ if(ANCHORA_BUILD_TESTS)
     add_executable(anchora_vision_tests tests/test_calibrator.cpp tests/test_frontend.cpp tests/test_initializer.cpp
                                      tests/test_io.cpp tests/test_odometry.cpp tests/test_window_optimizer.cpp
                                      tests/test_pose_graph.cpp tests/test_global_ba.cpp tests/test_loop_evidence.cpp
-                                     tests/test_place_loop.cpp tests/test_rgbd.cpp tests/test_rig.cpp
+                                     tests/test_place_loop.cpp tests/test_rgbd.cpp tests/test_rig.cpp tests/test_stereo.cpp
                                      tests/test_imu.cpp)
     target_link_libraries(anchora_vision_tests PRIVATE anchora_vision GTest::gtest_main)
     target_compile_definitions(anchora_vision_tests PRIVATE ANCHORA_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")

@@ -15,7 +15,14 @@ namespace {
 DepthCalibration parseDepth(const YAML::Node& node, const std::string& where) {
   DepthCalibration depth;
   if (node["registered_to"]) depth.registered_to = node["registered_to"].as<std::string>();
-  depth.scale = yaml::readNumber(node, "scale", where);
+  if (node["stereo_baseline"]) {
+    depth.stereo_baseline_m = yaml::readNumber(node, "stereo_baseline", where);
+    if (node["disparity_noise_px"]) depth.disparity_noise_px = yaml::readNumber(node, "disparity_noise_px", where);
+    if (depth.stereo_baseline_m <= 0.0 || depth.disparity_noise_px <= 0.0) {
+      throw CalibrationError(where + ": stereo_baseline and disparity_noise_px must be > 0");
+    }
+  }
+  if (!depth.stereo() || node["scale"]) depth.scale = yaml::readNumber(node, "scale", where);
   if (node["range"]) {
     const auto range = yaml::readNumbers(node, "range", where, 2);
     depth.min_range = range[0];
@@ -86,7 +93,12 @@ ImuCalibration parseImu(const YAML::Node& node) {
 void emitDepth(YAML::Emitter& out, const DepthCalibration& d) {
   out << YAML::Key << "depth" << YAML::Value << YAML::BeginMap;
   out << YAML::Key << "registered_to" << YAML::Value << d.registered_to;
-  out << YAML::Key << "scale" << YAML::Value << d.scale;
+  if (d.stereo()) {
+    out << YAML::Key << "stereo_baseline" << YAML::Value << d.stereo_baseline_m;
+    out << YAML::Key << "disparity_noise_px" << YAML::Value << d.disparity_noise_px;
+  } else {
+    out << YAML::Key << "scale" << YAML::Value << d.scale;
+  }
   yaml::emitNumbers(out, "range", {d.min_range, d.max_range});
   out << YAML::Key << "noise" << YAML::Value << YAML::Flow << YAML::BeginMap;
   out << YAML::Key << "a" << YAML::Value << d.noise_a << YAML::Key << "b" << YAML::Value << d.noise_b;

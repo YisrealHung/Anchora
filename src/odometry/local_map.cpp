@@ -201,6 +201,9 @@ std::vector<MonocularOdometry::LocalMatch> MonocularOdometry::matchLocalMap(cons
     if (depth_sampler_ && !frame.depth_m.empty()) {
       const double measured = depth_sampler_->sample(frame.depth_m, keypoints[k].pixel);
       if (measured > 0.0 && !depthAgrees(p.z(), measured)) continue;
+    } else if (depth_sampler_ && depth_sampler_->stereo()) {  // keypoint k is feature k
+      const double measured = frame.features[k].depth_m;
+      if (measured > 0.0 && !depthAgrees(p.z(), measured)) continue;
     }
     distance[k] = best;
     owner[k] = static_cast<int>(candidates.size());

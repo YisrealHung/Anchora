@@ -1,6 +1,8 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 #include "anchora/depth/depth_image.hpp"
 
+#include <opencv2/imgproc.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -52,7 +54,15 @@ cv::Mat DepthRegistration::apply(const cv::Mat& depth_m) const {
   return out;
 }
 
-DepthSampler::DepthSampler(const DepthCalibration& calibration) : calibration_(calibration) {}
+DepthSampler::DepthSampler(const DepthCalibration& calibration) : calibration_(calibration) {
+  if (!calibration.stereo()) return;
+  if (calibration.focal_px <= 0.0) throw std::invalid_argument("DepthSampler: a stereo pair needs its focal length");
+  StereoConfig config;
+  config.focal_baseline = calibration.focal_px * calibration.stereo_baseline_m;
+  config.min_depth = std::max(calibration.min_range, 0.05);
+  config.max_depth = calibration.max_range;
+  matcher_.emplace(config);
+}
 
 double DepthSampler::sigma(double z) const { return calibration_.noise_a + calibration_.noise_b * z * z; }
 
@@ -75,9 +85,32 @@ double DepthSampler::sample(const cv::Mat& depth_m, const cv::Point2f& pixel) co
   return z;
 }
 
+std::vector<double> DepthSampler::sample(const CameraImages& images, const std::vector<cv::Point2f>& pixels) const {
+  std::vector<double> out(pixels.size(), 0.0);
+  if (matcher_) {
+    const std::vector<float> depths = matcher_->depths(images.gray, images.right, pixels);
+    std::copy(depths.begin(), depths.end(), out.begin());
+  } else if (!images.depth_m.empty()) {
+    for (size_t i = 0; i < pixels.size(); ++i) out[i] = sample(images.depth_m, pixels[i]);
+  }
+  return out;
+}
+
 void fillFeatureDepths(TrackedFrame* frame, const cv::Mat& depth_m, const DepthSampler& sampler) {
   for (auto& f : frame->features) f.depth_m = static_cast<float>(sampler.sample(depth_m, f.pixel));
   frame->depth_m = depth_m;
+}
+
+void fillStereoDepths(TrackedFrame* frame, const cv::Mat& right, const DepthSampler& sampler) {
+  cv::Mat gray = right;
+  if (right.channels() > 1) cv::cvtColor(right, gray, right.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+  if (gray.depth() == CV_16U) gray.convertTo(gray, CV_8U, 1.0 / 256.0);
+  if (gray.data == right.data) gray = gray.clone();  // landmark updates read it later, on their own thread
+  frame->right = gray;
+  std::vector<cv::Point2f> pixels;
+  for (const auto& f : frame->features) pixels.push_back(f.pixel);
+  const std::vector<double> depths = sampler.sample(CameraImages{frame->gray, {}, gray}, pixels);
+  for (size_t i = 0; i < depths.size(); ++i) frame->features[i].depth_m = static_cast<float>(depths[i]);
 }
 
 }  // namespace anchora

@@ -31,10 +31,10 @@ std::vector<std::pair<int64_t, std::string>> readList(const std::string& root, c
 
 }  // namespace
 
-TumSource::TumSource(const std::string& root, bool load_depth, double max_depth_dt_s) {
+TumSource::TumSource(const std::string& root, bool load_depth, double max_depth_dt_s, bool stereo) : stereo_(stereo) {
   for (auto& [stamp, path] : readList(root, "rgb.txt")) entries_.push_back({stamp, path, ""});
   if (load_depth) {
-    auto depth = readList(root, "depth.txt");
+    auto depth = readList(root, stereo ? "right.txt" : "depth.txt");
     std::sort(depth.begin(), depth.end());
     const auto max_dt = static_cast<int64_t>(max_depth_dt_s * 1e9);
     for (auto& entry : entries_) {
@@ -78,12 +78,16 @@ bool TumSource::nearest(int64_t timestamp_ns, int64_t max_dt_ns, ImageFrame* fra
   return true;
 }
 
-void TumSource::read(const Entry& entry, ImageFrame* frame) {
+void TumSource::read(const Entry& entry, ImageFrame* frame) const {
   frame->timestamp_ns = entry.timestamp_ns;
   frame->image = cv::imread(entry.path, cv::IMREAD_UNCHANGED);
   if (frame->image.empty()) throw std::runtime_error("cannot read " + entry.path);
   frame->depth.release();
-  if (!entry.depth_path.empty()) {
+  frame->right.release();
+  if (stereo_ && !entry.depth_path.empty()) {
+    frame->right = cv::imread(entry.depth_path, cv::IMREAD_UNCHANGED);
+    if (frame->right.size() != frame->image.size()) throw std::runtime_error("not the size of the left image: " + entry.depth_path);
+  } else if (!entry.depth_path.empty()) {
     frame->depth = cv::imread(entry.depth_path, cv::IMREAD_UNCHANGED);
     if (frame->depth.empty() || frame->depth.type() != CV_16UC1) {
       throw std::runtime_error("cannot read 16-bit depth " + entry.depth_path);

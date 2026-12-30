@@ -145,8 +145,23 @@ ResolvedCalibration resolveCalibration(const Rig& rig, const ResolveOptions& opt
       }
       result.depth = rig.depth;
       std::ostringstream text;
+      if (rig.depth->stereo()) {
+        if (result.depth_camera) throw CalibrationError("depth.stereo_baseline: the pair must be that of " + cam);
+        if (options.image_type == ImageType::Raw &&
+            std::any_of(camera->D.begin(), camera->D.end(), [](double d) { return d != 0.0; })) {
+          throw CalibrationError("depth.stereo_baseline needs rectified images: " + cam + ".D must be 0");
+        }
+        DepthCalibration& d = *result.depth;
+        d.focal_px = model->fx();
+        if (d.noise_a <= 0.0 && d.noise_b <= 0.0) {
+          d.noise_a = 0.002;  // what is left of the calibration
+          d.noise_b = d.disparity_noise_px / (d.focal_px * d.stereo_baseline_m);
+        }
+        text << "stereo (baseline " << d.stereo_baseline_m << " m, range " << d.min_range << "-" << d.max_range << " m)";
+      } else {
       text << "depth (scale " << rig.depth->scale << ", range " << rig.depth->min_range << "-"
            << rig.depth->max_range << " m)";
+      }
       report.used.push_back(text.str());
     } else {
       report.ignored.push_back("depth.* (mode " + mode + " does not use depth)");

@@ -6,10 +6,14 @@
 
 namespace anchora {
 
-RigSource::RigSource(const std::string& root, const std::vector<std::string>& cameras, double max_dt_s)
+RigSource::RigSource(const std::string& root, const std::vector<std::string>& cameras, double max_dt_s,
+                     const std::vector<bool>& stereo)
     : max_dt_ns_(static_cast<int64_t>(max_dt_s * 1e9)) {
   if (cameras.empty()) throw std::invalid_argument("RigSource: no camera");
-  for (const std::string& name : cameras) cameras_.push_back(std::make_unique<TumSource>(root + "/" + name, true));
+  for (size_t i = 0; i < cameras.size(); ++i) {
+    const bool pair = i < stereo.size() && stereo[i];
+    cameras_.push_back(std::make_unique<TumSource>(root + "/" + cameras[i], true, pair ? max_dt_s : 0.02, pair));
+  }
 }
 
 bool RigSource::next(std::vector<ImageFrame>* images) {

@@ -242,19 +242,23 @@ int main(int argc, char** argv) {
       ResolveOptions options;
       options.mode = with_sensors;
       rig_cameras = resolveRig(rig, names, options);
-      rig_source = std::make_unique<RigSource>(args.get("rig-dir"), names);
+      std::vector<bool> stereo;
+      for (const RigCameraSetup& c : rig_cameras) stereo.push_back(c.calibration.depth && c.calibration.depth->stereo());
+      rig_source = std::make_unique<RigSource>(args.get("rig-dir"), names, 0.005, stereo);
       for (size_t i = 0; i < names.size(); ++i) {
         const TumSource& s = rig_source->camera(i);
         const CameraModel& model = *rig_cameras[i].calibration.camera;
         if (s.width() != model.width() || s.height() != model.height()) {
           throw std::runtime_error("camera " + names[i] + ": the images are not of the calibrated size");
         }
-        std::cout << "camera " << names[i] << ": " << s.size() << " frames, " << s.framesWithDepth() << " with depth"
+        std::cout << "camera " << names[i] << ": " << s.size() << " frames, " << s.framesWithDepth()
+                  << (stereo[i] ? " with a right image" : " with depth")
                   << (i == 0 ? " (reference)" : "") << "\n";
       }
       calibration = rig_cameras[0].calibration;
     } else {
-      source = app::openSource(args, use_depth);
+      const std::optional<DepthCalibration> depth = loadRig(args.get("rig")).depth;
+      source = app::openSource(args, use_depth, use_depth && depth && depth->stereo());
       calibration = app::loadCalibration(args, *source, use_imu ? Mode::RgbdImu : use_depth ? Mode::Rgbd : Mode::Mono);
     }
     const CameraModelPtr camera = calibration.camera;
@@ -416,6 +420,8 @@ int main(int argc, char** argv) {
           cv::Mat depth_m = depthToMeters(frame.depth, calibration.depth->scale);
           if (registration) depth_m = registration->apply(depth_m);
           fillFeatureDepths(&tracked, depth_m, *sampler);
+        } else if (!rig_tracker && use_depth && sampler->stereo() && !frame.right.empty()) {
+          fillStereoDepths(&tracked, frame.right, *sampler);
         }
         const double ms_depth =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - depth_start).count();

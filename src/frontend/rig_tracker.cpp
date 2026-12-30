@@ -125,6 +125,8 @@ TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
       cv::Mat depth_m = depthToMeters(images[i].depth, camera.depth_scale);
       if (camera.registration) depth_m = camera.registration->apply(depth_m);
       fillFeatureDepths(&frame, depth_m, *camera.sampler);
+    } else if (!images[i].right.empty() && camera.sampler->stereo()) {
+      fillStereoDepths(&frame, images[i].right, *camera.sampler);
     }
     return frame;
   };
@@ -137,7 +139,7 @@ TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
       f.id = rigTrackId(static_cast<int>(i), f.id);
       merged.features.push_back(f);
     }
-    merged.other_cameras.push_back({frame.gray, frame.depth_m});
+    merged.other_cameras.push_back({frame.gray, frame.depth_m, frame.right});
     merged.stats.ms_total = std::max(merged.stats.ms_total, frame.stats.ms_total);
   }
   return merged;

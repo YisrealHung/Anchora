@@ -30,8 +30,9 @@ inline bool hasSource(const Args& args) {
   return args.has("orbbec") || args.has("camera") || args.has("euroc") || args.has("tum");
 }
 
-// `with_depth` loads the depth stream where the source has one (Orbbec, TUM).
-inline std::unique_ptr<ImageSource> openSource(const Args& args, bool with_depth = false) {
+// `with_depth` loads the depth stream where the source has one (Orbbec, TUM), `stereo` the right images instead (TUM).
+inline std::unique_ptr<ImageSource> openSource(const Args& args, bool with_depth = false, bool stereo = false) {
+  if (stereo && !args.has("tum")) throw std::runtime_error("a stereo pair (depth.stereo_baseline) needs --tum or --rig-dir");
   if (args.has("orbbec")) {
 #ifdef ANCHORA_HAS_ORBBEC
     OrbbecOptions options;
@@ -49,9 +50,9 @@ inline std::unique_ptr<ImageSource> openSource(const Args& args, bool with_depth
 #endif
   }
   if (args.has("tum")) {
-    auto tum = std::make_unique<TumSource>(args.get("tum"), with_depth);
+    auto tum = std::make_unique<TumSource>(args.get("tum"), with_depth, stereo ? 0.005 : 0.02, stereo);
     std::cout << "TUM sequence " << args.get("tum") << ": " << tum->size() << " frames";
-    if (with_depth) std::cout << ", " << tum->framesWithDepth() << " with depth";
+    if (with_depth) std::cout << ", " << tum->framesWithDepth() << (stereo ? " with a right image" : " with depth");
     std::cout << "\n";
     return tum;
   }
