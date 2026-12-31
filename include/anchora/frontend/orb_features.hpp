@@ -33,5 +33,8 @@ std::vector<OrbKeypoint> detectOrb(const cv::Mat& gray, const OrbConfig& config 
 // Descriptors at given pixels of the image itself (level 0), one per pixel; `ok` false near the border, where there
 // is none.
 std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::Point2f>& pixels, std::vector<bool>* ok);
+// The same in the image made smaller by scale_factor^octave: how the pixels looked from that much further away.
+std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::Point2f>& pixels, std::vector<bool>* ok,
+                                    int octave, double scale_factor);
 
 }  // namespace anchora

@@ -31,3 +31,8 @@ ransac_method: usac
 redetect_ratio: 0.85
 redetect_max_interval: 5
 use_clahe: false
+# The next three are left out here because their default depends on the sensors: on with several cameras without an IMU or
+# wheels, off otherwise (docs/design/04_frontend_tracking.md).
+#   klt_method: "own" (fewer pixels, about half the time; klt_window and klt_refine_window only set the border then) or "opencv"
+#   first_patch_half: compare every feature with the patch it was found in, this many pixels to each side (9); 0: off
+#   limit_tracks: the most crowded cells give up their youngest tracks when there are more than max_features

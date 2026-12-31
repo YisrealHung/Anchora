@@ -818,6 +818,32 @@ TEST(MonocularOdometry, TheLocalMapFindsPointsAgainUnderTheirNewTracks) {
   EXPECT_LT(swapped_ate, 0.02);
 }
 
+TEST(MonocularOdometry, TheLocalMapFindsPointsAgainFromMuchCloser) {
+  // Out at 3 m from the wall and back at 1.9 m: what was seen on the way out is 1.6 times as large now.
+  const auto closer = [](int i) {
+    StampedPose p = outAndBack(i);
+    const double s = i / kFps;
+    p.p.z() = 1.1 * std::clamp((s - 2.5) / 2.0, 0.0, 1.0);
+    return p;
+  };
+  OdometryConfig config = synchronous();
+  config.reuse_mode = "rgbd";
+  config.loop_closure = config.global_ba = false;
+  config.fixed_older_keyframes = config.local_map_matching = config.ba.fast_solver = true;
+  const ReuseRun r = runWall(config, closer, 240);
+  const ReuseRun swapped = runWall(config, closer, 240, 135);  // another texture once it is closer
+  EvaluationOptions rigid;
+  rigid.with_scale = false;
+  const double ate = evaluateSegment(r.estimate, r.truth, rigid).ate_rmse_m;
+  std::printf("[ odometry ] back at 1.9 m instead of 3 m: %d points merged, with another texture %d, ATE %.4f m\n", r.merged,
+              swapped.merged, ate);
+  EXPECT_EQ(r.lost, 0);
+  // The view from closer covers about 60 % of what 3 m would show again; 44 without the smaller image.
+  EXPECT_GT(r.merged, 70);
+  EXPECT_LT(swapped.merged, r.merged / 5);
+  EXPECT_LT(ate, 0.01);
+}
+
 TEST(MonocularOdometry, MapReuseDoesNotFindLandmarksWhoseAppearanceChanged) {
   // The wall gets another texture at the turn: the geometry predicts the old landmarks
   // exactly, but their descriptors no longer match the image.
@@ -975,15 +1001,14 @@ TEST(MonocularOdometry, GlobalBaThinsOutTheObservationsEvenly) {
   EXPECT_LE(longest, 2);
 }
 
-TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOnForOneRgbdCameraAlone) {
+TEST(MonocularOdometry, TheFixedKeyframeSwitchesAreOnForRgbdCamerasAlone) {
   const auto off = [](const OdometryConfig& c) {
     return !c.ba.fast_solver && !c.fixed_older_keyframes && !c.local_map_matching;
   };
   EXPECT_TRUE(off(OdometryConfig{}));
   EXPECT_TRUE(off(monocularOdometryConfig()));
-  // Several cameras have the fast solver only.
-  const OdometryConfig several = rgbdOdometryConfig(2);
-  EXPECT_TRUE(several.ba.fast_solver && !several.fixed_older_keyframes && !several.local_map_matching);
+  const OdometryConfig several = rgbdOdometryConfig(4);
+  EXPECT_TRUE(several.ba.fast_solver && several.fixed_older_keyframes && several.local_map_matching);
   EXPECT_TRUE(off(rgbdOdometryConfig(2, true)));
   EXPECT_TRUE(off(rgbdOdometryConfig(1, true)));
   const OdometryConfig config = rgbdOdometryConfig();

@@ -54,6 +54,19 @@ class IFeatureTracker {
    偵測是最耗時的一步，所以不是每幀都做：追蹤中的點少於 `redetect_ratio × max_features`
    （預設 85%）、或距上次偵測已 `redetect_max_interval` 幀（預設 5，讓逐漸變空的格子也會補上）時才偵測。
 
+## 自己的光流、最初影像校正與軌跡上限
+
+多台相機、沒有 IMU 與輪子時預設開啟，其他情況關閉（[比較](../validation/2026-12-31_rig_backend_and_flow.md)）。
+
+- **自己的光流**（`klt_method: own`，`patch_flow.cpp`）：反向組合的 Lucas–Kanade，用 SIMD 計算。
+  大視窗 24×11 個像素（每隔一列取一列，涵蓋 24×21），小視窗 8×9，梯度只算一次，不必建立整張梯度影像。
+  步驟與檢查和原本相同，精度差不多，時間約一半。
+- **最初影像校正**（`first_patch_half: 9`，`first_patch.cpp`）：逐幀追蹤的小誤差會累積，點會慢慢滑走。
+  每個點記住第一次看到時周圍 19×19 的影像，每幀再和它對一次：先沿用上次的變形，只修正 9×9 範圍的位移；
+  不夠像（相關 < 0.97）才重新估計仿射變形與亮度。修正超過 1 px 或相關 < 0.8 就不採用，連續 3 次後改記現在的影像。
+- **軌跡上限**（`limit_tracks: true`）：格子的配額只管補點，點移動後會擠在一起。往後看的相機最明顯，全部往中間擠，邊緣又一直補。
+  總數超過 `max_features` 時，從最擠的格子刪掉最年輕的軌跡。
+
 ## 網格角點偵測（自行實作的 Shi–Tomasi 選點）
 
 1. 對整張影像計算最小特徵值響應 R（`cornerMinEigenVal`，Shi & Tomasi 1994）。
@@ -71,13 +84,15 @@ class IFeatureTracker {
 門檻用的全圖最大響應會被快取，只在超過一半格子需要補點、或每 30 幀時重新對全圖計算。
 實測（i5-8300H，640×480）偵測時間由 5.4 ms 降到約 0.9 ms。
 
+**多核心**：全圖響應分成 12 條、各格的候選點也分開算，再依序挑選，結果逐位元相同。三台以上時每台相機只用一個執行緒，不分。
+
 與 OpenCV `goodFeaturesToTrack` 的差異：網格配額、全圖門檻、增量計算，以及與既有軌跡一起做距離抑制。
 
 ## 參數（`FrontendConfig`，預設值針對 640×480）
 
 | 參數 | 預設 | 說明 |
 | --- | --- | --- |
-| max_features | 單台 RGB-D 800；單目、多台 RGB-D 每台 200 | 全圖目標特徵數。200 個時，急轉彎中有深度的特徵太少，會跟丟（`docs/validation/2026-12-28_more_features_tum6.md`） |
+| max_features | 單台 RGB-D 800；單目與兩台 200；三台以上每台 140 | 全圖目標特徵數。200 個時，急轉彎中有深度的特徵太少，會跟丟（`docs/validation/2026-12-28_more_features_tum6.md`） |
 | grid_cols × grid_rows | 8 × 6 | 配額網格 |
 | min_distance_px | 單台 RGB-D 7；單目、多台 RGB-D 15 | 特徵最小間距。要和 `max_features` 一起改，否則放不下更多特徵 |
 | quality_level | 0.01 | 相對全圖最大響應 |
@@ -97,6 +112,10 @@ class IFeatureTracker {
 | ransac_max_iterations | 250 | 對極 RANSAC 迭代上限 |
 | redetect_ratio | 0.85 | 追蹤點少於此比例才補偵測 |
 | redetect_max_interval | 5 | 最多隔幾幀一定補偵測一次（1 = 每幀） |
+| klt_method | 多台 `own`，其他 `opencv` | `own` 時視窗大小固定，`klt_window` 不改變它 |
+| first_patch_half | 多台 9，其他 0 = 關閉 | 最初影像的半徑 |
+| first_patch_max_shift_px / first_patch_min_correlation | 1.0 / 0.8 | 校正的上限與最低相關 |
+| limit_tracks | 多台 true，其他 false | 軌跡總數不超過 `max_features` |
 | use_clahe | false | 局部對比增強，只用於追蹤與偵測；ORB 描述子用原始影像 |
 
 ## 已知限制（之後階段處理）
@@ -134,6 +153,7 @@ EuRoC 或自錄資料上重新量測。
 - Shi & Tomasi, "Good Features to Track", CVPR 1994。
 - Lucas & Kanade, "An Iterative Image Registration Technique with an Application to Stereo Vision", IJCAI 1981。
 - Bouguet, "Pyramidal Implementation of the Lucas Kanade Feature Tracker", Intel 技術報告 2000。
+- Baker & Matthews, "Lucas-Kanade 20 Years On: A Unifying Framework", IJCV 2004（反向組合）。
 - Kalal, Mikolajczyk & Matas, "Forward-Backward Error: Automatic Detection of Tracking Failures", ICPR 2010。
 - Fischler & Bolles, "Random Sample Consensus", CACM 1981。
 - Nistér, "An Efficient Solution to the Five-Point Relative Pose Problem", TPAMI 2004。

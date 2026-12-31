@@ -24,4 +24,9 @@ struct GridDetectorState {
 std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vector<cv::Point2f>& existing,
                                             const FrontendConfig& config, GridDetectorState* state = nullptr);
 
+// Which of these tracks to keep so that at most max_features are left: every cell keeps its oldest ones, up to a
+// number that is the same for all cells. All of them if they are not more than max_features.
+std::vector<bool> thinCrowdedCells(const std::vector<cv::Point2f>& pixels, const std::vector<int>& ages, cv::Size image,
+                                   const FrontendConfig& config);
+
 }  // namespace anchora

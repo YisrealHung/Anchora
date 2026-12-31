@@ -281,8 +281,32 @@ struct BoxRun {
   double odom_end_error_m = 0.0;                      // the same for the continuous pose
   double largest_step_m = 0.0, largest_odom_step_m = 0.0;  // error of the motion between two images
   int unknown_motion = 0;    // poses whose continuous one is not connected to the one before
+  int merged = 0;            // points found again under a new track
   int seen_by_both = 0;      // landmarks observed by the front and the back camera
 };
+
+// What the trackers do with setKeepKeypoints.
+void describe(TrackedFrame* frame) {
+  for (size_t c = 0; c <= frame->other_cameras.size(); ++c) {
+    std::vector<cv::Point2f> pixels;
+    std::vector<TrackedFeature*> features;
+    for (TrackedFeature& f : frame->features) {
+      if (cameraOfTrack(f.id) != static_cast<int>(c)) continue;
+      pixels.push_back(f.pixel);
+      features.push_back(&f);
+    }
+    std::vector<bool> ok;
+    auto& keypoints = c == 0 ? frame->keypoints : frame->other_cameras[c - 1].keypoints;
+    auto& normalized = c == 0 ? frame->keypoints_normalized : frame->other_cameras[c - 1].keypoints_normalized;
+    keypoints = describeAt(c == 0 ? frame->gray : frame->other_cameras[c - 1].gray, pixels, &ok);
+    normalized.assign(pixels.size(), {NAN, NAN});
+    for (size_t i = 0; i < pixels.size(); ++i) {
+      if (!ok[i]) continue;
+      normalized[i] = features[i]->normalized;
+      features[i]->keypoint = static_cast<int>(i);
+    }
+  }
+}
 
 BoxRun runBox(OdometryConfig config, bool rig_landmarks, int frames, const std::function<StampedPose(double)>& path,
               const std::function<bool(int)>& blank, bool repeat = false, int gap_at = -1) {
@@ -302,7 +326,10 @@ BoxRun runBox(OdometryConfig config, bool rig_landmarks, int frames, const std::
   std::optional<Pose> first, first_truth, first_odom, last, last_truth, last_odom;
   for (int i = 0; i < frames; ++i) {
     const StampedPose truth = path(i / 30.0);
-    const OdometryResult r = odometry.process(box.frame(truth, blank, gap_at < 0 || i < gap_at || i >= gap_at + 5));
+    TrackedFrame frame = box.frame(truth, blank, gap_at < 0 || i < gap_at || i >= gap_at + 5);
+    if (odometry.usesLocalMap()) describe(&frame);
+    const OdometryResult r = odometry.process(frame);
+    out.merged += r.local_merged;
     out.lost += r.event == OdometryEvent::TrackingLost ? 1 : 0;
     out.relocalized += r.event == OdometryEvent::Relocalized ? 1 : 0;
     out.loops += r.loop_closed ? 1 : 0;
@@ -428,6 +455,30 @@ TEST(RigLandmarks, TheBackCameraRecognizesWhatTheFrontSawOnTheWayThere) {
   EXPECT_GT(all.seen_by_both, 100);
   EXPECT_EQ(first.seen_by_both, 0);
   EXPECT_LT(all.end_error_m, 0.02);
+}
+
+TEST(RigLocalMap, EveryCameraFindsItsPointsAgain) {
+  // Sideways and back, without ORB landmarks and loops: only the local map can tell that a point is an old one.
+  const auto path = [](double s) { return standAt(s, {s < 3.0 ? 0.6 * s : 1.8 - 0.6 * (s - 3.0), 0.03 * std::sin(1.1 * s), 0.0}, 0.0); };
+  const auto run = [&](bool on, const std::function<bool(int)>& blank) {
+    OdometryConfig config;
+    config.loop_closure = config.global_ba = false;
+    config.ba.fast_solver = true;
+    config.fixed_older_keyframes = config.local_map_matching = on;
+    return runBox(config, false, 180, path, blank);
+  };
+  const auto none = [](int) { return false; };
+  const auto back_blank = [](int camera) { return camera == 1; };
+  const BoxRun off = run(false, none), both = run(true, none), front = run(true, back_blank), back = run(true, kFrontBlank);
+  std::printf("[ rig ] sideways and back: %d points merged with both cameras, %d with the first, %d with the second; "
+              "end error %.4f %.4f %.4f m (off %.4f m)\n", both.merged, front.merged, back.merged, both.end_error_m,
+              front.end_error_m, back.end_error_m, off.end_error_m);
+  EXPECT_EQ(off.merged, 0);
+  EXPECT_EQ(both.lost + front.lost + back.lost, 0);
+  EXPECT_GT(front.merged, 100);
+  EXPECT_GT(back.merged, 100);
+  EXPECT_GT(both.merged, 0.8 * (front.merged + back.merged));
+  EXPECT_LT(both.end_error_m, 0.01);
 }
 
 constexpr const char* kRigYaml = R"(version: 1

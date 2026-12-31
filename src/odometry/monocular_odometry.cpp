@@ -91,10 +91,9 @@ OdometryConfig monocularOdometryConfig() {
   return c;
 }
 
-OdometryConfig rgbdOdometryConfig(size_t cameras, bool imu_or_wheels) {
+OdometryConfig rgbdOdometryConfig(size_t /*cameras*/, bool imu_or_wheels) {
   OdometryConfig c;
-  if (!imu_or_wheels) c.ba.fast_solver = true;
-  if (cameras <= 1 && !imu_or_wheels) c.fixed_older_keyframes = c.local_map_matching = true;
+  if (!imu_or_wheels) c.ba.fast_solver = c.fixed_older_keyframes = c.local_map_matching = true;
   return c;
 }
 
@@ -1069,7 +1068,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
   // decision whether it is lost.
   bool local_confirms = false;
   std::vector<LocalMatch> local_found;
-  if (usesLocalMap() && camera_ && !frame.keypoints.empty()) {
+  if (usesLocalMap() && camera_ && hasKeypoints(frame)) {
     const auto local_start = std::chrono::steady_clock::now();
     refreshLocalMap(ids);
     local_confirms = refineWithLocalMap(frame, {ids, object, image, provisional, threshold}, &ok, &rvec, &tvec, &inliers,
@@ -1260,7 +1259,7 @@ OdometryResult MonocularOdometry::process(const TrackedFrame& frame) {
       }
     }
   }
-  if (usesLocalMap() && !frame.keypoints.empty()) updateLocalMap(frame, pose, local_found, &result);
+  if (usesLocalMap() && hasKeypoints(frame)) updateLocalMap(frame, pose, local_found, &result);
   pruneMap(alive);
 
   if (state_ == OdometryState::Probation && ++frames_since_init_ >= config_.probation_frames) {
@@ -3301,9 +3300,11 @@ bool MonocularOdometry::relocalize(const TrackedFrame& frame, Pose* cam_from_wor
   return true;
 }
 
-bool MonocularOdometry::holdsOlderKeyframes() const { return config_.fixed_older_keyframes && rgbd_ && rig_.single(); }
+bool MonocularOdometry::holdsOlderKeyframes() const { return config_.fixed_older_keyframes && rgbd_; }
 
-bool MonocularOdometry::usesLocalMap() const { return config_.local_map_matching && rgbd_ && rig_.single(); }
+bool MonocularOdometry::usesLocalMap() const {
+  return config_.local_map_matching && rgbd_ && (rig_.single() || rig_imaging_.size() == rig_.cameras.size());
+}
 
 void MonocularOdometry::recordViews(const Keyframe& kf) {
   if (!holdsOlderKeyframes() && !usesLocalMap()) return;

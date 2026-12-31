@@ -1,8 +1,10 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 // The part of MonocularOdometry that finds points again after their track has ended, by descriptor and at the place
 // where the pose expects them (docs/design/22_fixed_keyframes.md).
+#include "anchora/frontend/orb_features.hpp"
 #include "anchora/geometry/rotation.hpp"
 #include "anchora/odometry/monocular_odometry.hpp"
+#include "anchora/odometry/rig_pnp.hpp"
 
 #include "odometry_helpers.hpp"
 
@@ -11,8 +13,11 @@
 #include <opencv2/calib3d.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <future>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <unordered_set>
 #include <utility>
@@ -84,7 +89,68 @@ Pose refinePose(Pose p, const std::vector<PointPair>& points, double threshold) 
   return p;
 }
 
+struct RigPoint {
+  int camera;
+  Eigen::Vector3d world;
+  Eigen::Vector2d normalized;
+};
+
+// The same with several cameras, for the pose of the first one; errors in its normalized coordinates (`scale`: how
+// much longer the focal length of each is).
+Pose refineRigPose(Pose p, const std::vector<RigPoint>& points, const RigGeometry& rig, const std::vector<double>& scale,
+                   double threshold) {
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    const double huber = threshold / 3.0, cut = threshold * (iteration < 3 ? 3.0 : 1.5);
+    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 1> b = Eigen::Matrix<double, 6, 1>::Zero();
+    int used = 0;
+    for (const RigPoint& m : points) {
+      const auto c = static_cast<size_t>(m.camera);
+      const Pose& cam = rig.cameras[c].cam_from_ref;
+      const Eigen::Vector3d in_ref = p.apply(m.world);
+      const Eigen::Vector3d q = cam.R * in_ref + cam.t;
+      if (q.z() <= 1e-6) continue;
+      const double iz = 1.0 / q.z(), u = q.x() * iz, v = q.y() * iz;
+      const Eigen::Vector2d e = scale[c] * Eigen::Vector2d(u - m.normalized.x(), v - m.normalized.y());
+      const double n = e.norm();
+      if (n > cut) continue;
+      const double w = n <= huber ? 1.0 : huber / n;
+      Eigen::Matrix<double, 2, 3> projection;
+      projection << iz, 0.0, -u * iz, 0.0, iz, -v * iz;
+      const Eigen::Matrix<double, 2, 3> by_point = scale[c] * projection * cam.R;
+      Eigen::Matrix<double, 2, 6> J;  // left perturbation of the first camera's pose: rotation, translation
+      for (int row = 0; row < 2; ++row) J.block<1, 3>(row, 0) = in_ref.cross(by_point.row(row).transpose()).transpose();
+      J.rightCols<3>() = by_point;
+      H.noalias() += w * J.transpose() * J;
+      b.noalias() -= w * J.transpose() * e;
+      ++used;
+    }
+    if (used < 10) return p;
+    const Eigen::Matrix<double, 6, 1> d = H.ldlt().solve(b);
+    if (!d.allFinite()) return p;
+    const Eigen::Vector3d r = d.head<3>();
+    const double angle = r.norm();
+    const Eigen::Matrix3d dR = angle > 1e-12 ? Eigen::AngleAxisd(angle, r / angle).toRotationMatrix()
+                                             : Eigen::Matrix3d(Eigen::Matrix3d::Identity());
+    p = {dR * p.R, dR * p.t + d.tail<3>()};
+    if (iteration >= 4 && d.norm() < 1e-7) break;
+  }
+  return p;
+}
+
 }  // namespace
+
+const std::vector<OrbKeypoint>& MonocularOdometry::keypointsOf(const TrackedFrame& frame, int camera) {
+  return camera == 0 ? frame.keypoints : frame.other_cameras.at(static_cast<size_t>(camera - 1)).keypoints;
+}
+
+bool MonocularOdometry::hasKeypoints(const TrackedFrame& frame) const {
+  if (!rig_.single() && frame.other_cameras.size() + 1 != rig_.cameras.size()) return false;
+  for (int c = 0; c < cameraCount(); ++c) {
+    if (!keypointsOf(frame, c).empty()) return true;
+  }
+  return false;
+}
 
 void MonocularOdometry::refreshLocalMap(const std::vector<int64_t>& tracked) {
   if (local_epoch_ != landmark_epoch_ || local_version_ != map_version_) {
@@ -108,10 +174,17 @@ void MonocularOdometry::refreshLocalMap(const std::vector<int64_t>& tracked) {
   }
   local_map_.clear();
   if (!has_last_good_) return;
-  const Pose& p = last_good_pose_;
-  const Eigen::Vector3d center = p.centerInA();
+  // Each point as seen from the camera whose tracks showed it.
+  std::vector<Pose> poses;
+  std::vector<Eigen::Vector3d> centers;
+  for (int c = 0; c < cameraCount(); ++c) {
+    poses.push_back(rig_.camFromWorld(c, last_good_pose_));
+    centers.push_back(poses.back().centerInA());
+  }
   const auto add = [&](int64_t id, const LocalLandmark& q, const Eigen::Vector3d& position) {
-    const Eigen::Vector3d view = position - center;
+    const auto c = static_cast<size_t>(cameraOfTrack(id));
+    const Pose& p = poses[c];
+    const Eigen::Vector3d view = position - centers[c];
     const double z = p.R.row(2).dot(view), length = view.norm();
     if (z < 0.5 * length || view.dot(q.normal) < 0.5 * length) return;
     local_map_.push_back(q);
@@ -124,7 +197,9 @@ void MonocularOdometry::refreshLocalMap(const std::vector<int64_t>& tracked) {
     near_keyframe_ = newest;
     near_.clear();
     for (const auto& [id, q] : retired_) {
-      const Eigen::Vector3d view = q.position - center;
+      const auto c = static_cast<size_t>(cameraOfTrack(id));
+      const Pose& p = poses[c];
+      const Eigen::Vector3d view = q.position - centers[c];
       const double length = view.norm();
       if (length > 2.0 * q.distance || length < 0.5 * q.distance || p.R.row(2).dot(view) < 0.3 * length ||
           view.dot(q.normal) < 0.4 * length) {
@@ -147,68 +222,139 @@ void MonocularOdometry::refreshLocalMap(const std::vector<int64_t>& tracked) {
   }
 }
 
-std::vector<MonocularOdometry::LocalMatch> MonocularOdometry::matchLocalMap(const TrackedFrame& frame, const Pose& pose,
-                                                                            double radius_px,
-                                                                            const std::vector<bool>& used) const {
-  const auto& keypoints = frame.keypoints;
+std::vector<MonocularOdometry::LocalMatch> MonocularOdometry::matchLocalMap(
+    const TrackedFrame& frame, const Pose& pose, double radius_px, const std::vector<std::vector<bool>>& used) const {
+  std::vector<std::future<std::vector<LocalMatch>>> others;
+  for (int c = 1; c < cameraCount(); ++c) {
+    others.push_back(std::async(std::launch::async, [&, c] {
+      return matchLocalMapIn(c, frame, rig_.camFromWorld(c, pose), radius_px, used[static_cast<size_t>(c)]);
+    }));
+  }
+  std::vector<LocalMatch> all = matchLocalMapIn(0, frame, pose, radius_px, used[0]);
+  for (auto& other : others) {
+    const std::vector<LocalMatch> more = other.get();
+    all.insert(all.end(), more.begin(), more.end());
+  }
+  return all;
+}
+
+std::vector<MonocularOdometry::LocalMatch> MonocularOdometry::matchLocalMapIn(int camera, const TrackedFrame& frame,
+                                                                              const Pose& pose, double radius_px,
+                                                                              const std::vector<bool>& used) const {
+  const auto& keypoints = keypointsOf(frame, camera);
+  if (keypoints.empty()) return {};
+  const auto index = static_cast<size_t>(camera);
+  const CameraImages* other = camera > 0 ? &frame.other_cameras[index - 1] : nullptr;
+  const cv::Mat& gray = other ? other->gray : frame.gray;
+  const cv::Mat& depth_m = other ? other->depth_m : frame.depth_m;
+  const auto& normalized = other ? other->keypoints_normalized : frame.keypoints_normalized;
+  const CameraModelPtr& model = other ? rig_imaging_[index].camera : camera_;
+  const DepthSampler* sampler = other ? rig_samplers_[index].get() : depth_sampler_.get();
   constexpr int kCell = 20;
-  const int cols = frame.gray.cols / kCell + 1, rows = frame.gray.rows / kCell + 1;
+  const int cols = gray.cols / kCell + 1, rows = gray.rows / kCell + 1;
   std::vector<std::vector<int>> grid(static_cast<size_t>(cols * rows));
   for (size_t k = 0; k < keypoints.size(); ++k) {
-    if (std::isnan(frame.keypoints_normalized[k].x)) continue;
+    if (std::isnan(normalized[k].x)) continue;
     const int x = std::clamp(static_cast<int>(keypoints[k].pixel.x) / kCell, 0, cols - 1);
     const int y = std::clamp(static_cast<int>(keypoints[k].pixel.y) / kCell, 0, rows - 1);
     grid[static_cast<size_t>(y * cols + x)].push_back(static_cast<int>(k));
   }
   const Eigen::Vector3d center = pose.centerInA();
   const double log_scale = std::log(static_cast<double>(config_.orb.scale_factor));
-  std::vector<int> owner(keypoints.size(), -1), distance(keypoints.size(), 257);
-  std::vector<LocalMatch> candidates;
+  const auto cell = [](double v) { return static_cast<int>(std::floor(v / kCell)); };
+  // Calls f(k) for the keypoints within r of uv.
+  const auto around = [&](const Eigen::Vector2d& uv, double r, const auto& f) {
+    for (int y = std::max(0, cell(uv.y() - r)); y <= std::min(rows - 1, cell(uv.y() + r)); ++y) {
+      for (int x = std::max(0, cell(uv.x() - r)); x <= std::min(cols - 1, cell(uv.x() + r)); ++x) {
+        for (int k : grid[static_cast<size_t>(y * cols + x)]) {
+          const cv::Point2f& o = keypoints[static_cast<size_t>(k)].pixel;
+          if (std::hypot(o.x - uv.x(), o.y - uv.y()) <= r) f(static_cast<size_t>(k));
+        }
+      }
+    }
+  };
+  // The keypoints are described in the image itself. A landmark that was seen from further away covers more of it
+  // now: for these the keypoints around are described again in a smaller image. Each does for three levels.
+  struct Expected {
+    const LocalLandmark* landmark;
+    double z;
+    Eigen::Vector2d uv;
+    double radius;
+    size_t scale;  // of kScales
+  };
+  constexpr std::array<int, 3> kScales{0, 3, 6};
+  std::vector<Expected> expected;
+  std::array<std::vector<Descriptor>, kScales.size()> descriptors;
+  std::array<std::vector<char>, kScales.size()> described;
   for (const LocalLandmark& q : local_map_) {
+    if (cameraOfTrack(q.id) != camera) continue;
     const Eigen::Vector3d p = pose.apply(q.position);
     if (p.z() <= 0.05) continue;
     Eigen::Vector2d uv;
-    if (!camera_->project(p, &uv)) continue;
-    if (uv.x() < 0 || uv.y() < 0 || uv.x() >= frame.gray.cols || uv.y() >= frame.gray.rows) continue;
+    if (!model->project(p, &uv)) continue;
+    if (uv.x() < 0 || uv.y() < 0 || uv.x() >= gray.cols || uv.y() >= gray.rows) continue;
     const double view = (q.position - center).norm();
     const int level = std::clamp(q.octave + static_cast<int>(std::lround(std::log(q.distance / view) / log_scale)), 0,
                                  config_.orb.levels - 1);
     const double r = radius_px * std::pow(config_.orb.scale_factor, std::min(level, 4));
-    int best = 257, second = 257, at = -1;
-    const auto cell = [](double v) { return static_cast<int>(std::floor(v / kCell)); };
-    for (int y = std::max(0, cell(uv.y() - r)); y <= std::min(rows - 1, cell(uv.y() + r)); ++y) {
-      for (int x = std::max(0, cell(uv.x() - r)); x <= std::min(cols - 1, cell(uv.x() + r)); ++x) {
-        for (int k : grid[static_cast<size_t>(y * cols + x)]) {
-          const OrbKeypoint& o = keypoints[static_cast<size_t>(k)];
-          if (std::abs(o.octave - level) > 1) continue;
-          if (std::hypot(o.pixel.x - uv.x(), o.pixel.y - uv.y()) > r) continue;
-          const int d = hammingDistance(o.descriptor, q.descriptor);
-          // The same corner on another level does not compete.
-          const bool other = at < 0 || cv::norm(keypoints[static_cast<size_t>(at)].pixel - o.pixel) > 4.0;
-          if (d < best) {
-            if (other) second = best;
-            best = d;
-            at = k;
-          } else if (d < second && other) {
-            second = d;
-          }
-        }
-      }
+    const size_t scale = level < 2 ? 0 : level < 5 ? 1 : 2;
+    expected.push_back({&q, p.z(), uv, r, scale});
+    if (scale == 0) continue;
+    described[scale].resize(keypoints.size(), 0);
+    around(uv, r, [&](size_t k) { described[scale][k] = 1; });
+  }
+  for (size_t s = 1; s < kScales.size(); ++s) {
+    std::vector<size_t> wanted;
+    std::vector<cv::Point2f> pixels;
+    for (size_t k = 0; k < described[s].size(); ++k) {
+      if (!described[s][k]) continue;
+      wanted.push_back(k);
+      pixels.push_back(keypoints[k].pixel);
     }
+    if (wanted.empty()) continue;
+    std::vector<bool> ok;
+    const std::vector<OrbKeypoint> smaller = describeAt(gray, pixels, &ok, kScales[s], config_.orb.scale_factor);
+    descriptors[s].resize(keypoints.size());
+    for (size_t i = 0; i < wanted.size(); ++i) {
+      descriptors[s][wanted[i]] = smaller[i].descriptor;
+      described[s][wanted[i]] = ok[i] ? 1 : 0;
+    }
+  }
+  const auto own = std::find_if(frame.features.begin(), frame.features.end(),
+                                [&](const TrackedFeature& f) { return cameraOfTrack(f.id) == camera; });
+  const auto first_feature = static_cast<size_t>(own - frame.features.begin());
+  std::vector<int> owner(keypoints.size(), -1), distance(keypoints.size(), 257);
+  std::vector<LocalMatch> candidates;
+  for (const Expected& e : expected) {
+    const LocalLandmark& q = *e.landmark;
+    int best = 257, second = 257, at = -1;
+    around(e.uv, e.radius, [&](size_t k) {
+      if (e.scale > 0 && !described[e.scale][k]) return;
+      const int d = hammingDistance(e.scale > 0 ? descriptors[e.scale][k] : keypoints[k].descriptor, q.descriptor);
+      // The same corner twice does not compete.
+      const bool another = at < 0 || cv::norm(keypoints[static_cast<size_t>(at)].pixel - keypoints[k].pixel) > 4.0;
+      if (d < best) {
+        if (another) second = best;
+        best = d;
+        at = static_cast<int>(k);
+      } else if (d < second && another) {
+        second = d;
+      }
+    });
     if (at < 0 || best > kMaxHamming || best > kMaxRatio * second) continue;
     const auto k = static_cast<size_t>(at);
     if (used[k] || best >= distance[k]) continue;
-    if (depth_sampler_ && !frame.depth_m.empty()) {
-      const double measured = depth_sampler_->sample(frame.depth_m, keypoints[k].pixel);
-      if (measured > 0.0 && !depthAgrees(p.z(), measured)) continue;
-    } else if (depth_sampler_ && depth_sampler_->stereo()) {  // keypoint k is feature k
-      const double measured = frame.features[k].depth_m;
-      if (measured > 0.0 && !depthAgrees(p.z(), measured)) continue;
+    if (sampler && !depth_m.empty()) {
+      const double measured = sampler->sample(depth_m, keypoints[k].pixel);
+      if (measured > 0.0 && !depthAgrees(e.z, measured, camera)) continue;
+    } else if (sampler && sampler->stereo()) {  // keypoint k is feature k of this camera
+      const double measured = frame.features[first_feature + k].depth_m;
+      if (measured > 0.0 && !depthAgrees(e.z, measured, camera)) continue;
     }
     distance[k] = best;
     owner[k] = static_cast<int>(candidates.size());
-    const cv::Point2f& n = frame.keypoints_normalized[k];
-    candidates.push_back({at, q.position, {n.x, n.y}, q.id});
+    const cv::Point2f& n = normalized[k];
+    candidates.push_back({camera, at, q.position, {n.x, n.y}, q.id});
   }
   std::vector<LocalMatch> out;
   for (int i : owner) {
@@ -227,13 +373,28 @@ bool MonocularOdometry::refineWithLocalMap(const TrackedFrame& frame, const Trac
     return Eigen::Vector3d(tracks.object[i].x, tracks.object[i].y, tracks.object[i].z);
   };
   const auto trackPixel = [&](size_t i) { return Eigen::Vector2d(tracks.image[i].x, tracks.image[i].y); };
+  // Errors count in the normalized coordinates of the first camera.
+  std::vector<double> scale{1.0};
+  for (int c = 1; c < cameraCount(); ++c) scale.push_back(rig_.cameras[static_cast<size_t>(c)].focal_px / rig_.cameras[0].focal_px);
+  const auto cameraPoses = [&](const Pose& p) {
+    std::vector<Pose> out;
+    for (int c = 0; c < cameraCount(); ++c) out.push_back(rig_.camFromWorld(c, p));
+    return out;
+  };
+  const auto errorIn = [&](const std::vector<Pose>& poses, int camera, const Eigen::Vector3d& X, const Eigen::Vector2d& x) {
+    const auto c = static_cast<size_t>(camera);
+    return scale[c] * imageError(poses[c], X, x);
+  };
   const auto trackInliers = [&](const Pose& p) {
+    const std::vector<Pose> poses = cameraPoses(p);
     std::vector<int> in;
     for (size_t i = 0; i < n; ++i) {
-      if (imageError(p, trackPoint(i), trackPixel(i)) <= threshold) in.push_back(static_cast<int>(i));
+      if (errorIn(poses, cameraOfTrack(tracks.ids[i]), trackPoint(i), trackPixel(i)) <= threshold) in.push_back(static_cast<int>(i));
     }
     return in;
   };
+  std::vector<std::vector<bool>> used;
+  for (int c = 0; c < cameraCount(); ++c) used.emplace_back(keypointsOf(frame, c).size(), false);
   // A motion a handheld camera can make since the last good pose.
   const auto plausible = [&](const Pose& p) {
     if (!has_last_good_) return true;
@@ -253,9 +414,20 @@ bool MonocularOdometry::refineWithLocalMap(const TrackedFrame& frame, const Trac
     result->local_predicted = true;
     Pose predicted = last_good_pose_;
     if (last_motion_ns_ == last_good_timestamp_ns_) predicted = compose(last_motion_, last_good_pose_);
+    const std::vector<LocalMatch> wide = matchLocalMap(frame, predicted, kWidePx, used);
     std::vector<cv::Point3d> X;
     std::vector<cv::Point2d> x;
-    for (const LocalMatch& m : matchLocalMap(frame, predicted, kWidePx, std::vector<bool>(frame.keypoints.size(), false))) {
+    std::vector<RigMatch> rig_matches;
+    if (!rig_.single()) {
+      for (const LocalMatch& m : wide) rig_matches.push_back({m.position, m.observed, m.camera});
+      for (size_t i = 0; i < n; ++i) {
+        if (!tracks.provisional[i]) rig_matches.push_back({trackPoint(i), trackPixel(i), cameraOfTrack(tracks.ids[i])});
+      }
+      const RigPnpResult solved = solveRigPnp(rig_matches, rig_, threshold * rig_.cameras[0].focal_px, 200, &predicted);
+      start = solved.ref_from_world;
+      have = rig_matches.size() >= 15 && solved.found && solved.inliers.size() >= 10 && plausible(start);
+    }
+    for (const LocalMatch& m : wide) {
       X.emplace_back(m.position.x(), m.position.y(), m.position.z());
       x.emplace_back(m.observed.x(), m.observed.y());
     }
@@ -266,7 +438,7 @@ bool MonocularOdometry::refineWithLocalMap(const TrackedFrame& frame, const Trac
     }
     cv::Mat r, t;
     std::vector<int> agree;
-    if (X.size() >= 15 && solvePnPRansacSafe(X, x, 200, threshold, &r, &t, &agree) && agree.size() >= 10) {
+    if (rig_.single() && X.size() >= 15 && solvePnPRansacSafe(X, x, 200, threshold, &r, &t, &agree) && agree.size() >= 10) {
       start = toPose(r, t);
       have = plausible(start);
     }
@@ -278,26 +450,37 @@ bool MonocularOdometry::refineWithLocalMap(const TrackedFrame& frame, const Trac
   const std::vector<int> before = trackInliers(start);
   std::unordered_map<int64_t, int> keypoint_of;
   for (const auto& f : frame.features) keypoint_of[f.id] = f.keypoint;
-  std::vector<bool> used(frame.keypoints.size(), false);
   for (int i : before) {
     const int64_t id = tracks.ids[static_cast<size_t>(i)];
     if (!views_.count(id) && map_.at(id).observations < 30) continue;
     const int k = keypoint_of[id];
-    if (k >= 0) used[static_cast<size_t>(k)] = true;
+    if (k >= 0) used[static_cast<size_t>(cameraOfTrack(id))][static_cast<size_t>(k)] = true;
   }
   const std::vector<LocalMatch> local = matchLocalMap(frame, start, kNarrowPx, used);
 
-  std::vector<PointPair> points;
-  points.reserve(n + local.size());
-  for (size_t i = 0; i < n; ++i) {
-    if (!tracks.provisional[i]) points.emplace_back(trackPoint(i), trackPixel(i));
+  Pose refined;
+  if (rig_.single()) {
+    std::vector<PointPair> points;
+    points.reserve(n + local.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (!tracks.provisional[i]) points.emplace_back(trackPoint(i), trackPixel(i));
+    }
+    for (const LocalMatch& m : local) points.emplace_back(m.position, m.observed);
+    refined = refinePose(start, points, threshold);
+  } else {
+    std::vector<RigPoint> points;
+    points.reserve(n + local.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (!tracks.provisional[i]) points.push_back({cameraOfTrack(tracks.ids[i]), trackPoint(i), trackPixel(i)});
+    }
+    for (const LocalMatch& m : local) points.push_back({m.camera, m.position, m.observed});
+    refined = refineRigPose(start, points, rig_, scale, threshold);
   }
-  for (const LocalMatch& m : local) points.emplace_back(m.position, m.observed);
-  const Pose refined = refinePose(start, points, threshold);
 
   const auto countLocal = [&](const Pose& p) {
+    const std::vector<Pose> poses = cameraPoses(p);
     return static_cast<int>(std::count_if(local.begin(), local.end(), [&](const LocalMatch& m) {
-      return imageError(p, m.position, m.observed) <= threshold;
+      return errorIn(poses, m.camera, m.position, m.observed) <= threshold;
     }));
   };
   std::vector<int> after = trackInliers(refined);
@@ -317,29 +500,32 @@ bool MonocularOdometry::refineWithLocalMap(const TrackedFrame& frame, const Trac
     cv::Rodrigues(R, *rvec);
     *ok = true;
   }
+  const std::vector<Pose> poses = cameraPoses(chosen);
   for (const LocalMatch& m : local) {
-    if (imageError(chosen, m.position, m.observed) <= threshold) found->push_back(m);
+    if (errorIn(poses, m.camera, m.position, m.observed) <= threshold) found->push_back(m);
   }
   return result->local_inliers >= kConfirm && plausible(chosen);
 }
 
 void MonocularOdometry::updateLocalMap(const TrackedFrame& frame, const Pose& pose, const std::vector<LocalMatch>& found,
                                        OdometryResult* result) {
-  std::unordered_map<int, int64_t> track_of;  // keypoint -> track
+  std::map<std::pair<int, int>, int64_t> track_of;  // camera and keypoint -> track
   for (const auto& f : frame.features) {
-    if (f.keypoint >= 0) track_of[f.keypoint] = f.id;
+    if (f.keypoint >= 0) track_of[{cameraOfTrack(f.id), f.keypoint}] = f.id;
   }
   for (const LocalMatch& m : found) {
-    const auto track = track_of.find(m.keypoint);
+    const auto track = track_of.find({m.camera, m.keypoint});
     if (track != track_of.end() && mergePoint(m.id, track->second, pose, result)) ++result->local_merged;
   }
-  const Eigen::Vector3d center = pose.centerInA();
+  std::vector<Eigen::Vector3d> centers;
+  for (int c = 0; c < cameraCount(); ++c) centers.push_back(rig_.camFromWorld(c, pose).centerInA());
   for (const auto& f : frame.features) {
     if (f.keypoint < 0) continue;
     const auto it = map_.find(f.id);
     if (it == map_.end() || it->second.outlier_streak > 0) continue;
-    const Eigen::Vector3d view = it->second.position - center;
-    const OrbKeypoint& k = frame.keypoints[static_cast<size_t>(f.keypoint)];
+    const int camera = cameraOfTrack(f.id);
+    const Eigen::Vector3d view = it->second.position - centers[static_cast<size_t>(camera)];
+    const OrbKeypoint& k = keypointsOf(frame, camera)[static_cast<size_t>(f.keypoint)];
     LocalLandmark& look = looks_[f.id];
     look = LocalLandmark{};
     look.position = it->second.position;
@@ -420,7 +606,7 @@ bool MonocularOdometry::mergePoint(int64_t old, int64_t track, const Pose& pose,
   const Eigen::Vector3d position = retired != retired_.end() ? retired->second.position : in_window->second.position;
   const auto now = map_.find(track);
   if (now != map_.end() && !now->second.provisional) {
-    const double z = pose.apply(position).z();
+    const double z = trackingCamera(track, pose).apply(position).z();
     if ((now->second.position - position).norm() > 0.02 + 0.02 * z) return false;
   }
   for (const auto& kf : keyframes_) {

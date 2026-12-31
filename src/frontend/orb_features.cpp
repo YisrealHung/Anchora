@@ -110,4 +110,23 @@ std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::P
   return out;
 }
 
+std::vector<OrbKeypoint> describeAt(const cv::Mat& gray, const std::vector<cv::Point2f>& pixels, std::vector<bool>* ok,
+                                    int octave, double scale_factor) {
+  if (octave <= 0) return describeAt(gray, pixels, ok);
+  const double scale = std::pow(scale_factor, -octave);
+  cv::Mat small;
+  cv::resize(gray, small, cv::Size(cvRound(gray.cols * scale), cvRound(gray.rows * scale)), 0.0, 0.0, cv::INTER_AREA);
+  const float sx = static_cast<float>(small.cols) / static_cast<float>(gray.cols);
+  const float sy = static_cast<float>(small.rows) / static_cast<float>(gray.rows);
+  std::vector<cv::Point2f> scaled;
+  scaled.reserve(pixels.size());
+  for (const cv::Point2f& p : pixels) scaled.emplace_back((p.x + 0.5f) * sx - 0.5f, (p.y + 0.5f) * sy - 0.5f);
+  std::vector<OrbKeypoint> out = describeAt(small, scaled, ok);
+  for (size_t i = 0; i < out.size(); ++i) {
+    out[i].pixel = pixels[i];
+    out[i].octave = octave;
+  }
+  return out;
+}
+
 }  // namespace anchora

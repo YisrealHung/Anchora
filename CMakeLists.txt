@@ -91,8 +91,10 @@ if(ANCHORA_BUILD_TOOLS)
     src/calibration/opencv_import.cpp
     src/calibration/rgbd_check.cpp
     src/frontend/frontend_config.cpp
+    src/frontend/first_patch.cpp
     src/frontend/grid_detector.cpp
     src/frontend/outlier_rejection.cpp
+    src/frontend/patch_flow.cpp
     src/frontend/feature_tracker.cpp
     src/frontend/rig_tracker.cpp
     src/frontend/orb_features.cpp

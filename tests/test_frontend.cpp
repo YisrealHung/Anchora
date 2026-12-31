@@ -61,6 +61,19 @@ TEST(FrontendConfig, OnlyOneRgbdCameraTracksMoreFeatures) {
   }
 }
 
+TEST(FrontendConfig, OnlySeveralCamerasAloneHaveTheOwnFlow) {
+  const auto on = [](const FrontendConfig& c) { return c.klt_method == "own" && c.first_patch_half == 9 && c.limit_tracks; };
+  const auto off = [](const FrontendConfig& c) { return c.klt_method == "opencv" && c.first_patch_half == 0 && !c.limit_tracks; };
+  EXPECT_TRUE(on(rgbdFrontendConfig(2)) && on(rgbdFrontendConfig(4)));
+  EXPECT_TRUE(off(rgbdFrontendConfig()) && off(rgbdFrontendConfig(2, true)) && off(monocularFrontendConfig()));
+  // The files leave them as they are for the sensors in use.
+  const std::string dir = ANCHORA_CONFIG_DIR;
+  for (const char* file : {"/frontend.yaml", "/frontend_orbbec.yaml"}) {
+    EXPECT_TRUE(on(loadFrontendConfig(dir + file, rgbdFrontendConfig(2))));
+    EXPECT_TRUE(off(loadFrontendConfig(dir + file, rgbdFrontendConfig())));
+  }
+}
+
 TEST(FrontendConfig, TheFileHoldsTheDefaultsOfOneRgbdCamera) {
   const std::string dir = ANCHORA_CONFIG_DIR;
   const FrontendConfig want = rgbdFrontendConfig();
@@ -378,6 +391,75 @@ TEST(CpuKltTracker, TheBlindCheckIsOnlyForThoseWhoCanGoOnWithoutFeatures) {
     EXPECT_FALSE(f.stats.blind);
     EXPECT_GT(f.features.size(), 100u);
   }
+}
+
+TEST(GridDetector, CrowdedCellsGiveUpTheirYoungestTracks) {
+  FrontendConfig config;  // 8 x 6 cells of 80 x 80 pixels
+  config.max_features = 100;
+  std::vector<cv::Point2f> pixels;
+  std::vector<int> ages;
+  for (int i = 0; i < 300; ++i) {  // all in one cell, older and older
+    pixels.emplace_back(5.0f + static_cast<float>(i % 70), 5.0f + static_cast<float>(i / 70));
+    ages.push_back(i);
+  }
+  for (int i = 0; i < 40; ++i) {  // one or two in others
+    pixels.emplace_back(100.0f + 13.0f * static_cast<float>(i), 300.0f);
+    ages.push_back(0);
+  }
+  const std::vector<bool> keep = thinCrowdedCells(pixels, ages, cv::Size(640, 480), config);
+  EXPECT_EQ(std::count(keep.begin(), keep.end(), true), 100);
+  for (size_t i = 0; i < 300; ++i) EXPECT_EQ(keep[i], i >= 240) << i;
+  EXPECT_EQ(std::count(keep.begin() + 300, keep.end(), true), 40);
+  config.max_features = 340;
+  const std::vector<bool> all = thinCrowdedCells(pixels, ages, cv::Size(640, 480), config);
+  EXPECT_EQ(std::count(all.begin(), all.end(), true), 340);
+}
+
+// Zoom and turn the image slowly around its middle, 60 images: how far the tracks are then from where they should be.
+double slippedAfterZoom(const FrontendConfig& config) {
+  const cv::Mat scene = texture(640, 480, 21);
+  CpuKltTracker tracker(config, pinhole());
+  std::map<int64_t, cv::Point2f> first;
+  std::vector<double> errors;
+  constexpr int kImages = 60;
+  for (int i = 0; i < kImages; ++i) {
+    const cv::Mat M = cv::getRotationMatrix2D(cv::Point2f(319.5f, 239.5f), 0.15 * i, 1.0 + 0.004 * i);
+    ImageFrame image;
+    image.timestamp_ns = i * int64_t{33'000'000};
+    cv::Mat moved;
+    cv::warpAffine(scene, moved, M, scene.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+    image.image = withNoise(moved, static_cast<uint64_t>(i + 1));
+    for (const TrackedFeature& f : tracker.track(image).features) {
+      if (i == 0) first[f.id] = f.pixel;
+      if (i + 1 < kImages || !first.count(f.id)) continue;
+      const cv::Point2f& p = first[f.id];
+      const cv::Point2d q(M.at<double>(0, 0) * p.x + M.at<double>(0, 1) * p.y + M.at<double>(0, 2),
+                          M.at<double>(1, 0) * p.x + M.at<double>(1, 1) * p.y + M.at<double>(1, 2));
+      errors.push_back(std::hypot(f.pixel.x - q.x, f.pixel.y - q.y));
+    }
+  }
+  EXPECT_GT(errors.size(), 100u);
+  std::nth_element(errors.begin(), errors.begin() + static_cast<std::ptrdiff_t>(errors.size() / 2), errors.end());
+  return errors[errors.size() / 2];
+}
+
+TEST(CpuKltTracker, TheFirstPatchKeepsTracksFromSlipping) {
+  FrontendConfig config = rgbdFrontendConfig();
+  const double without = slippedAfterZoom(config);
+  config.first_patch_half = 9;
+  const double with = slippedAfterZoom(config);
+  std::printf("[ klt ] after 60 images: median slip %.3f px, with the first patch %.3f px\n", without, with);
+  EXPECT_LT(with, 0.6 * without);
+  EXPECT_LT(with, 0.25);
+}
+
+TEST(CpuKltTracker, TheOwnFlowIsAsAccurate) {
+  FrontendConfig config = rgbdFrontendConfig();
+  const double opencv = slippedAfterZoom(config);
+  config.klt_method = "own";
+  const double own = slippedAfterZoom(config);
+  std::printf("[ klt ] after 60 images: median slip %.3f px with OpenCV, %.3f px with the own flow\n", opencv, own);
+  EXPECT_LT(own, 1.2 * opencv + 0.02);
 }
 
 // Fraction of the first frame's features that are tracked to where a pure rotation by

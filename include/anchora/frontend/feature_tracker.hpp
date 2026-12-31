@@ -13,7 +13,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
+
+#include "anchora/frontend/first_patch.hpp"
 
 namespace anchora {
 
@@ -27,7 +30,7 @@ struct TrackedFeature {
   // Sensor depth in meters at this feature (RGB-D only; 0 = none). Filled after
   // tracking by fillFeatureDepths (docs/design/10_rgbd.md).
   float depth_m = 0.0f;
-  int keypoint = -1;  // index in TrackedFrame::keypoints, with setKeepKeypoints
+  int keypoint = -1;  // index in the keypoints of its camera, with setKeepKeypoints
 };
 
 struct TrackerStats {
@@ -56,6 +59,8 @@ struct CameraImages {
   cv::Mat gray;     // as TrackedFrame::gray
   cv::Mat depth_m;  // as TrackedFrame::depth_m
   cv::Mat right;    // as TrackedFrame::right
+  std::vector<OrbKeypoint> keypoints = {};  // as TrackedFrame::keypoints
+  std::vector<cv::Point2f> keypoints_normalized = {};
 };
 
 struct TrackedFrame {
@@ -137,6 +142,7 @@ class CpuKltTracker : public IFeatureTracker {
   cv::Ptr<cv::CLAHE> clahe_;
   std::vector<cv::Mat> previous_pyramid_;
   std::vector<TrackedFeature> previous_features_;
+  std::unordered_map<int64_t, FirstPatch> first_patches_;  // by feature id
   GridDetectorState detector_state_;
   int64_t next_id_ = 0;
   int64_t previous_timestamp_ns_ = 0;

@@ -4,7 +4,9 @@
 #include "anchora/frontend/grid_detector.hpp"
 #include "anchora/geometry/rotation.hpp"
 #include "anchora/frontend/outlier_rejection.hpp"
+#include "anchora/frontend/patch_flow.hpp"
 
+#include <opencv2/core/utility.hpp>
 #include <opencv2/video/tracking.hpp>
 
 #include <algorithm>
@@ -32,16 +34,20 @@ double median(std::vector<double> values) {
 // in the image. KLT assumes one motion for the whole window, so the background pulls the feature
 // back, and the camera seems to move less than it does (docs/validation/2026-12-25_klt_window_bias.md).
 // The large window is still needed to find the feature; a small one then settles its position.
-void refineTracks(const std::vector<cv::Mat>& previous_pyramid, const std::vector<cv::Mat>& pyramid, int window,
+void refineTracks(bool own, const std::vector<cv::Mat>& previous_pyramid, const std::vector<cv::Mat>& pyramid, int window,
                   const std::vector<cv::Point2f>& previous_points, const std::vector<uchar>& status,
                   double max_correction_px, std::vector<cv::Point2f>* current_points) {
   std::vector<cv::Point2f> fine = *current_points;
   std::vector<uchar> fine_status;
   std::vector<float> error;
-  cv::calcOpticalFlowPyrLK(previous_pyramid, pyramid, previous_points, fine, fine_status, error,
-                           cv::Size(window, window), 0,
-                           cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.003),
-                           cv::OPTFLOW_USE_INITIAL_FLOW);
+  if (own) {
+    patchFlow(previous_pyramid, pyramid, previous_points, kSmallPatch, 0, &fine, &fine_status);
+  } else {
+    cv::calcOpticalFlowPyrLK(previous_pyramid, pyramid, previous_points, fine, fine_status, error,
+                             cv::Size(window, window), 0,
+                             cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.003),
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  }
   for (size_t i = 0; i < fine.size(); ++i) {
     if (status[i] && fine_status[i] && cv::norm(fine[i] - (*current_points)[i]) <= max_correction_px) {
       (*current_points)[i] = fine[i];
@@ -79,6 +85,7 @@ CpuKltTracker::CpuKltTracker(const FrontendConfig& config, CameraModelPtr camera
 void CpuKltTracker::reset() {
   previous_pyramid_.clear();
   previous_features_.clear();
+  first_patches_.clear();
   frames_since_detection_ = 0;
   blind_ = false;
   previous_contrast_ = 0.0;
@@ -138,7 +145,8 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
   }
   const cv::Size window(config_.klt_window, config_.klt_window);
   std::vector<cv::Mat> pyramid;
-  cv::buildOpticalFlowPyramid(gray, pyramid, window, config_.klt_levels, true, cv::BORDER_REFLECT_101,
+  const bool own = config_.klt_method == "own";
+  cv::buildOpticalFlowPyramid(gray, pyramid, window, config_.klt_levels, !own, cv::BORDER_REFLECT_101,
                               cv::BORDER_CONSTANT, false);
   stats.ms_preprocess = millisecondsSince(start);
 
@@ -165,8 +173,13 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       flags = cv::OPTFLOW_USE_INITIAL_FLOW;
       stats.predicted = true;
     }
-    cv::calcOpticalFlowPyrLK(previous_pyramid_, pyramid, previous_points, current_points, status, error, window,
-                             config_.klt_levels, criteria, flags);
+    if (own) {
+      if (!stats.predicted) current_points = previous_points;
+      patchFlow(previous_pyramid_, pyramid, previous_points, kLargePatch, config_.klt_levels, &current_points, &status);
+    } else {
+      cv::calcOpticalFlowPyrLK(previous_pyramid_, pyramid, previous_points, current_points, status, error, window,
+                               config_.klt_levels, criteria, flags);
+    }
     // The backward pass must not start at the original positions (that would bias the
     // forward-backward check toward passing): it starts from the tracked positions, moved
     // back by the inverse rotation when a prior exists.
@@ -177,8 +190,12 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
           if (!predict(current_points[i], -dt, &back_points[i])) back_points[i] = current_points[i];
         }
       }
-      cv::calcOpticalFlowPyrLK(pyramid, previous_pyramid_, current_points, back_points, back_status, error, window,
-                               config_.klt_levels, criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+      if (own) {
+        patchFlow(pyramid, previous_pyramid_, current_points, kLargePatch, config_.klt_levels, &back_points, &back_status);
+      } else {
+        cv::calcOpticalFlowPyrLK(pyramid, previous_pyramid_, current_points, back_points, back_status, error, window,
+                                 config_.klt_levels, criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+      }
     };
     if (config_.klt_refine_window > 0) {
       // Refined first, then checked with the large window: a track on which the two windows disagree
@@ -186,7 +203,7 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       // less reliable there; then every track the large window follows is kept.
       constexpr double kMaxCorrectionPx = 2.0, kMaxCorrectionFewTracksPx = 1.0;
       const std::vector<cv::Point2f> coarse = current_points;
-      refineTracks(previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status, kMaxCorrectionPx,
+      refineTracks(own, previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status, kMaxCorrectionPx,
                    &current_points);
       trackBack();
       int consistent = 0;
@@ -197,11 +214,27 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       if (consistent < config_.klt_refine_min_tracks) {
         current_points = coarse;
         trackBack();
-        refineTracks(previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status,
+        refineTracks(own, previous_pyramid_, pyramid, config_.klt_refine_window, previous_points, status,
                      kMaxCorrectionFewTracksPx, &current_points);
       }
     } else {
       trackBack();
+    }
+
+    if (config_.first_patch_half > 0) {
+      std::vector<FirstPatch*> patches(current_points.size(), nullptr);
+      for (size_t i = 0; i < current_points.size(); ++i) {
+        const bool tracked = status[i] && back_status[i] && cv::norm(back_points[i] - previous_points[i]) <= config_.fb_threshold_px;
+        const auto first = tracked ? first_patches_.find(previous_features_[i].id) : first_patches_.end();
+        if (first != first_patches_.end()) patches[i] = &first->second;
+      }
+      cv::parallel_for_(cv::Range(0, static_cast<int>(patches.size())), [&](const cv::Range& range) {
+        for (auto i = static_cast<size_t>(range.start); i < static_cast<size_t>(range.end); ++i) {
+          if (patches[i]) {
+            patches[i]->refine(original, config_.first_patch_max_shift_px, config_.first_patch_min_correlation, &current_points[i]);
+          }
+        }
+      });
     }
 
     const float border = static_cast<float>(config_.border_px);
@@ -299,14 +332,27 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
       stats.ms_ransac = millisecondsSince(ransac_start);
     }
   }
+  if (config_.limit_tracks && kept.size() > static_cast<size_t>(std::max(0, config_.max_features))) {
+    std::vector<cv::Point2f> pixels;
+    std::vector<int> ages;
+    for (const auto& f : kept) {
+      pixels.push_back(f.pixel);
+      ages.push_back(f.age);
+    }
+    const std::vector<bool> keep = thinCrowdedCells(pixels, ages, gray.size(), config_);
+    std::vector<TrackedFeature> fewer;
+    for (size_t i = 0; i < kept.size(); ++i) {
+      if (keep[i]) fewer.push_back(kept[i]);
+    }
+    kept.swap(fewer);
+  }
   stats.tracked = static_cast<int>(kept.size());
 
   // --- Top up empty grid cells with new features, when enough tracks were lost or a
   // few frames went by (detection is the most expensive step of a frame).
   const auto detect_start = Clock::now();
   ++frames_since_detection_;
-  const bool detect = previous_features_.empty() ||
-                      static_cast<double>(kept.size()) < config_.redetect_ratio * config_.max_features ||
+  const bool detect = previous_features_.empty() || static_cast<double>(kept.size()) < config_.redetect_ratio * config_.max_features ||
                       frames_since_detection_ >= config_.redetect_max_interval;
   std::vector<cv::Point2f> existing;
   for (const auto& f : kept) existing.push_back(f.pixel);
@@ -341,6 +387,22 @@ TrackedFrame CpuKltTracker::track(const ImageFrame& frame) {
         out.features[i].keypoint = static_cast<int>(i);
       }
     }
+  }
+  if (config_.first_patch_half > 0) {
+    std::unordered_map<int64_t, FirstPatch> patches;
+    std::vector<std::pair<FirstPatch*, cv::Point2f>> fresh;
+    for (const auto& f : kept) {
+      auto& patch = patches[f.id];
+      const auto old = first_patches_.find(f.id);
+      if (old != first_patches_.end()) patch = std::move(old->second);
+      if (!patch.valid()) fresh.emplace_back(&patch, f.pixel);
+    }
+    cv::parallel_for_(cv::Range(0, static_cast<int>(fresh.size())), [&](const cv::Range& range) {
+      for (auto i = static_cast<size_t>(range.start); i < static_cast<size_t>(range.end); ++i) {
+        fresh[i].first->start(original, fresh[i].second, config_.first_patch_half);
+      }
+    });
+    first_patches_ = std::move(patches);
   }
   previous_features_ = std::move(kept);
   previous_pyramid_ = std::move(pyramid);

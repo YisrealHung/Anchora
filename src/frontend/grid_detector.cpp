@@ -1,6 +1,7 @@
 // Copyright 2026 Anchora contributors. SPDX-License-Identifier: Apache-2.0
 #include "anchora/frontend/grid_detector.hpp"
 
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -17,6 +18,22 @@ constexpr int kCellMargin = 4;
 cv::Mat shiTomasi(const cv::Mat& gray) {
   cv::Mat response;
   cv::cornerMinEigenVal(gray, response, 3, 3);
+  return response;
+}
+
+// The whole image, in strips if there are threads for them.
+cv::Mat shiTomasiParallel(const cv::Mat& gray) {
+  if (cv::getNumThreads() <= 1) return shiTomasi(gray);
+  constexpr int kStrips = 12, kMargin = 4;
+  cv::Mat response(gray.size(), CV_32F);
+  cv::parallel_for_(cv::Range(0, kStrips), [&](const cv::Range& range) {
+    for (int i = range.start; i < range.end; ++i) {
+      const cv::Range rows(i * gray.rows / kStrips, (i + 1) * gray.rows / kStrips);
+      if (rows.empty()) continue;
+      const cv::Range wide(std::max(0, rows.start - kMargin), std::min(gray.rows, rows.end + kMargin));
+      shiTomasi(gray.rowRange(wide)).rowRange(rows.start - wide.start, rows.end - wide.start).copyTo(response.rowRange(rows));
+    }
+  });
   return response;
 }
 
@@ -63,7 +80,7 @@ std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vect
   cv::Mat full_response;
   double reference = 0.0;
   if (full) {
-    full_response = shiTomasi(gray);
+    full_response = shiTomasiParallel(gray);
     cv::minMaxLoc(full_response, nullptr, &reference);
     if (state) {
       state->max_response = reference;
@@ -78,37 +95,38 @@ std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vect
   const cv::Rect usable(border, border, width - 2 * border, height - 2 * border);
   const cv::Rect image_rect(0, 0, width, height);
 
+  // The strongest pixels of every cell, each cell on its own; the choice among them depends on the cells before.
+  std::vector<std::vector<std::pair<float, cv::Point>>> ranked(needy.size());
+  std::vector<double> local_max(needy.size(), 0.0);
+  cv::parallel_for_(cv::Range(0, static_cast<int>(needy.size())), [&](const cv::Range& range) {
+    for (auto i = static_cast<size_t>(range.start); i < static_cast<size_t>(range.end); ++i) {
+      const cv::Rect cell = cell_rect(needy[i]) & usable;
+      if (cell.empty()) continue;
+      const cv::Rect region =
+          cv::Rect(cell.x - kCellMargin, cell.y - kCellMargin, cell.width + 2 * kCellMargin,
+                   cell.height + 2 * kCellMargin) &
+          image_rect;
+      const cv::Mat response = full ? full_response(region) : shiTomasi(gray(region));
+      if (!full) cv::minMaxLoc(response, nullptr, &local_max[i]);
+
+      // 3x3 non-maximum suppression above the threshold.
+      cv::Mat dilated;
+      cv::dilate(response, dilated, cv::Mat());
+      const cv::Mat candidates = (response >= dilated) & (response > threshold);
+      std::vector<cv::Point> local_points;
+      cv::findNonZero(candidates, local_points);
+      for (const auto& local : local_points) {
+        const cv::Point p = local + region.tl();
+        if (cell.contains(p)) ranked[i].emplace_back(response.at<float>(local), p);
+      }
+      std::sort(ranked[i].begin(), ranked[i].end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+  });
   std::vector<cv::Point2f> added;
-  std::vector<cv::Point> local_points;
-  std::vector<std::pair<float, cv::Point>> ranked;
-  for (int index : needy) {
-    int needed = quota - count[static_cast<size_t>(index)];
-    const cv::Rect cell = cell_rect(index) & usable;
-    if (cell.empty()) continue;
-    const cv::Rect region =
-        cv::Rect(cell.x - kCellMargin, cell.y - kCellMargin, cell.width + 2 * kCellMargin,
-                 cell.height + 2 * kCellMargin) &
-        image_rect;
-    const cv::Mat response = full ? full_response(region) : shiTomasi(gray(region));
-    if (!full) {
-      double local_max = 0.0;
-      cv::minMaxLoc(response, nullptr, &local_max);
-      state->max_response = std::max(state->max_response, local_max);
-    }
-
-    // 3x3 non-maximum suppression above the threshold.
-    cv::Mat dilated;
-    cv::dilate(response, dilated, cv::Mat());
-    const cv::Mat candidates = (response >= dilated) & (response > threshold);
-    cv::findNonZero(candidates, local_points);
-
-    ranked.clear();
-    for (const auto& local : local_points) {
-      const cv::Point p = local + region.tl();
-      if (cell.contains(p)) ranked.emplace_back(response.at<float>(local), p);
-    }
-    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (const auto& candidate : ranked) {
+  for (size_t i = 0; i < needy.size(); ++i) {
+    if (!full) state->max_response = std::max(state->max_response, local_max[i]);
+    int needed = quota - count[static_cast<size_t>(needy[i])];
+    for (const auto& candidate : ranked[i]) {
       if (needed == 0) break;
       if (blocked.at<uchar>(candidate.second) != 0) continue;
       added.emplace_back(static_cast<float>(candidate.second.x), static_cast<float>(candidate.second.y));
@@ -119,8 +137,11 @@ std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vect
 
   if (!added.empty()) {
     std::vector<cv::Point2f> refined = added;
-    cv::cornerSubPix(gray, refined, cv::Size(3, 3), cv::Size(-1, -1),
-                     cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 20, 0.03));
+    cv::parallel_for_(cv::Range(0, static_cast<int>(refined.size())), [&](const cv::Range& range) {
+      cv::Mat some(range.size(), 1, CV_32FC2, &refined[static_cast<size_t>(range.start)]);
+      cv::cornerSubPix(gray, some, cv::Size(3, 3), cv::Size(-1, -1),
+                       cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 20, 0.03));
+    });
     // Refinement is only trusted near the detected pixel: on corner-poor texture it can
     // drift by several pixels, which would break the spacing and the border margin.
     for (size_t i = 0; i < added.size(); ++i) {
@@ -128,6 +149,32 @@ std::vector<cv::Point2f> detectGridFeatures(const cv::Mat& gray, const std::vect
     }
   }
   return added;
+}
+
+std::vector<bool> thinCrowdedCells(const std::vector<cv::Point2f>& pixels, const std::vector<int>& ages, cv::Size image,
+                                   const FrontendConfig& config) {
+  std::vector<bool> keep(pixels.size(), true);
+  const auto most = static_cast<size_t>(std::max(0, config.max_features));
+  if (pixels.size() <= most) return keep;
+  std::vector<std::vector<size_t>> cells(static_cast<size_t>(config.grid_cols * config.grid_rows));
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    const int cx = std::clamp(static_cast<int>(pixels[i].x * config.grid_cols / image.width), 0, config.grid_cols - 1);
+    const int cy = std::clamp(static_cast<int>(pixels[i].y * config.grid_rows / image.height), 0, config.grid_rows - 1);
+    cells[static_cast<size_t>(cy * config.grid_cols + cx)].push_back(i);
+  }
+  // The largest number per cell with which the total fits.
+  size_t per_cell = 0;
+  for (size_t total = 0; total <= most;) {
+    total = 0;
+    for (const auto& cell : cells) total += std::min(cell.size(), per_cell + 1);
+    if (total <= most) ++per_cell;
+  }
+  for (auto& cell : cells) {
+    if (cell.size() <= per_cell) continue;
+    std::stable_sort(cell.begin(), cell.end(), [&](size_t a, size_t b) { return ages[a] > ages[b]; });
+    for (size_t k = per_cell; k < cell.size(); ++k) keep[cell[k]] = false;
+  }
+  return keep;
 }
 
 }  // namespace anchora

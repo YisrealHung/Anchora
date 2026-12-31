@@ -1,9 +1,9 @@
 # 設計說明 22：固定的舊關鍵幀與區域地圖比對
 
-狀態：已實作。**單台 RGB-D、沒有接 IMU 與輪子時預設開啟**（2026-12-29 起）；接了 IMU 或輪子時預設關閉，因為還沒有量過。
-多台相機與單目會忽略後兩個開關。
+狀態：已實作。**1–4 台 RGB-D 或雙目、沒有接 IMU 與輪子時預設開啟**（單台 2026-12-29 起，多台 2026-12-31 起）；接了 IMU 或輪子時預設關閉，因為還沒有量過。
+單目會忽略後兩個開關。
 依據：下列公開論文；未參考任何 GPL 專案原始碼。
-實測：[固定的舊關鍵幀](../validation/2026-12-29_fixed_keyframes.md)。
+實測：[固定的舊關鍵幀](../validation/2026-12-29_fixed_keyframes.md)、[多台相機](../validation/2026-12-31_rig_backend_and_flow.md)。
 
 ## 為什麼
 
@@ -53,6 +53,12 @@ local_map_matching: false
 
 光流在特徵的位置另算描述子（只有第 0 層）。軌跡本身不變。
 
+**靠近或遠離之後**：第 0 層的描述子只認得差不多的距離。預期的點原本在較遠處看過時，把目前影像縮小到第 3 或第 6 層，
+在它附近的特徵位置重算描述子再比對。合成測試由 3 m 靠近到 1.9 m，找回的點由 44 增為 95 個。
+
+**多台相機**：每台各自比對自己看過的點，平行執行；找回的點合在一起，用 `solveRigPnp` 重新求位姿。
+別台相機建立的點不在這裡比對，由 ORB 地標負責。
+
 重新定錨時地圖會重建，但仍在同一個座標系：先把視窗的點退役，位姿所依據的那些點再接回來。
 
 ## 三、專用的視窗求解器（`WindowSolver`）
@@ -63,7 +69,7 @@ Levenberg-Marquardt，導數用解析式；每個點用自己的 3×3 區塊消�
 
 ## 限制
 
-- IMU、輪式里程計、單目（只有求解器適用）沒有用真實資料測過；多台相機只適用求解器，而且只用模擬資料測過。三個開關只測過全關與全開。
+- IMU、輪式里程計、單目（只有求解器適用）沒有用真實資料測過；多台相機只用模擬資料測過。單台的三個開關只測過全關與全開。
 - **錯誤的迴路比較不容易把地圖拉歪**，因為舊觀測會推翻它；但正確的迴路之後，ORB 也會在約 60 幀內退回幾公分。
 - 退役的觀測保留原來的編號。同一點換了軌跡後，全域 BA 仍把前後兩段當成兩個點，和關閉時一樣。
 - 光流在 `fr1_room` 沒有改善，波動變大。
@@ -74,7 +80,9 @@ Levenberg-Marquardt，導數用解析式；每個點用自己的 3×3 區塊消�
 - `OlderKeyframesHoldTheWindow`：整個視窗偏 6 cm，只有舊關鍵幀能拉回來；錯的舊觀測會被挑出。
 - `TheLocalMapFindsPointsAgainUnderTheirNewTracks`：來回走一趟，回程的點接回舊點；換了紋理就不接。
 - `ReanchoringStoresTheObservationsOfAKeyframeOnce`：重新定錨時，觀測只存一次。
-- `KeepingTheKeypointsDoesNotChangeTheTracks`、`TheFixedKeyframeSwitchesAreOnForOneRgbdCameraAlone`。
+- `KeepingTheKeypointsDoesNotChangeTheTracks`、`TheFixedKeyframeSwitchesAreOnForRgbdCamerasAlone`。
+- `TheLocalMapFindsPointsAgainFromMuchCloser`：靠近後仍找得到。
+- `RigLocalMap.EveryCameraFindsItsPointsAgain`：兩台相機各自找回自己的點，其中一台全黑時另一台照常。
 
 把測試用的 `OdometryConfig{}` 也改成全開時，`RgbdDoesNotCloseALoopAtAPlaceThatOnlyLooksAlike` 會失敗。它故意關掉迴路檢查，要求錯誤的迴路把地圖拉歪；
 舊觀測推翻了那個迴路，前提不成立。這個測試檢查的是迴路檢查本身，所以維持全關。

@@ -38,7 +38,7 @@ class RigTracker {
   void reset();
   void setMotionPrior(const MotionPrior& prior);  // in the reference camera
   void setBlindCheck(bool on);  // default: on with several cameras (IFeatureTracker::setBlindCheck)
-  void setKeepKeypoints(bool on);  // of the first camera (IFeatureTracker::setKeepKeypoints)
+  void setKeepKeypoints(bool on);  // IFeatureTracker::setKeepKeypoints
 
  private:
   struct Camera {

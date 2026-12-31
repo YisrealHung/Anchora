@@ -72,12 +72,13 @@ struct OdometryConfig {
   // min_inlier_ratio or more disables it.
   double rgbd_min_inlier_ratio = 0.35;
   BaConfig ba;
-  // One RGB-D camera (docs/design/22_fixed_keyframes.md), on with rgbdOdometryConfig(). Keyframes that have left the window hold
+  // RGB-D (docs/design/22_fixed_keyframes.md), on with rgbdOdometryConfig(). Keyframes that have left the window hold
   // the points they saw, at their fixed poses, instead of the marginalization prior.
   bool fixed_older_keyframes = false;
-  // One RGB-D camera: points whose track has ended are searched for in every frame, by descriptor around the place
+  // RGB-D: points whose track has ended are searched for in every frame, by descriptor around the place
   // where the pose expects them, and go on under the new track. The tracker has to describe its features
-  // (IFeatureTracker::setKeepKeypoints(usesLocalMap())); without that, nothing is found.
+  // (IFeatureTracker::setKeepKeypoints(usesLocalMap())); without that, nothing is found. Several cameras also need
+  // setRig with their imaging; every camera searches for its own points.
   bool local_map_matching = false;
   // Background work (window optimization, landmark updates) runs below normal priority, so
   // that it yields the cores to tracking (docs/validation/2026-10-28_orb_map_phase2.md §5).
@@ -257,9 +258,9 @@ struct OdometryConfig {
 // plain defaults.
 OdometryConfig monocularOdometryConfig();
 
-// The defaults for RGB-D odometry with this many cameras. Without an IMU or wheels ba.fast_solver is on; with one camera
-// so are fixed_older_keyframes and local_map_matching (docs/validation/2026-12-29_fixed_keyframes.md). The other
-// combinations have not been measured with them.
+// The defaults for RGB-D odometry with this many cameras (all the same so far). Without an IMU or wheels ba.fast_solver,
+// fixed_older_keyframes and local_map_matching are on (docs/validation/2026-12-29_fixed_keyframes.md, one camera, and
+// 2026-12-31_rig_backend_and_flow.md, several). With them they have not been measured.
 OdometryConfig rgbdOdometryConfig(size_t cameras = 1, bool imu_or_wheels = false);
 
 // Reads the keys present in a YAML file over `defaults`; unknown keys are an error.
@@ -655,7 +656,7 @@ class MonocularOdometry {
     std::shared_ptr<std::vector<OuterView>> views;
   };
   struct LocalMatch {
-    int keypoint = 0;
+    int camera = 0, keypoint = 0;  // of that camera
     Eigen::Vector3d position;
     Eigen::Vector2d observed;
     int64_t id = 0;
@@ -666,14 +667,20 @@ class MonocularOdometry {
     const std::vector<cv::Point3d>& object;
     const std::vector<cv::Point2d>& image;
     const std::vector<bool>& provisional;
-    double threshold;  // inliers, in normalized coordinates
+    double threshold;  // inliers, in normalized coordinates of the first camera
   };
   bool holdsOlderKeyframes() const;
   void recordViews(const Keyframe& kf);  // into views_, before the keyframe leaves
   void refreshLocalMap(const std::vector<int64_t>& tracked);
-  // Landmarks of the local map among the frame's keypoints, near where `pose` puts them.
+  // Landmarks of the local map among the frame's keypoints, near where `pose` puts them; each in the camera whose
+  // tracks showed it. `used`: keypoints that are taken, by camera.
   std::vector<LocalMatch> matchLocalMap(const TrackedFrame& frame, const Pose& pose, double radius_px,
-                                        const std::vector<bool>& used) const;
+                                        const std::vector<std::vector<bool>>& used) const;
+  std::vector<LocalMatch> matchLocalMapIn(int camera, const TrackedFrame& frame, const Pose& cam_from_world,
+                                          double radius_px, const std::vector<bool>& used) const;
+  int cameraCount() const { return rig_.single() ? 1 : static_cast<int>(rig_.cameras.size()); }
+  static const std::vector<OrbKeypoint>& keypointsOf(const TrackedFrame& frame, int camera);
+  bool hasKeypoints(const TrackedFrame& frame) const;
   // The pose from the tracks and the local map together; the landmarks it explains go to `found`. True if these alone
   // show that the camera is not lost.
   bool refineWithLocalMap(const TrackedFrame& frame, const TrackedPoints& tracks, bool* ok, cv::Mat* rvec, cv::Mat* tvec,

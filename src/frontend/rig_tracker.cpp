@@ -143,7 +143,8 @@ TrackedFrame RigTracker::track(const std::vector<ImageFrame>& images) {
       f.id = rigTrackId(static_cast<int>(i), f.id);
       merged.features.push_back(f);
     }
-    merged.other_cameras.push_back({frame.gray, frame.depth_m, frame.right});
+    merged.other_cameras.push_back({frame.gray, frame.depth_m, frame.right, std::move(frame.keypoints),
+                                    std::move(frame.keypoints_normalized)});
     merged.stats.ms_total = std::max(merged.stats.ms_total, frame.stats.ms_total);
   }
   return merged;
@@ -157,7 +158,9 @@ void RigTracker::setBlindCheck(bool on) {
   for (Camera& c : cameras_) c.tracker->setBlindCheck(on);
 }
 
-void RigTracker::setKeepKeypoints(bool on) { cameras_.front().tracker->setKeepKeypoints(on); }
+void RigTracker::setKeepKeypoints(bool on) {
+  for (Camera& c : cameras_) c.tracker->setKeepKeypoints(on);
+}
 
 void RigTracker::setMotionPrior(const MotionPrior& prior) {
   for (Camera& c : cameras_) {

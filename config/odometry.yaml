@@ -31,9 +31,9 @@ ba_max_iterations: 10
 ba_outlier_px: 4.0
 ba_num_threads: 2
 enable_marginalization: true
-# The next three are left out here because their default depends on the sensors: true with one RGB-D camera without an IMU
-# or wheels; with several such cameras only the first is true; false otherwise (docs/design/22_fixed_keyframes.md). With
-# one camera they belong together: to switch them off, write all three as false.
+# The next three are left out here because their default depends on the sensors: true with RGB-D or stereo cameras without
+# an IMU or wheels, false otherwise (docs/design/22_fixed_keyframes.md). They belong together: to switch them off, write
+# all three as false.
 #   ba_fast_solver: the window's own solver instead of Ceres; same cost, several times faster
 #   fixed_older_keyframes: keyframes that left the window hold the points they saw, instead of the marginalization prior
 #   local_map_matching: points whose track has ended are searched for again by descriptor in every frame
